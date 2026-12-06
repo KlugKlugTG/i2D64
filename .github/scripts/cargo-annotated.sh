@@ -11,8 +11,9 @@ if [ "$status" -ne 0 ]; then
   esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
   {
     grep -E "^error(\[|:)" "$log" | head -n 15
-    grep -E "^  --> " "$log" | head -n 15
-    grep -E "FAILED|failures:$|panicked at" "$log" | head -n 10
+    grep -E "^[[:space:]]*-->" "$log" | head -n 15
+    grep -E "FAILED|failures:$|panicked at" "$log" | head -n 8
+    grep -E "^(FAILURE|What went wrong|Could not|Execution failed|> Task .*FAILED)" "$log" | head -n 12
     head -n 5 "$log"
   } | while IFS= read -r line; do
     echo "::error title=log::$(esc "$line")"

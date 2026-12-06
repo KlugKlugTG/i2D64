@@ -184,7 +184,6 @@ pub fn apply_rebase(
             REBASE_OPCODE_DO_REBASE_IMM_TIMES
             | REBASE_OPCODE_DO_REBASE_ULEB_TIMES
             | REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB
-            | REBASE_OPCODE_DO_REBASE_ADD_ADDR_IMM_SCALED
             | REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB => {
                 let base = segment_base(segment_bases, seg_index)?;
                 let (count, skip, extra_add) = match opcode {
@@ -194,9 +193,6 @@ pub fn apply_rebase(
                         let c = read_uleb128(stream, &mut pos)?;
                         let a = read_uleb128(stream, &mut pos)?;
                         (c, 0, a)
-                    }
-                    REBASE_OPCODE_DO_REBASE_ADD_ADDR_IMM_SCALED => {
-                        ((imm & 0xf) as u64, 0, 0)
                     }
                     _ => {
                         let c = read_uleb128(stream, &mut pos)?;
@@ -214,9 +210,6 @@ pub fn apply_rebase(
                         _ => return Err(FixupError::BadOpcode { opcode, offset: pos }),
                     }
                     seg_offset += 8 + skip;
-                    if opcode == REBASE_OPCODE_DO_REBASE_ADD_ADDR_IMM_SCALED {
-                        seg_offset += 8;
-                    }
                 }
                 seg_offset += extra_add;
             }
@@ -249,7 +242,9 @@ const BIND_OPCODE_DO_BIND: u8 = 0x90;
 const BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: u8 = 0xa0;
 const BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED: u8 = 0xb0;
 const BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB: u8 = 0xc0;
-const BIND_OPCODE_THREAD_LOCAL_TARGET: u8 = 0xd0;
+const BIND_OPCODE_THREADED: u8 = 0xd0;
+const BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB: u8 = 0x00;
+const BIND_SUBOPCODE_THREADED_APPLY: u8 = 0x01;
 
 pub const BIND_TYPE_POINTER: u8 = 1;
 pub const BIND_TYPE_TEXT_ABSOLUTE32: u8 = 2;
@@ -273,6 +268,13 @@ pub fn apply_bind(
     let mut addend: i64 = 0;
     let mut seg_index = 0usize;
     let mut seg_offset: u64 = 0;
+    // Threaded-bind ordinal table: SET_BIND_ORDINAL_TABLE_SIZE_ULEB
+    // announces how many following SET_SYMBOL opcodes fill the table;
+    // THREADED_APPLY then walks pointer chains in the segment whose
+    // low 16 bits are a table ordinal and whose remaining bits are
+    // the byte offset to the next pointer in the chain.
+    let mut threaded_table: Vec<String> = Vec::new();
+    let mut threaded_table_remaining: usize = 0;
 
     while pos < stream.len() {
         let byte = stream[pos];
@@ -299,6 +301,10 @@ pub fn apply_bind(
                     .ok_or(FixupError::TruncatedStream)?;
                 symbol = String::from_utf8_lossy(&stream[start..end]).into_owned();
                 pos = end + 1;
+                if threaded_table_remaining > 0 {
+                    threaded_table.push(symbol.clone());
+                    threaded_table_remaining -= 1;
+                }
             }
             BIND_OPCODE_SET_TYPE_IMM => ty = imm,
             BIND_OPCODE_SET_ADDEND_SLEB => addend = read_sleb128(stream, &mut pos)?,
@@ -312,27 +318,52 @@ pub fn apply_bind(
             BIND_OPCODE_THREADED => {
                 match imm {
                     BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB => {
+                        threaded_table.clear();
                         threaded_table_remaining = read_uleb128(stream, &mut pos)? as usize;
                     }
                     BIND_SUBOPCODE_THREADED_APPLY => {
                         let base = segment_base(segment_bases, seg_index)?;
-                        let addr = base.wrapping_add(seg_offset);
-                        let ordinal = mem.read_u64(addr)? as usize;
-                        let sym = threaded_table
-                            .get(ordinal)
-                            .cloned()
-                            .ok_or(FixupError::BadChainedHeader("threaded bind ordinal"))?;
-                        let resolved = resolver.resolve(lib_ordinal, &sym, addend, ty)?;
-                        mem.write_u64(addr, resolved.wrapping_add(addend as u64))?;
-                        records.push(record(
-                            seg_index,
-                            seg_offset,
-                            &sym,
-                            lib_ordinal,
-                            addend,
-                            ty,
-                            weak,
-                        ));
+                        let mut addr = base.wrapping_add(seg_offset);
+                        let mut chain_offset = seg_offset;
+                        loop {
+                            let threaded = mem.read_u64(addr)?;
+                            let ordinal = (threaded & 0xffff) as usize;
+                            let next = threaded >> 16;
+                            let sym = threaded_table
+                                .get(ordinal)
+                                .cloned()
+                                .ok_or(FixupError::BadChainedHeader("threaded bind ordinal"))?;
+                            let resolved = resolver.resolve(lib_ordinal, &sym, addend, ty)?;
+                            let value = resolved.wrapping_add(addend as u64);
+                            match ty {
+                                BIND_TYPE_POINTER => mem.write_u64(addr, value)?,
+                                BIND_TYPE_TEXT_ABSOLUTE32 => mem.write_u32(addr, value as u32)?,
+                                BIND_TYPE_TEXT_PCREL32 => {
+                                    let rel = (value as i64).wrapping_sub(addr as i64);
+                                    mem.write_u32(addr, rel as u32)?;
+                                }
+                                _ => {
+                                    return Err(FixupError::BadOpcode {
+                                        opcode,
+                                        offset: pos - 1,
+                                    })
+                                }
+                            }
+                            records.push(record(
+                                seg_index,
+                                chain_offset,
+                                &sym,
+                                lib_ordinal,
+                                addend,
+                                ty,
+                                weak,
+                            ));
+                            if next == 0 {
+                                break;
+                            }
+                            addr = addr.wrapping_add(next);
+                            chain_offset = chain_offset.wrapping_add(next);
+                        }
                     }
                     _ => return Err(FixupError::BadOpcode { opcode, offset: pos - 1 }),
                 }

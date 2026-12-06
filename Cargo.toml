@@ -9,6 +9,7 @@ members = [
     "crates/i2d64-ipa",
     "crates/i2d64-core",
     "crates/i2d64-hle",
+    "crates/i2d64-android",
     "tools/i2d64-inspect",
 ]
 
