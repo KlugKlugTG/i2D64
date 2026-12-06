@@ -5886,15 +5886,10 @@ fn s_select(env: &mut Environment, regs: &mut Regs) {
     } else {
         std::ptr::null_mut()
     };
-    let r = unsafe {
-        libc::select(
-            maxhost,
-            if readfds != 0 { &mut host_r } else { std::ptr::null_mut() },
-            if writefds != 0 { &mut host_w } else { std::ptr::null_mut() },
-            if exceptfds != 0 { &mut host_e } else { std::ptr::null_mut() },
-            tv_ptr,
-        )
-    };
+    let rp: *mut libc::fd_set = if readfds != 0 { &mut host_r } else { std::ptr::null_mut() };
+    let wp: *mut libc::fd_set = if writefds != 0 { &mut host_w } else { std::ptr::null_mut() };
+    let ep: *mut libc::fd_set = if exceptfds != 0 { &mut host_e } else { std::ptr::null_mut() };
+    let r = unsafe { libc::select(maxhost, rp, wp, ep, tv_ptr) };
     if r < 0 {
         fail(env, regs, host_errno_darwin());
         return;
