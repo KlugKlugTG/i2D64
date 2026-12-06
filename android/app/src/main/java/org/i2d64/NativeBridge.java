@@ -37,10 +37,10 @@ public final class NativeBridge {
     public static native String nativeScanLibrary(String root);
 
     /**
-     * App icon bytes: u32 LE width, u32 LE height, then RGBA
-     * pixels. Null when the app has no decodable icon.
+     * App icon, Base64-encoded: u32 LE width, u32 LE height, then
+     * RGBA pixels. Empty string when the app has no decodable icon.
      */
-    public static native byte[] nativeLoadIcon(String path);
+    public static native String nativeLoadIcon(String path);
 
     /** Full inspection report (key=value lines) for an app path. */
     public static native String nativeInspectApp(String path);

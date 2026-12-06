@@ -409,8 +409,12 @@ final class LibraryScreen extends LinearLayout {
 
     static Bitmap decodeIcon(String path) {
         try {
-            byte[] raw = NativeBridge.nativeLoadIcon(path);
-            if (raw == null || raw.length < 8) {
+            String encoded = NativeBridge.nativeLoadIcon(path);
+            if (encoded == null || encoded.isEmpty()) {
+                return null;
+            }
+            byte[] raw = java.util.Base64.getDecoder().decode(encoded);
+            if (raw.length < 8) {
                 return null;
             }
             ByteBuffer bb = ByteBuffer.wrap(raw);

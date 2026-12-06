@@ -72,19 +72,15 @@ fn ensure_logger() {
 // JNI string helpers
 // ---------------------------------------------------------------------------
 
-fn from_jstring(env: &mut JNIEnv, raw: jstring) -> String {
-    if raw.is_null() {
-        return String::new();
-    }
-    let jstr = JString::from(raw);
-    match env.get_string(&jstr) {
-        Ok(s) => s.to_owned(),
+fn from_jstring(env: &mut JNIEnv, input: &JString) -> String {
+    match env.get_string(input) {
+        Ok(s) => s.to_string(),
         Err(_) => String::new(),
     }
 }
 
 fn to_jstring(env: &mut JNIEnv, text: &str) -> jstring {
-    match env.new_string(text) {
+    match env.new_string(text.to_owned()) {
         Ok(s) => s.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
@@ -234,6 +230,24 @@ fn parse_main_macho(data: &[u8]) -> Result<(i2d64_core::macho::ArchReport, MachO
     Ok((report, macho))
 }
 
+/// Standard-alphabet Base64 with padding (no line breaks), for
+/// shipping binary icon data inside a JNI string.
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // org.i2d64.NativeBridge
 // ---------------------------------------------------------------------------
@@ -320,10 +334,10 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeDeviceModels(
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeScanLibrary(
     mut env: JNIEnv,
     _class: JClass,
-    root: jstring,
+    root: JString,
 ) -> jstring {
     ensure_logger();
-    let root = from_jstring(&mut env, root);
+    let root = from_jstring(&mut env, &root);
     let (apps, errors) = i2d64_ipa::scan_directory(Path::new(&root));
     i2d64_log::log_info!(
         "library scan of {}: {} app(s), {} error(s)",
@@ -356,35 +370,29 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeScanLibrary(
     to_jstring(&mut env, &out)
 }
 
-/// `NativeBridge.nativeLoadIcon(path)` — the app's icon as a byte
-/// array: little-endian u32 width, u32 height, then RGBA pixels.
-/// Returns null when the app has no decodable icon.
+/// `NativeBridge.nativeLoadIcon(path)` — the app's icon, Base64
+/// encoded: little-endian u32 width, u32 height, then RGBA pixels.
+/// Returns an empty string when the app has no decodable icon.
 #[no_mangle]
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLoadIcon(
     mut env: JNIEnv,
     _class: JClass,
-    path: jstring,
-) -> jni::sys::jbyteArray {
-    let path = from_jstring(&mut env, path);
+    path: JString,
+) -> jstring {
+    let path = from_jstring(&mut env, &path);
     let info = match load_app_info(Path::new(&path)) {
         Ok(info) => info,
-        Err(_) => return std::ptr::null_mut(),
+        Err(_) => return to_jstring(&mut env, ""),
     };
     let img = match info.icon {
         Some(img) => img,
-        None => return std::ptr::null_mut(),
+        None => return to_jstring(&mut env, ""),
     };
     let mut bytes = Vec::with_capacity(8 + img.rgba.len());
     bytes.extend_from_slice(&img.width.to_le_bytes());
     bytes.extend_from_slice(&img.height.to_le_bytes());
     bytes.extend_from_slice(&img.rgba);
-    match env.new_byte_array(bytes.len() as jint) {
-        Ok(arr) => {
-            let _ = env.set_byte_array_region(&arr, 0, &bytes);
-            arr.into_raw()
-        }
-        Err(_) => std::ptr::null_mut(),
-    }
+    to_jstring(&mut env, &base64_encode(&bytes))
 }
 
 /// Build the `key=value` inspection report shared by the details
@@ -492,10 +500,10 @@ fn inspect_report(path: &Path) -> Result<String, String> {
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeInspectApp(
     mut env: JNIEnv,
     _class: JClass,
-    path: jstring,
+    path: JString,
 ) -> jstring {
     ensure_logger();
-    let path = from_jstring(&mut env, path);
+    let path = from_jstring(&mut env, &path);
     match inspect_report(Path::new(&path)) {
         Ok(report) => to_jstring(&mut env, &report),
         Err(e) => to_jstring(&mut env, &format!("error={}\n", sanitize(&e))),
@@ -510,10 +518,10 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeInspectApp(
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLaunchCheck(
     mut env: JNIEnv,
     _class: JClass,
-    path: jstring,
+    path: JString,
 ) -> jstring {
     ensure_logger();
-    let path = from_jstring(&mut env, path);
+    let path = from_jstring(&mut env, &path);
     let p = Path::new(&path);
     let mut out = String::new();
     let line = |out: &mut String, level: &str, msg: &str| {
@@ -656,13 +664,13 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCurrentSettings(
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     mut env: JNIEnv,
     _class: JClass,
-    device_id: jstring,
+    device_id: JString,
     auto_stub: jboolean,
     trace_hle: jboolean,
-    log_level: jstring,
+    log_level: JString,
 ) -> jstring {
-    let device_id = from_jstring(&mut env, device_id);
-    let log_level = from_jstring(&mut env, log_level);
+    let device_id = from_jstring(&mut env, &device_id);
+    let log_level = from_jstring(&mut env, &log_level);
     let effective = {
         let mut guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
         if DEVICE_MODELS.iter().any(|m| m.id == device_id) {
