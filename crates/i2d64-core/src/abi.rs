@@ -558,7 +558,7 @@ unsafe extern "C" {
 // up to a 16-byte multiple so the stack stays 16-byte aligned for the
 // Rust call (the guest sp is 16-byte aligned at a call, and each
 // stub push is 16 bytes, so alignment is preserved throughout).
-#[cfg(all(target_arch = "aarch64", unix))]
+#[cfg(all(target_arch = "aarch64", unix, target_os = "macos"))]
 core::arch::global_asm!(
     r#"
     .text
@@ -659,6 +659,180 @@ i2d64_host_entry_patch:
     str x9, [sp, #400]
     adrp x9, I2D64_CURRENT_ENV@PAGE
     add x9, x9, I2D64_CURRENT_ENV@PAGEOFF
+    ldr x0, [x9]
+    mov x1, x16
+    mov x2, sp
+    bl i2d64_dispatch_asm
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x17, [sp, #392]
+    ldr x30, [sp, #400]
+    ldr x15, [sp, #384]
+    ldr x16, [sp, #408]
+    subs x16, x16, #1
+    mov sp, x15
+    br x17
+
+    .globl i2d64_call_guest_asm
+    .type i2d64_call_guest_asm, %function
+i2d64_call_guest_asm:
+    stp x29, x30, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+    mov x19, x2
+    mov x20, x1
+    mov x21, x3
+    mov x22, sp
+    ldp x0, x1, [x19, #0]
+    ldp x2, x3, [x19, #16]
+    ldp x4, x5, [x19, #32]
+    ldp x6, x7, [x19, #48]
+    ldr x8, [x19, #64]
+    ldp q0, q1, [x19, #256]
+    ldp q2, q3, [x19, #272]
+    ldp q4, q5, [x19, #288]
+    ldp q6, q7, [x19, #304]
+    mov sp, x21
+    adr x30, i2d64_guest_return
+    br x20
+i2d64_guest_return:
+    stp x0, x1, [x19, #0]
+    stp q0, q1, [x19, #256]
+    mov sp, x22
+    ldp x19, x20, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x27, x28, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+    "#
+);
+
+// ELF variant (Linux/Android): identical except for the
+// page-relocation syntax used to address I2D64_CURRENT_ENV.
+#[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+
+    .globl i2d64_host_entry_call
+    .type i2d64_host_entry_call, %function
+i2d64_host_entry_call:
+    sub sp, sp, #416
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18, [sp, #144]
+    stp x19, x20, [sp, #152]
+    stp x21, x22, [sp, #168]
+    stp x23, x24, [sp, #184]
+    stp x25, x26, [sp, #200]
+    stp x27, x28, [sp, #216]
+    str x29, [sp, #232]
+    str x30, [sp, #240]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
+    add x9, sp, #416
+    str x9, [sp, #384]
+    str x30, [sp, #392]
+    str x30, [sp, #400]
+    adrp x9, :pg_hi21:I2D64_CURRENT_ENV
+    add x9, x9, :lo12:I2D64_CURRENT_ENV
+    ldr x0, [x9]
+    mov x1, x16
+    mov x2, sp
+    bl i2d64_dispatch_asm
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
+    ldr x30, [sp, #240]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x17, [sp, #384]
+    mov sp, x17
+    ret
+
+    .globl i2d64_host_entry_patch
+    .type i2d64_host_entry_patch, %function
+i2d64_host_entry_patch:
+    sub sp, sp, #416
+    str xzr, [sp, #408]
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18, [sp, #144]
+    stp x19, x20, [sp, #152]
+    stp x21, x22, [sp, #168]
+    stp x23, x24, [sp, #184]
+    stp x25, x26, [sp, #200]
+    stp x27, x28, [sp, #216]
+    str x29, [sp, #232]
+    str x30, [sp, #240]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
+    ldr x9, [sp, #416]
+    str x9, [sp, #128]
+    add x9, sp, #448
+    str x9, [sp, #384]
+    str x30, [sp, #392]
+    ldr x9, [sp, #432]
+    str x9, [sp, #400]
+    adrp x9, :pg_hi21:I2D64_CURRENT_ENV
+    add x9, x9, :lo12:I2D64_CURRENT_ENV
     ldr x0, [x9]
     mov x1, x16
     mov x2, sp
