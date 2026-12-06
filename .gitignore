@@ -1,0 +1,11 @@
+/target
+**/target
+.cargo/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+*.iml
+.idea/
+ci-log.txt
+*-results/

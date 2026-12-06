@@ -1,0 +1,959 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! [Environment]: the per-run state every host function receives.
+//!
+//! This mirrors touchHLE's `Environment`: one struct threaded through
+//! every HLE call, holding the memory manager, the dyld registry, the
+//! loaded images, the thread table and (type-erased, to avoid a crate
+//! cycle) the HLE layer's own state.
+//!
+//! Dispatch is serialized with a reentrant lock: guest threads run
+//! truly in parallel, but HLE implementations are written in
+//! touchHLE's single-threaded style (`&mut Environment`). The lock is
+//! reentrant because HLE code calls back into guest code (callbacks,
+//! `objc_msgSend` to a guest IMP) which may re-enter HLE on the same
+//! thread. This is a correctness-first v1 trade-off; see
+//! LIMITATIONS.md.
+
+use crate::abi::{HostFn, Regs};
+use crate::dyld::DyldRegistry;
+use crate::loader::LoadedImage;
+use crate::macho::MachO;
+use crate::memory::MemoryManager;
+use crate::patcher::{PatchKind, PatchSite, TrampolinePool, PATCH_INDEX_TAG};
+use crate::settings::{Settings, UnimplementedBehavior};
+use crate::thread::ThreadManager;
+use i2d64_log::{log_dbg, log_error, log_once, log_warn, CrashReport};
+use std::any::Any;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Condvar, Mutex};
+
+/// Panic payload used when an unimplemented-symbol stop must unwind
+/// instead of exiting the process (tests and the desktop runner).
+#[derive(Debug)]
+pub struct GuestStop {
+    pub reason: String,
+    /// `Some(code)` when the stop is a guest `exit(code)` request,
+    /// `None` for an unimplemented-symbol / fatal stop.
+    pub exit_code: Option<i32>,
+}
+
+/// Outcome of a guest run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Guest entry returned this exit code.
+    Exited(i32),
+    /// Guest called `exit(code)` (HLE requested process termination
+    /// but a handler intercepted it).
+    GuestExit(i32),
+    /// Stopped on an unimplemented symbol / fatal HLE error.
+    Stopped(String),
+}
+
+pub struct ReentrantState {
+    owner: Option<std::thread::ThreadId>,
+    count: u32,
+}
+
+/// A small reentrant mutex with owner tracking (see module docs).
+pub struct ReentrantMutex {
+    state: Mutex<ReentrantState>,
+    condvar: Condvar,
+}
+
+impl ReentrantMutex {
+    pub fn new() -> ReentrantMutex {
+        ReentrantMutex {
+            state: Mutex::new(ReentrantState {
+                owner: None,
+                count: 0,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+
+    pub fn lock(&self) -> ReentrantGuard<'_> {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(me);
+                    state.count = 1;
+                    break;
+                }
+                Some(owner) if owner == me => {
+                    state.count += 1;
+                    break;
+                }
+                Some(_) => {
+                    state = self
+                        .condvar
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+        ReentrantGuard { mutex: self }
+    }
+
+    /// Release the lock completely and return the recursion count.
+    /// Blocking HLE calls (pthread_cond_wait, queue sync waits) use
+    /// this so other guest threads can enter the environment while
+    /// this thread waits; [reacquire] restores the count afterwards.
+    /// The caller must not touch the Environment between the two.
+    pub fn release_all(&self) -> u32 {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner == Some(me) {
+            let count = state.count;
+            state.owner = None;
+            state.count = 0;
+            self.condvar.notify_all();
+            count
+        } else {
+            0
+        }
+    }
+
+    /// Restore a count previously returned by [release_all].
+    pub fn reacquire(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match state.owner {
+                None => {
+                    state.owner = Some(me);
+                    state.count = count;
+                    break;
+                }
+                Some(owner) if owner == me => {
+                    state.count += count;
+                    break;
+                }
+                Some(_) => {
+                    state = self
+                        .condvar
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    fn unlock(&self) {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.owner == Some(me) {
+            state.count = state.count.saturating_sub(1);
+            if state.count == 0 {
+                state.owner = None;
+                self.condvar.notify_all();
+            }
+        }
+    }
+}
+
+impl Default for ReentrantMutex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct ReentrantGuard<'a> {
+    mutex: &'a ReentrantMutex,
+}
+
+impl Drop for ReentrantGuard<'_> {
+    fn drop(&mut self) {
+        self.mutex.unlock();
+    }
+}
+
+impl std::fmt::Debug for ReentrantMutex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReentrantMutex")
+    }
+}
+
+/// One unimplemented symbol that guest code hit and (in auto-stub /
+/// return-zero mode) was faked with a return of 0: how often, and
+/// where it was first called from. The first-hit caller is what
+/// makes the log actionable; later hits only bump the counter.
+#[derive(Debug, Clone)]
+pub struct AutoStubHit {
+    pub count: u32,
+    pub first_caller: String,
+    pub first_pc: u64,
+}
+
+/// The structured log block for an unimplemented-symbol hit.
+///
+/// Format contract (kept stable on purpose — humans skim it, agents
+/// grep it): the first line is
+/// `[tag] symbol=<name> action=<what> caller=<symbolicated caller> pc=<hex> image=<image>`,
+/// followed by indented lines saying what happened, what was done
+/// about it, and how to fix it.
+fn unimplemented_log_text(
+    tag: &str,
+    symbol: &str,
+    action: &str,
+    consequence: &str,
+    caller: &str,
+    pc: u64,
+    image: &str,
+) -> String {
+    format!(
+        "{tag} symbol={symbol} action={action} caller={caller} pc={pc:#018x} image={image}\n  \
+         guest called `{symbol}`, which i2D64 does not implement yet; {consequence}\n  \
+         to fix: implement `{symbol}` in crates/i2d64-hle (register it in the matching \
+         framework module; see LIMITATIONS.md). If the name looks like a variant \
+         (leading `_`, `_$s...` Swift mangling, `OBJC_CLASS_$_...`), check the HLE \
+         registry spelling first\n  \
+         repeats of this symbol are counted silently; see the run summary / crash report"
+    )
+}
+
+/// Zero the return registers the way a faked return of 0 does
+/// (x0, x1 and the low float result register).
+fn fake_zero_return(regs: &mut Regs) {
+    regs.set_ret_int(0);
+    regs.set_ret_int2(0);
+    regs.v[0] = [0, 0];
+}
+
+/// Everything one guest run needs. Constructed by the host (desktop
+/// CLI, Android JNI, or a test), filled in by the loader, then handed
+/// to guest code.
+pub struct Environment {
+    pub settings: Settings,
+    pub memory: MemoryManager,
+    pub dyld: DyldRegistry,
+    pub images: Vec<LoadedImage>,
+    /// Paths already loaded (dedupe for recursive dylib loading).
+    pub loaded_paths: HashSet<PathBuf>,
+    /// Install name -> image index.
+    pub images_by_install_name: HashMap<String, usize>,
+    /// Defined guest symbols (name -> runtime address), from export
+    /// tries and symbol tables.
+    pub defined_symbols: HashMap<String, u64>,
+    /// HLE-provided data symbols (name -> guest address of the
+    /// variable): `environ`, `__stdinp`, `OBJC_CLASS_$_NSString`, ...
+    /// Checked by the loader before the host-stub registry, since a
+    /// data bind must receive the variable's address, not a stub.
+    pub hle_variables: HashMap<String, GuestUSize>,
+    pub patch_sites: Vec<PatchSite>,
+    pub trampolines: Option<TrampolinePool>,
+    /// Stub address -> host-function index.
+    pub host_stubs: HashMap<u64, u32>,
+    /// Missing-symbol stub index -> symbol name (for lazy binds we
+    /// resolved eagerly to the unimplemented handler).
+    pub missing_stub_names: HashMap<u32, String>,
+    /// Unimplemented symbols hit this run (auto-stub / return-zero
+    /// fakes), keyed by symbol name. See [AutoStubHit]. Listed in
+    /// crash reports and drained by [Environment::log_auto_stub_summary].
+    pub auto_stub_hits: HashMap<String, AutoStubHit>,
+    /// Index currently being dispatched (for the missing-symbol
+    /// handler; saved/restored around nested dispatch).
+    pub current_dispatch_index: u32,
+    /// Darwin syscall handler, registered by the HLE layer.
+    pub syscall_fn: Option<HostFn>,
+    /// Called after an image's fixups are applied (the HLE layer uses
+    /// this to register ObjC classes/categories/protocols).
+    pub on_image_loaded: Option<fn(&mut Environment, usize)>,
+    pub threads: ThreadManager,
+    /// App sandbox root: guest paths are mapped under here.
+    pub sandbox_root: PathBuf,
+    /// The .app bundle directory, if known.
+    pub app_bundle: Option<PathBuf>,
+    /// Where crash reports go (empty = disabled).
+    pub crash_report_path: Option<PathBuf>,
+    /// When true, an unimplemented-symbol stop panics with
+    /// [GuestStop] instead of exiting the process (tests).
+    pub panic_on_stop: bool,
+    /// Set when the guest asked to exit (run loop should wind down).
+    pub exit_requested: std::sync::atomic::AtomicBool,
+    pub exit_code: Mutex<Option<i32>>,
+    /// Type-erased HLE state (i2d64-hle's `State`).
+    pub hle_state: Option<Box<dyn Any + Send>>,
+    /// The dispatch lock (see module docs).
+    pub lock: ReentrantMutex,
+    /// App metadata for crash reports.
+    pub app_name: String,
+    pub app_arch: String,
+    /// Mach-O of the main executable (kept for symbolication helpers).
+    pub main_macho: Option<MachO>,
+    /// When the run started.
+    pub started_at: std::time::Instant,
+}
+
+impl Environment {
+    pub fn new(settings: Settings) -> Environment {
+        Environment {
+            settings,
+            memory: MemoryManager::new(),
+            dyld: DyldRegistry::new(),
+            images: Vec::new(),
+            loaded_paths: HashSet::new(),
+            images_by_install_name: HashMap::new(),
+            defined_symbols: HashMap::new(),
+            hle_variables: HashMap::new(),
+            patch_sites: Vec::new(),
+            trampolines: None,
+            host_stubs: HashMap::new(),
+            missing_stub_names: HashMap::new(),
+            auto_stub_hits: HashMap::new(),
+            current_dispatch_index: 0,
+            syscall_fn: None,
+            on_image_loaded: None,
+            threads: ThreadManager::new(),
+            sandbox_root: std::env::temp_dir(),
+            app_bundle: None,
+            crash_report_path: None,
+            panic_on_stop: false,
+            exit_requested: std::sync::atomic::AtomicBool::new(false),
+            exit_code: Mutex::new(None),
+            hle_state: None,
+            lock: ReentrantMutex::new(),
+            app_name: String::new(),
+            app_arch: String::new(),
+            main_macho: None,
+            started_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Borrow the HLE layer state. Panics if not installed — the host
+    /// must call `i2d64_hle::register_all` before running guest code.
+    pub fn hle<T: 'static>(&mut self) -> &mut T {
+        self.hle_state
+            .as_deref_mut()
+            .and_then(|b| b.downcast_mut::<T>())
+            .expect("HLE state not installed; call i2d64_hle::register_all first")
+    }
+
+    pub fn hle_opt<T: 'static>(&mut self) -> Option<&mut T> {
+        self.hle_state
+            .as_deref_mut()
+            .and_then(|b| b.downcast_mut::<T>())
+    }
+
+    pub fn set_hle_state<T: 'static + Send>(&mut self, state: T) {
+        self.hle_state = Some(Box::new(state));
+    }
+
+    pub fn lock_env(&self) -> ReentrantGuard<'_> {
+        self.lock.lock()
+    }
+
+    /// Entry point from assembly trampolines: lock first, then form
+    /// `&mut` references (see module docs for why).
+    ///
+    /// # Safety
+    /// `env` must point at a live Environment for the duration of the
+    /// call (the trampolines guarantee this via `I2D64_CURRENT_ENV`),
+    /// and `regs` at a valid saved register file.
+    pub unsafe fn dispatch_from_asm(env: *mut Environment, index: u32, regs: *mut Regs) {
+        // SAFETY: forwarded from the caller contract above.
+        let env_ref = unsafe { &*env };
+        let _guard = env_ref.lock_env();
+        // SAFETY: we hold the environment lock; no other thread is
+        // inside HLE code on this environment right now.
+        let env_mut = unsafe { &mut *env };
+        // SAFETY: regs is the trampoline's saved register file.
+        let regs_mut = unsafe { &mut *regs };
+        // A GuestStop panic (guest exit() or an unimplemented-symbol
+        // stop in test mode) must not unwind through the hand-written
+        // trampoline frames — they carry no unwind info. Catch it
+        // here: in a real guest run, terminate the guest process;
+        // in test mode, resume the unwind toward the host-side
+        // catcher (tests call dispatch host-side, so no asm frame
+        // is crossed).
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env_mut.dispatch_locked(index, regs_mut);
+        })) {
+            Ok(()) => {}
+            Err(payload) => {
+                if let Some(stop) = payload.downcast_ref::<GuestStop>() {
+                    if !env_mut.panic_on_stop {
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                        let _ = std::io::stderr().flush();
+                        let code = stop.exit_code.unwrap_or(70);
+                        // SAFETY: _exit never returns.
+                        unsafe { libc_exit(code) }
+                    }
+                }
+                std::panic::resume_unwind(payload);
+            }
+        }
+    }
+
+    /// Dispatch a host-function index (or patch index). Caller must
+    /// hold the environment lock or be single-threaded (tests).
+    pub fn dispatch(&mut self, index: u32, regs: &mut Regs) {
+        self.dispatch_locked(index, regs);
+    }
+
+    fn dispatch_locked(&mut self, index: u32, regs: &mut Regs) {
+        if index & PATCH_INDEX_TAG != 0 {
+            let site_id = index & !PATCH_INDEX_TAG;
+            self.dispatch_patch(site_id, regs);
+            return;
+        }
+        let previous = self.current_dispatch_index;
+        self.current_dispatch_index = index;
+        match self.dyld.entry(index).map(|e| (e.name.clone(), e.func)) {
+            Some((name, func)) => {
+                if i2d64_log::trace_hle_calls_enabled() {
+                    i2d64_log::record_call(format!(
+                        "{name} (guest pc {:#x})",
+                        regs.pc
+                    ));
+                }
+                func(self, regs);
+            }
+            None => {
+                self.unimplemented(&format!("<host function #{index}>"), regs);
+            }
+        }
+        self.current_dispatch_index = previous;
+    }
+
+    fn dispatch_patch(&mut self, site_id: u32, regs: &mut Regs) {
+        let Some(site) = self.patch_sites.get(site_id as usize).copied() else {
+            log_error!("patch dispatch for unknown site {site_id}");
+            regs.set_ret_int(0);
+            return;
+        };
+        match site.kind {
+            PatchKind::Syscall => {
+                let nr = regs.x[16] as u32;
+                if i2d64_log::trace_hle_calls_enabled() {
+                    i2d64_log::record_call(format!("syscall {nr} (guest pc {:#x})", site.addr));
+                }
+                match self.syscall_fn {
+                    Some(func) => func(self, regs),
+                    None => {
+                        self.unimplemented(&format!("Darwin syscall {nr}"), regs);
+                    }
+                }
+            }
+            PatchKind::TlsRead { rt } => {
+                let tls = self.threads.current_tls_base();
+                if (rt as usize) < regs.x.len() {
+                    regs.x[rt as usize] = tls;
+                }
+                regs.x[0] = tls;
+            }
+        }
+    }
+
+    /// Guest code called a symbol that is not implemented.
+    ///
+    /// Behaviour, in priority order:
+    /// 1. `settings.auto_stub` on: fake a return of 0 and keep
+    ///    running. Logged loudly (see [unimplemented_log_text]) and
+    ///    counted in [Environment::auto_stub_hits].
+    /// 2. `settings.unimplemented_behavior == ReturnZero`: same fake
+    ///    return, with the same logging shape.
+    /// 3. Otherwise: stop the run with a crash report.
+    ///
+    /// Every hit is counted before branching, so crash reports and
+    /// the end-of-run summary can list exactly what is missing.
+    pub fn unimplemented(&mut self, symbol: &str, regs: &mut Regs) {
+        let caller = self.symbolicate(regs.pc);
+        let caller_text = caller.as_deref().unwrap_or("<unknown>");
+        let image = self
+            .image_name_for_pc(regs.pc)
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let hit_count = {
+            let hit = self
+                .auto_stub_hits
+                .entry(symbol.to_string())
+                .or_insert_with(|| AutoStubHit {
+                    count: 0,
+                    first_caller: caller_text.to_string(),
+                    first_pc: regs.pc,
+                });
+            hit.count += 1;
+            hit.count
+        };
+        let first_hit = hit_count == 1;
+
+        if self.settings.auto_stub {
+            if first_hit {
+                log_warn!(
+                    "{}",
+                    unimplemented_log_text(
+                        "[auto-stub]",
+                        symbol,
+                        "auto-stub (fake return 0)",
+                        "auto-stub returned 0 (x0/x1/v0 zeroed) so the app keeps \
+                         running; the real result may differ and the app may \
+                         misbehave later because of this",
+                        caller_text,
+                        regs.pc,
+                        &image,
+                    )
+                );
+            } else {
+                log_dbg!(
+                    "[auto-stub] symbol={symbol} repeat hit #{hit_count} caller={caller_text} pc={:#018x} image={image}",
+                    regs.pc
+                );
+            }
+            i2d64_log::record_call(format!(
+                "AUTO-STUB {symbol} from {:#x} (hit #{hit_count})",
+                regs.pc
+            ));
+            fake_zero_return(regs);
+            return;
+        }
+
+        match self.settings.unimplemented_behavior {
+            UnimplementedBehavior::ReturnZero => {
+                if first_hit {
+                    log_warn!(
+                        "{}",
+                        unimplemented_log_text(
+                            "[unimplemented]",
+                            symbol,
+                            "return-zero",
+                            "returned 0 per the unimplemented_behavior setting; \
+                             the real result may differ",
+                            caller_text,
+                            regs.pc,
+                            &image,
+                        )
+                    );
+                } else {
+                    log_dbg!(
+                        "[unimplemented] symbol={symbol} repeat hit #{hit_count} caller={caller_text} pc={:#018x} image={image}",
+                        regs.pc
+                    );
+                }
+                i2d64_log::record_call(format!(
+                    "RETURN-ZERO {symbol} from {:#x} (hit #{hit_count})",
+                    regs.pc
+                ));
+                fake_zero_return(regs);
+            }
+            UnimplementedBehavior::StopWithReport => {
+                log_error!(
+                    "{}",
+                    unimplemented_log_text(
+                        "[unimplemented]",
+                        symbol,
+                        "stop-with-report",
+                        "the run was stopped with a crash report",
+                        caller_text,
+                        regs.pc,
+                        &image,
+                    )
+                );
+                i2d64_log::record_call(format!(
+                    "UNIMPLEMENTED {symbol} from {:#x}",
+                    regs.pc
+                ));
+                let reason = format!(
+                    "Unimplemented symbol {symbol} called from {}",
+                    caller.as_deref().unwrap_or("unknown code")
+                );
+                self.stop_with_report(&reason, regs);
+            }
+        }
+    }
+
+    /// Log (and clear) every unimplemented symbol that was faked
+    /// with a return of 0 this run, with hit counts and first
+    /// callers. Called automatically on the stop-with-report path;
+    /// hosts should also call it when a run ends normally, so the
+    /// log always answers "what is still missing?".
+    pub fn log_auto_stub_summary(&mut self) {
+        if self.auto_stub_hits.is_empty() {
+            return;
+        }
+        let tag = if self.settings.auto_stub {
+            "[auto-stub]"
+        } else {
+            "[unimplemented]"
+        };
+        let mut hits: Vec<(String, AutoStubHit)> = self.auto_stub_hits.drain().collect();
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        let total: u32 = hits.iter().map(|(_, hit)| hit.count).sum();
+        let mut text = format!(
+            "{tag} summary: {} unique unimplemented symbol(s), {total} faked call(s) this run:",
+            hits.len()
+        );
+        for (symbol, hit) in &hits {
+            text.push_str(&format!(
+                "\n  symbol={symbol} hits={} first_caller={} first_pc={:#018x}",
+                hit.count, hit.first_caller, hit.first_pc
+            ));
+        }
+        text.push_str(
+            "\n  to fix: implement these symbols in crates/i2d64-hle (see LIMITATIONS.md)",
+        );
+        log_warn!("{text}");
+    }
+
+    /// Name of the loaded image containing `pc`, if any.
+    pub fn image_name_for_pc(&self, pc: u64) -> Option<String> {
+        self.images
+            .iter()
+            .find(|img| pc >= img.runtime_base && pc < img.runtime_base + img.size)
+            .map(|img| img.name.clone())
+    }
+
+    /// Terminate the guest process with `code` (guest `exit()` /
+    /// `_exit()` / `abort()` after HLE cleanup). Panics with
+    /// [GuestStop] carrying the code when `panic_on_stop` (tests and
+    /// the desktop runner catch it as `RunOutcome::GuestExit`);
+    /// otherwise exits the host process directly — on Android the
+    /// guest runs in its own process, so that is exactly right.
+    pub fn exit_process(&mut self, code: i32) -> ! {
+        self.request_exit(code);
+        if self.panic_on_stop {
+            panic!(GuestStop {
+                reason: format!("guest exited with code {code}"),
+                exit_code: Some(code),
+            });
+        }
+        // SAFETY: _exit never returns; flush stdio explicitly
+        // because _exit skips destructors (the HLE layer already
+        // flushed guest stdio buffers before calling us).
+        unsafe {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            libc_exit(code);
+        }
+    }
+
+    /// Write a crash report for `reason`, then stop the run: panic
+    /// with [GuestStop] when `panic_on_stop` (tests), otherwise exit
+    /// the (guest) process. On Android the guest runs in its own
+    /// process, so exiting here is exactly right and the main process
+    /// picks the report up from disk.
+    pub fn stop_with_report(&mut self, reason: &str, regs: &Regs) -> ! {
+        let mut report = self.make_crash_report(reason, regs);
+        // Drain the faked-symbol list into the log before capturing
+        // buffers, so the summary lines are part of the report too.
+        self.log_auto_stub_summary();
+        report.capture_buffers();
+        if self.settings.crash_reports_enabled {
+            if let Some(path) = &self.crash_report_path {
+                if let Err(err) = report.write_to(path) {
+                    log_error!("failed to write crash report to {path:?}: {err}");
+                }
+            }
+        }
+        if self.panic_on_stop {
+            panic!(GuestStop {
+                reason: reason.to_string(),
+                exit_code: None,
+            });
+        }
+        log_error!("stopping guest process: {reason}");
+        // SAFETY: _exit never returns and needs no cleanup; stdio and
+        // the log file are flushed explicitly first because _exit
+        // skips destructors.
+        unsafe {
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            libc_exit(70);
+        }
+    }
+
+    /// Build a crash report from the current state.
+    pub fn make_crash_report(&self, reason: &str, regs: &Regs) -> CrashReport {
+        let mut report = CrashReport::new(reason.to_string());
+        report.guest_pc = Some(regs.pc);
+        report.nearest_symbol = self.symbolicate(regs.pc);
+        report.app_name = self.app_name.clone();
+        report.app_arch = self.app_arch.clone();
+        report.device_info = format!(
+            "device model {} ({})",
+            self.settings.device_model().marketing_name,
+            self.settings.device_model().model_identifier
+        );
+        let mut registers = Vec::new();
+        for i in 0..29 {
+            registers.push((format!("x{i}"), regs.x[i]));
+        }
+        registers.push(("fp".to_string(), regs.x[29]));
+        registers.push(("lr".to_string(), regs.guest_lr));
+        registers.push(("sp".to_string(), regs.sp));
+        report.registers = registers;
+        report.images = self
+            .images
+            .iter()
+            .map(|img| {
+                format!(
+                    "{} base={:#x} slide={:#x} ({})",
+                    img.name, img.runtime_base, img.slide, img.path
+                )
+            })
+            .collect();
+        report.memory_map = self
+            .memory
+            .regions()
+            .iter()
+            .map(|r| r.describe())
+            .collect();
+        report.auto_stubbed = {
+            let mut hits: Vec<(&String, &AutoStubHit)> =
+                self.auto_stub_hits.iter().collect();
+            hits.sort_by(|a, b| a.0.cmp(b.0));
+            hits.iter()
+                .map(|(symbol, hit)| {
+                    format!(
+                        "{symbol} x{} (first from {} pc {:#018x})",
+                        hit.count, hit.first_caller, hit.first_pc
+                    )
+                })
+                .collect()
+        };
+        report
+    }
+
+    /// Best-effort "image + offset" (and defined symbol if the PC is
+    /// inside one) for a guest PC.
+    pub fn symbolicate(&self, pc: u64) -> Option<String> {
+        if pc == 0 {
+            return None;
+        }
+        for image in &self.images {
+            if pc >= image.runtime_base && pc < image.runtime_base + image.size {
+                let offset = pc - image.runtime_base;
+                // Nearest defined symbol at or below pc in this image.
+                let mut best: Option<(&String, u64)> = None;
+                for (name, addr) in &self.defined_symbols {
+                    if *addr <= pc && (best.is_none() || *addr > best.unwrap().1) {
+                        // Only consider symbols from this image's range
+                        // by checking the defining image implicitly via
+                        // address range: defined_symbols values are
+                        // runtime addresses, so the range check on the
+                        // symbol itself works.
+                        if *addr >= image.runtime_base {
+                            best = Some((name, *addr));
+                        }
+                    }
+                }
+                return Some(match best {
+                    Some((name, addr)) => {
+                        format!("{}+{:#x} ({})", image.name, pc - addr, name)
+                    }
+                    None => format!("{}+{:#x}", image.name, offset),
+                });
+            }
+        }
+        None
+    }
+
+    pub fn host_stub_index(&self, addr: u64) -> Option<u32> {
+        self.host_stubs.get(&addr).copied()
+    }
+
+    /// Register an HLE data symbol at a guest address. The first
+    /// registration wins (later duplicates are ignored), matching
+    /// dyld's flat-namespace first-definition rule.
+    pub fn register_hle_variable(&mut self, name: &str, addr: GuestUSize) {
+        self.hle_variables.entry(name.to_string()).or_insert(addr);
+    }
+
+    /// Allocate (or reuse) a trampoline stub for `symbol`. Returns
+    /// `None` if the symbol is not registered or the pool is full.
+    pub fn host_stub_for_symbol(&mut self, symbol: &str) -> Option<u64> {
+        let index = self.dyld.lookup(symbol)?;
+        self.host_stub_for_index(index)
+    }
+
+    pub fn host_stub_for_index(&mut self, index: u32) -> Option<u64> {
+        if let Some((&addr, _)) = self.host_stubs.iter().find(|(_, &i)| i == index) {
+            return Some(addr);
+        }
+        if self.trampolines.is_none() {
+            return None;
+        }
+        // Allocate, growing the pool by mapping more pages after it
+        // when full (the pool is mapped RWX for the whole run; see
+        // loader docs for why that is acceptable here).
+        let mut pool = self.trampolines.take().unwrap();
+        let mut addr = pool.alloc_host_stub(index);
+        if addr.is_none() {
+            let old_base = pool.base();
+            let old_cap = pool.capacity() as u64;
+            let grow_by: u64 = 4 * 1024 * 1024;
+            let grow_at = old_base + old_cap;
+            if self
+                .memory
+                .map_fixed(
+                    grow_at,
+                    grow_by,
+                    crate::memory::PROT_READ
+                        | crate::memory::PROT_WRITE
+                        | crate::memory::PROT_EXEC,
+                    "host trampolines (grown)",
+                )
+                .is_ok()
+            {
+                pool.grow((old_cap + grow_by) as usize);
+                addr = pool.alloc_host_stub(index);
+            }
+        }
+        self.trampolines = Some(pool);
+        let addr = addr?;
+        self.host_stubs.insert(addr, index);
+        Some(addr)
+    }
+
+    /// Create the shared host-stub trampoline pool near `hint` if it
+    /// does not exist yet. Called by the loader before fixups.
+    pub fn ensure_host_pool(&mut self, hint: u64) -> Result<(), crate::memory::MemError> {
+        if self.trampolines.is_some() {
+            return Ok(());
+        }
+        let size: u64 = 16 * 1024 * 1024;
+        let base = self.memory.reserve(size, 0x1000, hint, "host trampolines")?;
+        self.memory.map_fixed(
+            base,
+            size,
+            crate::memory::PROT_READ
+                | crate::memory::PROT_WRITE
+                | crate::memory::PROT_EXEC,
+            "host trampolines",
+        )?;
+        self.trampolines = Some(TrampolinePool::new(
+            base,
+            size as usize,
+            crate::abi::host_entry_call_addr(),
+            crate::abi::host_entry_patch_addr(),
+        ));
+        Ok(())
+    }
+
+    /// Request guest exit (run loop winds down, entry returns).
+    pub fn request_exit(&self, code: i32) {
+        *self.exit_code.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+        self.exit_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn take_exit_code(&self) -> Option<i32> {
+        *self.exit_code.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Log once that a subsystem is unavailable in this build. Used by
+    /// frameworks that honestly return "unavailable" results.
+    pub fn log_unavailable_once(&self, what: &str) {
+        log_once!("{} is not available in this build; returning an unavailable result", what);
+    }
+}
+
+#[cfg(unix)]
+fn libc_exit(code: i32) -> ! {
+    unsafe extern "C" {
+        fn _exit(status: i32) -> !;
+    }
+    // SAFETY: _exit terminates the process with `code`.
+    unsafe { _exit(code) }
+}
+
+#[cfg(not(unix))]
+fn libc_exit(code: i32) -> ! {
+    std::process::exit(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::Regs;
+
+    fn answer(env: &mut Environment, regs: &mut Regs) {
+        let _ = env;
+        regs.set_ret_int(42);
+    }
+
+    #[test]
+    fn dispatch_registered_function() {
+        let mut env = Environment::new(Settings {
+            unimplemented_behavior: UnimplementedBehavior::ReturnZero,
+            ..Settings::default()
+        });
+        let index = env.dyld.register("answer", answer);
+        let mut regs = Regs::new();
+        env.dispatch(index, &mut regs);
+        assert_eq!(regs.x[0], 42);
+    }
+
+    #[test]
+    fn unimplemented_return_zero() {
+        let mut env = Environment::new(Settings {
+            unimplemented_behavior: UnimplementedBehavior::ReturnZero,
+            ..Settings::default()
+        });
+        env.panic_on_stop = true;
+        let mut regs = Regs::new();
+        regs.x[0] = 123;
+        env.unimplemented("definitely_missing_symbol", &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn auto_stub_fakes_return_instead_of_stopping() {
+        // auto_stub must override the default StopWithReport
+        // behaviour: no panic even with panic_on_stop on, return
+        // registers zeroed, and the hit recorded for the summary.
+        let mut env = Environment::new(Settings {
+            auto_stub: true,
+            ..Settings::default()
+        });
+        env.panic_on_stop = true;
+        let mut regs = Regs::new();
+        regs.x[0] = 123;
+        regs.x[1] = 456;
+        env.unimplemented("auto_stubbed_symbol", &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(regs.x[1], 0);
+        assert_eq!(env.auto_stub_hits["auto_stubbed_symbol"].count, 1);
+        env.unimplemented("auto_stubbed_symbol", &mut regs);
+        assert_eq!(env.auto_stub_hits["auto_stubbed_symbol"].count, 2);
+        // The summary reports each symbol once and drains the map.
+        env.log_auto_stub_summary();
+        assert!(env.auto_stub_hits.is_empty());
+    }
+
+    #[test]
+    fn unimplemented_stop_panics_in_test_mode() {
+        let mut env = Environment::new(Settings::default());
+        env.panic_on_stop = true;
+        env.settings.crash_reports_enabled = false;
+        let mut regs = Regs::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            env.unimplemented("missing_stop_symbol", &mut regs);
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn reentrant_lock_nests() {
+        let env = Environment::new(Settings::default());
+        let _g1 = env.lock_env();
+        let _g2 = env.lock_env();
+        drop(_g2);
+        drop(_g1);
+    }
+}

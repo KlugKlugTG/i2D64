@@ -1,0 +1,14 @@
+[package]
+name = "i2d64-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Mach-O loader, dyld HLE registry, memory manager, patcher and ABI bridge for i2D64"
+
+[dependencies]
+i2d64-log = { path = "../i2d64-log" }
+
+[lints]
+workspace = true

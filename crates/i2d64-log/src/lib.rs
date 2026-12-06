@@ -1,0 +1,494 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! Logging, guest->host call tracing and crash reports.
+//!
+//! Like touchHLE, this crate owns the `log_*!` macros used across the
+//! workspace. Every line goes to stderr, optionally to a log file, and
+//! into a bounded in-memory ring so a crash report can include the last
+//! lines without re-reading the file.
+//!
+//! The ring sizes are the ones the crash screen promises: the last 200
+//! log lines and the last 64 traced calls.
+
+#![allow(non_snake_case)]
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Version reported in crash reports. The workspace version is the single
+/// source of truth so the Android shell and the core cannot disagree.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How many log lines are kept for crash reports.
+pub const LOG_RING_CAPACITY: usize = 512;
+/// How many traced guest->host calls are kept for crash reports.
+pub const CALL_RING_CAPACITY: usize = 64;
+/// How many log lines a crash report includes at most.
+pub const CRASH_LOG_LINES: usize = 200;
+
+/// Verbosity of a log line. Ordering is by importance.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Error = 1,
+    Warn = 2,
+    Info = 3,
+    Debug = 4,
+    Trace = 5,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Error => "ERROR",
+            Level::Warn => "WARN",
+            Level::Info => "INFO",
+            Level::Debug => "DEBUG",
+            Level::Trace => "TRACE",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Level> {
+        match name.to_ascii_lowercase().as_str() {
+            "error" => Some(Level::Error),
+            "warn" | "warning" => Some(Level::Warn),
+            "info" => Some(Level::Info),
+            "debug" => Some(Level::Debug),
+            "trace" => Some(Level::Trace),
+            "off" => None,
+            _ => None,
+        }
+    }
+}
+
+/// Runtime logging configuration, set once by the host (desktop CLI,
+/// Android JNI entry or a test) via [init].
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// Global minimum level. `None` silences everything.
+    pub level: Option<Level>,
+    /// Module-path prefixes for which debug logging is enabled even when
+    /// the global level is below [Level::Debug], e.g. `i2d64_hle::uikit`.
+    pub debug_modules: Vec<String>,
+    /// Trace every guest->host HLE call into the call ring.
+    pub trace_hle_calls: bool,
+    /// Trace guest->host transitions (entry/exit of the dispatcher).
+    pub trace_transitions: bool,
+    /// Optional file every line is also written to.
+    pub log_file: Option<std::path::PathBuf>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            level: Some(Level::Info),
+            debug_modules: Vec::new(),
+            trace_hle_calls: false,
+            trace_transitions: false,
+            log_file: None,
+        }
+    }
+}
+
+struct Logger {
+    config: Config,
+    file: Option<File>,
+    lines: VecDeque<String>,
+    calls: VecDeque<String>,
+}
+
+impl Logger {
+    fn new(config: Config) -> Logger {
+        let file = config.log_file.as_ref().and_then(|path| {
+            std::fs::File::create(path)
+                .map_err(|err| {
+                    eprintln!("i2d64-log: cannot create log file {path:?}: {err}");
+                })
+                .ok()
+        });
+        Logger {
+            config,
+            file,
+            lines: VecDeque::with_capacity(LOG_RING_CAPACITY),
+            calls: VecDeque::with_capacity(CALL_RING_CAPACITY),
+        }
+    }
+
+    fn enabled(&self, level: Level) -> bool {
+        match self.config.level {
+            Some(min) => level <= min,
+            None => false,
+        }
+    }
+
+    fn module_debug_enabled(&self, module_path: &str) -> bool {
+        if self.enabled(Level::Debug) {
+            return true;
+        }
+        self.config
+            .debug_modules
+            .iter()
+            .any(|prefix| module_path.starts_with(prefix.as_str()))
+    }
+
+    fn emit(&mut self, level: Level, module_path: &str, message: &str) {
+        if !self.enabled(level) {
+            return;
+        }
+        let line = format!("[{}] {}: {}", level.as_str(), module_path, message);
+        eprintln!("{line}");
+        if let Some(file) = self.file.as_mut() {
+            let _ = writeln!(file, "{line}");
+        }
+        push_ring(&mut self.lines, LOG_RING_CAPACITY, line);
+    }
+}
+
+fn push_ring(ring: &mut VecDeque<String>, capacity: usize, value: String) {
+    if capacity == 0 {
+        return;
+    }
+    if ring.len() >= capacity {
+        ring.pop_front();
+    }
+    ring.push_back(value);
+}
+
+static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
+
+/// Install the global logger. Calling again replaces the configuration
+/// (and re-opens the log file), which is what the Android shell wants
+/// when settings change between runs.
+pub fn init(config: Config) {
+    let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Logger::new(config));
+}
+
+fn with_logger<R>(f: impl FnOnce(&mut Logger) -> R) -> Option<R> {
+    let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(logger) => Some(f(logger)),
+        None => {
+            // Logging before init (early startup, tests) still goes to
+            // stderr so nothing is silently lost.
+            *guard = Some(Logger::new(Config::default()));
+            guard.as_mut().map(f)
+        }
+    }
+}
+
+/// Implementation detail of the `log_*!` macros. Do not call directly.
+#[doc(hidden)]
+pub fn emit(level: Level, module_path: &str, message: String) {
+    let _ = with_logger(|logger| logger.emit(level, module_path, &message));
+}
+
+/// Implementation detail of `log_dbg!`.
+#[doc(hidden)]
+pub fn debug_enabled(module_path: &str) -> bool {
+    with_logger(|logger| logger.module_debug_enabled(module_path)).unwrap_or(false)
+}
+
+/// Record one traced guest->host call (symbol name + guest caller).
+pub fn record_call(description: String) {
+    let _ = with_logger(|logger| {
+        if logger.config.trace_hle_calls || logger.config.trace_transitions {
+            push_ring(&mut logger.calls, CALL_RING_CAPACITY, description);
+        }
+    });
+}
+
+/// Whether HLE call tracing is on.
+pub fn trace_hle_calls_enabled() -> bool {
+    with_logger(|logger| logger.config.trace_hle_calls).unwrap_or(false)
+}
+
+/// The last `n` log lines, oldest first.
+pub fn recent_lines(n: usize) -> Vec<String> {
+    with_logger(|logger| {
+        let skip = logger.lines.len().saturating_sub(n);
+        logger.lines.iter().skip(skip).cloned().collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The last traced calls, oldest first.
+pub fn recent_calls() -> Vec<String> {
+    with_logger(|logger| logger.calls.iter().cloned().collect()).unwrap_or_default()
+}
+
+/// Drop all buffered lines and traced calls (new guest run).
+pub fn clear_buffers() {
+    let _ = with_logger(|logger| {
+        logger.lines.clear();
+        logger.calls.clear();
+    });
+}
+
+/// `log!`-style macro for errors: things that should not happen.
+#[macro_export]
+macro_rules! log_error {
+    ($($arg:tt)+) => {
+        $crate::emit($crate::Level::Error, module_path!(), format!($($arg)+))
+    };
+}
+
+/// Macro for warnings: recoverable problems worth surfacing.
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)+) => {
+        $crate::emit($crate::Level::Warn, module_path!(), format!($($arg)+))
+    };
+}
+
+/// Macro for ordinary information.
+#[macro_export]
+macro_rules! log_info {
+    ($($arg:tt)+) => {
+        $crate::emit($crate::Level::Info, module_path!(), format!($($arg)+))
+    };
+}
+
+/// Macro for verbose debugging, only printed when the calling module is
+/// enabled (see [Config::debug_modules]) or the level is Debug/Trace.
+#[macro_export]
+macro_rules! log_dbg {
+    ($($arg:tt)+) => {
+        if $crate::debug_enabled(module_path!()) {
+            $crate::emit($crate::Level::Debug, module_path!(), format!($($arg)+))
+        }
+    };
+}
+
+/// Like [log_warn], but only the first call site evaluation prints. For
+/// per-frame or per-buffer messages that would flood the log.
+#[macro_export]
+macro_rules! log_once {
+    ($($arg:tt)+) => {{
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            $crate::log_warn!($($arg)+)
+        });
+    }};
+}
+
+/// Everything needed to explain a guest crash without a debugger.
+///
+/// The Android crash screen renders [CrashReport::summary] and offers
+/// [CrashReport::to_text] for copy/share/export.
+#[derive(Clone, Debug, Default)]
+pub struct CrashReport {
+    /// Why the run stopped, in one human-readable sentence.
+    pub reason: String,
+    /// Faulting guest address for memory faults.
+    pub fault_address: Option<u64>,
+    /// Guest PC at the fault.
+    pub guest_pc: Option<u64>,
+    /// Nearest known symbol to the guest PC.
+    pub nearest_symbol: Option<String>,
+    /// Register dump at the fault (`x0`..`x28`, `fp`, `lr`, `sp`).
+    pub registers: Vec<(String, u64)>,
+    /// Last traced guest->host calls.
+    pub traced_calls: Vec<String>,
+    /// Last log lines.
+    pub log_lines: Vec<String>,
+    /// Loaded guest images with their slides.
+    pub images: Vec<String>,
+    /// Unimplemented symbols hit during the run whose calls were
+    /// faked with a return of 0 (auto-stub / return-zero mode), one
+    /// line per symbol with its hit count and first caller. Empty in
+    /// stop-on-unimplemented mode. This list is the fastest way to
+    /// see "what is still missing" after a run that kept going.
+    pub auto_stubbed: Vec<String>,
+    /// Guest memory map, one region per line.
+    pub memory_map: Vec<String>,
+    pub app_name: String,
+    pub app_arch: String,
+    pub device_info: String,
+    pub version: String,
+    /// Unix time in milliseconds when the report was created.
+    pub timestamp_ms: u64,
+}
+
+impl CrashReport {
+    pub fn new(reason: impl Into<String>) -> CrashReport {
+        CrashReport {
+            reason: reason.into(),
+            timestamp_ms: now_ms(),
+            version: VERSION.to_string(),
+            ..CrashReport::default()
+        }
+    }
+
+    /// One-line human-readable summary for the crash screen.
+    pub fn summary(&self) -> String {
+        let mut out = self.reason.clone();
+        if let Some(pc) = self.guest_pc {
+            out.push_str(&format!(" (guest PC {pc:#x}"));
+            if let Some(sym) = &self.nearest_symbol {
+                out.push_str(&format!(" in {sym}"));
+            }
+            out.push(')');
+        }
+        if let Some(fault) = self.fault_address {
+            out.push_str(&format!("; fault address {fault:#x}"));
+        }
+        out
+    }
+
+    /// Fill in the rolling buffers from the global logger.
+    pub fn capture_buffers(&mut self) {
+        if self.traced_calls.is_empty() {
+            self.traced_calls = recent_calls();
+        }
+        if self.log_lines.is_empty() {
+            self.log_lines = recent_lines(CRASH_LOG_LINES);
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("i2D64 crash report (version {})\n", self.version));
+        out.push_str(&format!("time (unix ms): {}\n", self.timestamp_ms));
+        out.push_str(&format!("reason: {}\n", self.reason));
+        if let Some(fault) = self.fault_address {
+            out.push_str(&format!("fault address: {fault:#x}\n"));
+        }
+        if let Some(pc) = self.guest_pc {
+            out.push_str(&format!("guest PC: {pc:#x}\n"));
+        }
+        if let Some(sym) = &self.nearest_symbol {
+            out.push_str(&format!("nearest symbol: {sym}\n"));
+        }
+        out.push_str(&format!("app: {} ({})\n", self.app_name, self.app_arch));
+        out.push_str(&format!("device: {}\n", self.device_info));
+        if !self.registers.is_empty() {
+            out.push_str("\nregisters:\n");
+            for (name, value) in &self.registers {
+                out.push_str(&format!("  {name} = {value:#018x}\n"));
+            }
+        }
+        if !self.images.is_empty() {
+            out.push_str("\nloaded images:\n");
+            for image in &self.images {
+                out.push_str(&format!("  {image}\n"));
+            }
+        }
+        if !self.auto_stubbed.is_empty() {
+            out.push_str(
+                "\nunimplemented symbols faked with return 0 (auto-stub):\n",
+            );
+            for symbol in &self.auto_stubbed {
+                out.push_str(&format!("  {symbol}\n"));
+            }
+            out.push_str(
+                "  (implement these in crates/i2d64-hle to remove them from this list)\n",
+            );
+        }
+        if !self.memory_map.is_empty() {
+            out.push_str("\nmemory map:\n");
+            for region in &self.memory_map {
+                out.push_str(&format!("  {region}\n"));
+            }
+        }
+        if !self.traced_calls.is_empty() {
+            out.push_str("\nlast traced calls:\n");
+            for call in &self.traced_calls {
+                out.push_str(&format!("  {call}\n"));
+            }
+        }
+        if !self.log_lines.is_empty() {
+            out.push_str("\nlast log lines:\n");
+            for line in &self.log_lines {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+        out
+    }
+
+    /// Write the report to `path`, replacing any previous report there.
+    pub fn write_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, self.to_text())
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_keeps_last_lines() {
+        init(Config {
+            level: Some(Level::Info),
+            ..Config::default()
+        });
+        clear_buffers();
+        for i in 0..(LOG_RING_CAPACITY + 10) {
+            emit(Level::Info, "test", format!("line {i}"));
+        }
+        let lines = recent_lines(LOG_RING_CAPACITY + 10);
+        assert_eq!(lines.len(), LOG_RING_CAPACITY);
+        assert!(lines[0].contains("line 10"));
+        assert!(lines[lines.len() - 1].contains(&format!("line {}", LOG_RING_CAPACITY + 9)));
+    }
+
+    #[test]
+    fn level_filtering() {
+        init(Config {
+            level: Some(Level::Warn),
+            ..Config::default()
+        });
+        clear_buffers();
+        emit(Level::Info, "test", "hidden".to_string());
+        emit(Level::Error, "test", "shown".to_string());
+        let lines = recent_lines(10);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("shown"));
+    }
+
+    #[test]
+    fn debug_module_prefix_enables() {
+        init(Config {
+            level: Some(Level::Info),
+            debug_modules: vec!["i2d64_hle::uikit".to_string()],
+            ..Config::default()
+        });
+        assert!(debug_enabled("i2d64_hle::uikit::ui_view"));
+        assert!(!debug_enabled("i2d64_hle::foundation"));
+    }
+
+    #[test]
+    fn crash_report_text_contains_sections() {
+        let mut report = CrashReport::new("test crash");
+        report.guest_pc = Some(0x1000_4000);
+        report.nearest_symbol = Some("_main".to_string());
+        report.fault_address = Some(0xdead);
+        report.registers = vec![("x0".to_string(), 42), ("lr".to_string(), 0x1000_4010)];
+        report.images = vec!["MyApp slide=0x0".to_string()];
+        report.auto_stubbed =
+            vec!["_someMissingFunc x3 (first from MyApp+0x10 pc 0x10000010)".to_string()];
+        let text = report.to_text();
+        assert!(text.contains("test crash"));
+        assert!(text.contains("0x10004000"));
+        assert!(text.contains("_main"));
+        assert!(text.contains("x0 = 0x000000000000002a"));
+        assert!(text.contains("_someMissingFunc x3"));
+        assert!(text.contains("unimplemented symbols faked with return 0"));
+        assert!(report.summary().contains("_main"));
+    }
+}

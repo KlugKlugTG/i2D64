@@ -1,0 +1,29 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/i2d64-log",
+    "crates/i2d64-ipa",
+    "crates/i2d64-core",
+    "crates/i2d64-hle",
+    "tools/i2d64-inspect",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+authors = ["i2D64 contributors"]
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unused = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[profile.release]
+opt-level = 3
