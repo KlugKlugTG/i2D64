@@ -159,7 +159,7 @@ fn load_app_info(path: &Path) -> Result<i2d64_ipa::AppInfo, String> {
             .unwrap_or(false);
         let name = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "unknown".to_string());
         Ok(i2d64_ipa::AppInfo {
             title: name.clone(),
@@ -168,7 +168,7 @@ fn load_app_info(path: &Path) -> Result<i2d64_ipa::AppInfo, String> {
             version: String::new(),
             executable_name: path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default(),
             arch_badge: report.badge(),
             has_arm64: report.has_arm64(),

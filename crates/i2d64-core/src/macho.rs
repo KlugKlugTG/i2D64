@@ -467,6 +467,11 @@ pub struct MachO {
 }
 
 impl MachO {
+    /// Whether this image is still FairPlay-encrypted (`cryptid != 0`).
+    pub fn is_encrypted(&self) -> bool {
+        self.encryption.is_encrypted()
+    }
+
     /// Parse one 64-bit slice starting at `data` (already sliced out of
     /// any fat container by the caller).
     pub fn parse(data: &[u8]) -> Result<MachO, MachOError> {

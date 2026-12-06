@@ -19,7 +19,7 @@ use crate::jpeg;
 use crate::plist::{self, Value as PlistValue};
 use crate::png::{self, Image};
 use crate::zip::ZipArchive;
-use i2d64_core::macho::{ArchReport, MachO};
+use i2d64_core::macho::{parse_fat_slices, ArchReport, MachO};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -158,11 +158,24 @@ fn fill_from_info(info: &AppInfo, plist: &PlistValue) -> AppInfo {
 }
 
 fn analyze_executable(data: &[u8]) -> Result<(ArchReport, bool, bool), AppError> {
-    let macho = MachO::parse(data)
+    // Handles fat containers: badge from all slices, details from the
+    // preferred (arm64) slice.
+    let report =
+        parse_fat_slices(data).map_err(|e| AppError::BadExecutable(e.to_string()))?;
+    let slice = report
+        .preferred_slice()
+        .or_else(|| report.slices.first().copied())
+        .ok_or_else(|| AppError::BadExecutable("no Mach-O slices".to_string()))?;
+    let start = slice.offset as usize;
+    let end = start + slice.size as usize;
+    let slice_data = data
+        .get(start..end)
+        .ok_or_else(|| AppError::BadExecutable("slice out of bounds".to_string()))?;
+    let macho = MachO::parse(slice_data)
         .map_err(|e| AppError::BadExecutable(e.to_string()))?;
     let encrypted = macho.is_encrypted();
-    let swift = macho.looks_like_swift(data);
-    Ok((macho.arch_report(), encrypted, swift))
+    let swift = macho.looks_like_swift(slice_data);
+    Ok((report, encrypted, swift))
 }
 
 /// Scan an extracted .app directory.
@@ -222,7 +235,7 @@ pub fn scan_app_dir(app_dir: &Path) -> Result<AppInfo, AppError> {
         source_path: app_dir.to_path_buf(),
         bundle_rel_path: app_dir
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default(),
     };
     info = fill_from_info(&info, &plist);
