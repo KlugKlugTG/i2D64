@@ -1,0 +1,15 @@
+[package]
+name = "i2d64-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Inspect iOS apps (.ipa / .app) and Mach-O binaries for i2D64"
+
+[dependencies]
+i2d64-core = { path = "../../crates/i2d64-core" }
+i2d64-ipa = { path = "../../crates/i2d64-ipa" }
+
+[lints]
+workspace = true

@@ -1,0 +1,386 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! Device models and run settings.
+//!
+//! The Android shell persists these (with per-game overrides merged on
+//! top); the core and HLE layers only ever see this struct. Keeping the
+//! device list here means `UIDevice`/`UIScreen` and the EAGL drawable
+//! size all agree on one model.
+
+use std::fmt;
+
+/// A virtual iOS device: reported model identifier, screen size in
+/// points, scale factor and native pixel dimensions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeviceModel {
+    /// Stable id used in settings storage.
+    pub id: &'static str,
+    /// Marketing name shown in the model picker.
+    pub marketing_name: &'static str,
+    /// `hw.machine` value, e.g. `iPhone16,2`.
+    pub model_identifier: &'static str,
+    /// Screen size in points.
+    pub screen_points: (f64, f64),
+    /// Points-to-pixels scale (2 or 3 on all models below).
+    pub scale: f64,
+    /// Native pixel dimensions.
+    pub native_pixels: (u32, u32),
+}
+
+/// Devices the user can pick. Ordered roughly newest first; the first
+/// entry is the default.
+pub const DEVICE_MODELS: &[DeviceModel] = &[
+    DeviceModel {
+        id: "iphone15promax",
+        marketing_name: "iPhone 15 Pro Max",
+        model_identifier: "iPhone16,2",
+        screen_points: (393.0, 852.0),
+        scale: 3.0,
+        native_pixels: (1179, 2556),
+    },
+    DeviceModel {
+        id: "iphone15",
+        marketing_name: "iPhone 15",
+        model_identifier: "iPhone15,4",
+        screen_points: (393.0, 852.0),
+        scale: 3.0,
+        native_pixels: (1179, 2556),
+    },
+    DeviceModel {
+        id: "iphone14",
+        marketing_name: "iPhone 14",
+        model_identifier: "iPhone14,7",
+        screen_points: (390.0, 844.0),
+        scale: 3.0,
+        native_pixels: (1170, 2532),
+    },
+    DeviceModel {
+        id: "iphone12",
+        marketing_name: "iPhone 12",
+        model_identifier: "iPhone13,2",
+        screen_points: (390.0, 844.0),
+        scale: 3.0,
+        native_pixels: (1170, 2532),
+    },
+    DeviceModel {
+        id: "iphone8",
+        marketing_name: "iPhone 8",
+        model_identifier: "iPhone10,1",
+        screen_points: (375.0, 667.0),
+        scale: 2.0,
+        native_pixels: (750, 1334),
+    },
+    DeviceModel {
+        id: "iphonese1",
+        marketing_name: "iPhone SE (1st generation)",
+        model_identifier: "iPhone8,4",
+        screen_points: (320.0, 568.0),
+        scale: 2.0,
+        native_pixels: (640, 1136),
+    },
+    DeviceModel {
+        id: "iphone5s",
+        marketing_name: "iPhone 5s",
+        model_identifier: "iPhone6,1",
+        screen_points: (320.0, 568.0),
+        scale: 2.0,
+        native_pixels: (640, 1136),
+    },
+    DeviceModel {
+        id: "ipadpro129",
+        marketing_name: "iPad Pro 12.9\"",
+        model_identifier: "iPad14,5",
+        screen_points: (1024.0, 1366.0),
+        scale: 2.0,
+        native_pixels: (2048, 2732),
+    },
+    DeviceModel {
+        id: "ipadair",
+        marketing_name: "iPad Air",
+        model_identifier: "iPad13,1",
+        screen_points: (820.0, 1180.0),
+        scale: 2.0,
+        native_pixels: (1640, 2360),
+    },
+    DeviceModel {
+        id: "ipadmini",
+        marketing_name: "iPad mini",
+        model_identifier: "iPad14,1",
+        screen_points: (744.0, 1133.0),
+        scale: 2.0,
+        native_pixels: (1488, 2266),
+    },
+];
+
+impl DeviceModel {
+    pub fn by_id(id: &str) -> Option<&'static DeviceModel> {
+        DEVICE_MODELS.iter().find(|m| m.id == id)
+    }
+
+    pub fn is_ipad(&self) -> bool {
+        self.id.starts_with("ipad")
+    }
+}
+
+/// What an unimplemented HLE symbol does when guest code calls it.
+///
+/// Note: [Settings::auto_stub] overrides both variants when it is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnimplementedBehavior {
+    /// Log the symbol and stop the run with a crash report.
+    StopWithReport,
+    /// Log the symbol and return 0 to the guest.
+    ReturnZero,
+}
+
+impl UnimplementedBehavior {
+    pub fn from_name(name: &str) -> UnimplementedBehavior {
+        match name {
+            "return0" | "return_zero" | "zero" => UnimplementedBehavior::ReturnZero,
+            _ => UnimplementedBehavior::StopWithReport,
+        }
+    }
+
+    pub fn as_name(self) -> &'static str {
+        match self {
+            UnimplementedBehavior::StopWithReport => "stop",
+            UnimplementedBehavior::ReturnZero => "return0",
+        }
+    }
+}
+
+/// How the guest framebuffer is fitted to the Android surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputScaling {
+    /// Stretch to fill (may distort).
+    Stretch,
+    /// Keep aspect ratio, letterbox.
+    Fit,
+    /// Integer scale where possible, else fit.
+    Integer,
+}
+
+impl OutputScaling {
+    pub fn from_name(name: &str) -> OutputScaling {
+        match name {
+            "stretch" => OutputScaling::Stretch,
+            "integer" => OutputScaling::Integer,
+            _ => OutputScaling::Fit,
+        }
+    }
+
+    pub fn as_name(self) -> &'static str {
+        match self {
+            OutputScaling::Stretch => "stretch",
+            OutputScaling::Fit => "fit",
+            OutputScaling::Integer => "integer",
+        }
+    }
+}
+
+/// All user-visible run settings, in one place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    /// [DeviceModel::id].
+    pub device_model_id: String,
+    /// Custom render resolution; 0 means "use the device's native size".
+    pub render_width: u32,
+    pub render_height: u32,
+    /// Internal render scale ("scalehack"): the EAGL drawable is sized
+    /// `resolution * render_scale`, clamped to sane bounds.
+    pub render_scale: f64,
+    pub output_scaling: OutputScaling,
+    /// Performance overlay in the run screen.
+    pub perf_overlay: bool,
+    /// Host networking. Off by default; some games misbehave or phone
+    /// home, so this is also overridable per game.
+    pub network_enabled: bool,
+    /// Log level name: error/warn/info/debug/trace.
+    pub log_level: String,
+    /// Module-path prefixes with debug logging forced on.
+    pub debug_modules: Vec<String>,
+    pub trace_hle_calls: bool,
+    pub trace_transitions: bool,
+    pub unimplemented_behavior: UnimplementedBehavior,
+    /// Auto-stub unimplemented symbols instead of stopping the run.
+    ///
+    /// When enabled, a call to a symbol i2D64 has not implemented yet
+    /// gets a faked return of 0 (x0/x1/v0 zeroed) and the app keeps
+    /// running, whatever [Self::unimplemented_behavior] says. Every
+    /// faked call is written to the log in a structured, greppable
+    /// block (`[auto-stub] symbol=... action=... caller=...`) with a
+    /// short "how to fix" hint, and all faked symbols are listed with
+    /// hit counts in crash reports and in an end-of-run summary.
+    ///
+    /// Off by default: a faked 0 can make an app misbehave far away
+    /// from the real cause, so this is a debugging aid for getting
+    /// past one missing symbol to discover the next one — not a
+    /// substitute for implementing the symbol.
+    pub auto_stub: bool,
+    pub crash_reports_enabled: bool,
+    /// Reported iOS version (`UIDevice.systemVersion`).
+    pub ios_version: String,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            device_model_id: DEVICE_MODELS[0].id.to_string(),
+            render_width: 0,
+            render_height: 0,
+            render_scale: 1.0,
+            output_scaling: OutputScaling::Fit,
+            perf_overlay: false,
+            network_enabled: false,
+            log_level: "info".to_string(),
+            debug_modules: Vec::new(),
+            trace_hle_calls: false,
+            trace_transitions: false,
+            unimplemented_behavior: UnimplementedBehavior::StopWithReport,
+            auto_stub: false,
+            crash_reports_enabled: true,
+            ios_version: "17.0".to_string(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn device_model(&self) -> &'static DeviceModel {
+        DeviceModel::by_id(&self.device_model_id).unwrap_or(&DEVICE_MODELS[0])
+    }
+
+    /// Base render size in pixels before the render scale is applied.
+    pub fn base_resolution(&self) -> (u32, u32) {
+        if self.render_width > 0 && self.render_height > 0 {
+            (self.render_width, self.render_height)
+        } else {
+            self.device_model().native_pixels
+        }
+    }
+
+    /// EAGL drawable size after the internal render scale.
+    pub fn effective_resolution(&self) -> (u32, u32) {
+        let (w, h) = self.base_resolution();
+        let scale = self.render_scale.clamp(0.25, 4.0);
+        let scaled = |v: u32| -> u32 {
+            let s = (v as f64 * scale).round();
+            s.clamp(160.0, 4096.0) as u32
+        };
+        (scaled(w), scaled(h))
+    }
+
+    /// Merge a per-game override (same fields, `None` = keep global).
+    pub fn apply_overrides(&mut self, overrides: &SettingsOverrides) {
+        if let Some(v) = overrides.device_model_id.clone() {
+            self.device_model_id = v;
+        }
+        if let Some(v) = overrides.render_width {
+            self.render_width = v;
+        }
+        if let Some(v) = overrides.render_height {
+            self.render_height = v;
+        }
+        if let Some(v) = overrides.render_scale {
+            self.render_scale = v;
+        }
+        if let Some(v) = overrides.output_scaling {
+            self.output_scaling = v;
+        }
+        if let Some(v) = overrides.perf_overlay {
+            self.perf_overlay = v;
+        }
+        if let Some(v) = overrides.network_enabled {
+            self.network_enabled = v;
+        }
+        if let Some(v) = overrides.unimplemented_behavior {
+            self.unimplemented_behavior = v;
+        }
+        if let Some(v) = overrides.auto_stub {
+            self.auto_stub = v;
+        }
+        if let Some(v) = overrides.crash_reports_enabled {
+            self.crash_reports_enabled = v;
+        }
+    }
+}
+
+/// Per-game subset of [Settings]; every field optional.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SettingsOverrides {
+    pub device_model_id: Option<String>,
+    pub render_width: Option<u32>,
+    pub render_height: Option<u32>,
+    pub render_scale: Option<f64>,
+    pub output_scaling: Option<OutputScaling>,
+    pub perf_overlay: Option<bool>,
+    pub network_enabled: Option<bool>,
+    pub unimplemented_behavior: Option<UnimplementedBehavior>,
+    pub auto_stub: Option<bool>,
+    pub crash_reports_enabled: Option<bool>,
+}
+
+impl fmt::Display for OutputScaling {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_name())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_model_is_first() {
+        let settings = Settings::default();
+        assert_eq!(settings.device_model().id, "iphone15promax");
+        assert!(!settings.network_enabled);
+        // Auto-stub is opt-in: by default an unimplemented symbol
+        // stops the run with a report instead of faking a result.
+        assert!(!settings.auto_stub);
+        assert_eq!(
+            settings.unimplemented_behavior,
+            UnimplementedBehavior::StopWithReport
+        );
+    }
+
+    #[test]
+    fn effective_resolution_scales_and_clamps() {
+        let mut settings = Settings::default();
+        settings.render_scale = 0.5;
+        assert_eq!(settings.effective_resolution(), (590, 1278));
+        settings.render_scale = 99.0;
+        assert_eq!(settings.effective_resolution(), (4096, 4096));
+        settings.render_width = 800;
+        settings.render_height = 600;
+        settings.render_scale = 1.0;
+        assert_eq!(settings.effective_resolution(), (800, 600));
+    }
+
+    #[test]
+    fn overrides_only_touch_set_fields() {
+        let mut settings = Settings::default();
+        settings.apply_overrides(&SettingsOverrides {
+            network_enabled: Some(true),
+            render_scale: Some(2.0),
+            auto_stub: Some(true),
+            ..SettingsOverrides::default()
+        });
+        assert!(settings.network_enabled);
+        assert_eq!(settings.render_scale, 2.0);
+        assert!(settings.auto_stub);
+        assert_eq!(settings.device_model().id, "iphone15promax");
+    }
+
+    #[test]
+    fn model_lookup() {
+        assert_eq!(
+            DeviceModel::by_id("iphone8").unwrap().model_identifier,
+            "iPhone10,1"
+        );
+        assert!(DeviceModel::by_id("ipadmini").unwrap().is_ipad());
+        assert!(DeviceModel::by_id("nope").is_none());
+    }
+}

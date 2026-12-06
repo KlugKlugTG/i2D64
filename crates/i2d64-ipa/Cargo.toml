@@ -1,0 +1,15 @@
+[package]
+name = "i2d64-ipa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "IPA/.app scanning, plist parsing, ZIP reading and image decoding for i2D64"
+
+[dependencies]
+i2d64-core = { path = "../i2d64-core" }
+i2d64-log = { path = "../i2d64-log" }
+
+[lints]
+workspace = true

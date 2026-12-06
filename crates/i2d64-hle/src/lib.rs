@@ -1,0 +1,250 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! High-level emulation of iOS system libraries.
+//!
+//! Every function registered here is really implemented (and unit
+//! tested where it has host-testable logic) or routed to
+//! [Environment::unimplemented]. The rule from the project docs: a
+//! wrong "success" hides bugs for hours; a loud
+//! unimplemented-symbol report names the exact symbol and guest
+//! caller. The one deliberate exception is the opt-in auto-stub
+//! setting (off by default), which fakes a return of 0 for missing
+//! symbols while logging each fake loudly — see
+//! [i2d64_core::settings::Settings::auto_stub].
+//!
+//! Registration happens in [register_all] before any guest image is
+//! loaded. Per-framework modules own their slice of [State] and a
+//! `register` function that fills a [DyldRegistry] table.
+//!
+//! Implemented so far: [libc] (libSystem's C library surface).
+//! libobjc, CoreFoundation/Foundation, QuartzCore/CoreGraphics,
+//! OpenGLES, UIKit, AudioToolbox, networking and the dyld HLE APIs
+//! land in their own modules in later milestones; until a module
+//! exists, symbols from its library route to
+//! [Environment::unimplemented] (or the opt-in auto-stub).
+
+#![allow(non_snake_case)]
+
+use i2d64_core::abi::Regs;
+use i2d64_core::env::Environment;
+use i2d64_core::mem::{ConstVoidPtr, GuestUSize, MutVoidPtr, MAX_C_STRING};
+use i2d64_core::memory::DARWIN_EINVAL;
+
+pub mod libc;
+
+/// All HLE state for one guest run. Stored in
+/// [Environment::hle_state]; the environment lock serializes access.
+pub struct State {
+    pub libc: libc::LibcState,
+}
+
+impl State {
+    pub fn new() -> State {
+        State {
+            libc: libc::LibcState::new(),
+        }
+    }
+}
+
+/// Get (lazily installing) the HLE state.
+pub fn state(env: &mut Environment) -> &mut State {
+    if env.hle_opt::<State>().is_none() {
+        env.set_hle_state(State::new());
+    }
+    env.hle::<State>()
+}
+
+/// Run `f` with the environment, for host worker threads (GCD queue
+/// workers, pthread entry trampolines) that need to call guest code.
+/// Returns `None` if no guest run is active.
+pub fn with_env<R>(f: impl FnOnce(&mut Environment) -> R) -> Option<R> {
+    let ptr = i2d64_core::abi::current_env_ptr();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the loader published this pointer before starting any
+    // guest thread, and it stays valid for the whole run.
+    let env_ref = unsafe { &*ptr };
+    let _guard = env_ref.lock_env();
+    // SAFETY: we hold the environment lock, so no other thread is
+    // inside HLE code on this environment right now.
+    let env_mut = unsafe { &mut *ptr };
+    Some(f(env_mut))
+}
+
+// ---- errno helpers -------------------------------------------------------------
+
+/// Set the guest thread's errno (Darwin numbering).
+pub fn set_errno(env: &Environment, darwin_errno: i32) {
+    env.threads.set_errno(darwin_errno);
+}
+
+/// Common failure return: -1 in x0 and errno set.
+pub fn fail(env: &Environment, regs: &mut Regs, darwin_errno: i32) {
+    regs.set_ret_i64(-1);
+    set_errno(env, darwin_errno);
+}
+
+/// Common failure return for pointer-returning functions: NULL + errno.
+pub fn fail_ptr(env: &Environment, regs: &mut Regs, darwin_errno: i32) {
+    regs.set_ret_int(0);
+    set_errno(env, darwin_errno);
+}
+
+// ---- guest memory helpers ---------------------------------------------------------
+//
+// Guest addresses are host addresses (guest mappings are real mmap
+// regions and the guest allocator uses the host allocator), so these
+// are plain pointer operations. Every caller must guarantee the
+// guest pointer/range is valid — the same contract the guest itself
+// has with real hardware.
+
+/// Read a NUL-terminated guest string (lossy UTF-8).
+///
+/// # Safety
+/// `ptr` must be a valid guest C string (or null).
+pub unsafe fn guest_string(ptr: GuestUSize) -> Option<String> {
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { i2d64_core::mem::read_string(ConstVoidPtr::from_bits(ptr), MAX_C_STRING) }
+}
+
+/// Read raw guest bytes.
+///
+/// # Safety
+/// `[ptr, ptr+len)` must be valid guest memory.
+pub unsafe fn guest_read(ptr: GuestUSize, len: usize) -> Vec<u8> {
+    if ptr == 0 || len == 0 {
+        return Vec::new();
+    }
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { std::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
+}
+
+/// Write raw bytes to guest memory.
+///
+/// # Safety
+/// `[ptr, ptr+bytes.len())` must be writable guest memory.
+pub unsafe fn guest_write(ptr: GuestUSize, bytes: &[u8]) {
+    if ptr == 0 || bytes.is_empty() {
+        return;
+    }
+    // SAFETY: forwarded from the caller contract above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+    }
+}
+
+/// Write a NUL-terminated string to guest memory.
+///
+/// # Safety
+/// `ptr` must have room for `text.len() + 1` bytes.
+pub unsafe fn guest_write_string(ptr: GuestUSize, text: &str) {
+    // SAFETY: forwarded from the caller contract above.
+    unsafe {
+        i2d64_core::mem::write_c_string(MutVoidPtr::from_bits(ptr), text.as_bytes());
+    }
+}
+
+/// Read a little-endian u64 from guest memory.
+///
+/// # Safety
+/// `ptr` must point to at least 8 readable guest bytes.
+pub unsafe fn guest_read_u64(ptr: GuestUSize) -> u64 {
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { std::ptr::read_unaligned(ptr as *const u64) }
+}
+
+/// Write a little-endian u64 to guest memory.
+///
+/// # Safety
+/// `ptr` must point to at least 8 writable guest bytes.
+pub unsafe fn guest_write_u64(ptr: GuestUSize, value: u64) {
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { std::ptr::write_unaligned(ptr as *mut u64, value) }
+}
+
+/// Read a little-endian u32 from guest memory.
+///
+/// # Safety
+/// `ptr` must point to at least 4 readable guest bytes.
+pub unsafe fn guest_read_u32(ptr: GuestUSize) -> u32 {
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { std::ptr::read_unaligned(ptr as *const u32) }
+}
+
+/// Write a little-endian u32 to guest memory.
+///
+/// # Safety
+/// `ptr` must point to at least 4 writable guest bytes.
+pub unsafe fn guest_write_u32(ptr: GuestUSize, value: u32) {
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { std::ptr::write_unaligned(ptr as *mut u32, value) }
+}
+
+/// Zero-fill guest memory.
+///
+/// # Safety
+/// `[ptr, ptr+len)` must be writable guest memory.
+pub unsafe fn guest_zero(ptr: GuestUSize, len: usize) {
+    if ptr == 0 || len == 0 {
+        return;
+    }
+    // SAFETY: forwarded from the caller contract above.
+    unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, len) }
+}
+
+/// Allocate a guest C string copy (guest-allocator memory).
+pub fn guest_strdup(text: &str) -> GuestUSize {
+    let ptr = i2d64_core::memory::guest_malloc(text.len() as GuestUSize + 1);
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: fresh allocation of exactly text.len()+1 bytes.
+    unsafe { guest_write_string(ptr.to_bits(), text) };
+    ptr.to_bits()
+}
+
+/// Argument pointer as a raw guest address.
+pub fn arg_addr(regs: &Regs, i: usize) -> GuestUSize {
+    regs.arg_int(i)
+}
+
+/// Validate a guest pointer argument for a syscall-style API: null is
+/// EINVAL. Returns the address or sets errno and returns None.
+pub fn require_ptr(env: &Environment, regs: &mut Regs, ptr: GuestUSize) -> Option<GuestUSize> {
+    if ptr == 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        None
+    } else {
+        Some(ptr)
+    }
+}
+
+/// Register every implemented HLE library into the environment's
+/// dyld registry and install the syscall dispatcher.
+///
+/// Call before loading the main executable.
+pub fn register_all(env: &mut Environment) {
+    let _ = state(env);
+    let mut tables: Vec<(&'static str, i2d64_core::abi::HostFn)> = Vec::new();
+    libc::register(&mut tables);
+    env.dyld.register_all(&tables);
+    env.syscall_fn = Some(libc::syscall_dispatch);
+    libc::init(env);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_installs_lazily() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        assert!(env.hle_opt::<State>().is_none());
+        let _ = state(&mut env);
+        assert!(env.hle_opt::<State>().is_some());
+    }
+}

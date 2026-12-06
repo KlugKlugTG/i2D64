@@ -1,0 +1,998 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! Darwin ARM64 ABI bridge.
+//!
+//! Guest code runs natively, so this module is the boundary:
+//!
+//! * Guest -> host: patched sites and host stubs branch to assembly
+//!   entry points ([host_entry_call] / [host_entry_patch] in the
+//!   global_asm below) which save the guest registers into a [Regs]
+//!   struct on the stack and call [i2d64_dispatch_asm]. Host functions
+//!   have the uniform signature `fn(&mut Environment, &mut Regs)` and
+//!   read/write arguments and results through the [Regs] helpers.
+//!   (touchHLE instead generates a typed wrapper per host function;
+//!   with native execution the register file is already in memory, so
+//!   the uniform signature is simpler and just as fast.)
+//! * Host -> guest: [call_guest_function] loads a [Regs] into the
+//!   hardware registers, switches to a guest stack and branches to the
+//!   guest function; a landing pad stores `x0/x1/v0/v1` back.
+//!
+//! Argument layout follows the Darwin ARM64 rules, verified against
+//! clang output for `aarch64-macos`: integer/pointer args in
+//! `x0..x7`, floating-point args in `v0..v7`, overflow and *all*
+//! variadic args on the stack in 8-byte slots in declaration order,
+//! `va_list` is a plain `char*` to the next stack slot, and indirect
+//! struct results use `x8`.
+
+use crate::env::Environment;
+use crate::mem::{ConstPtr, GuestUSize, MutPtr};
+use std::ffi::c_void;
+
+/// Saved guest register file. Layout is part of the assembly ABI —
+/// the trampolines below use these exact offsets.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Regs {
+    /// x0..x30 (x29 = fp, x30 = lr as seen by the guest). Slot 31 is
+    /// padding: it keeps `v` at a 16-byte-aligned offset so the
+    /// assembly save/restore sequences can use `stp`/`ldp` on q
+    /// registers (which require 16-byte-aligned offsets).
+    pub x: [u64; 32],
+    /// v0..v7 as (low, high) 64-bit halves.
+    pub v: [[u64; 2]; 8],
+    /// Guest stack pointer at call entry.
+    pub sp: u64,
+    /// Return address execution should resume at (for patch sites:
+    /// `site + 4`; for calls: the guest `lr`).
+    pub pc: u64,
+    /// The guest's own `lr` (preserved across patch sites).
+    pub guest_lr: u64,
+}
+
+pub const REGS_X_OFFSET: usize = 0;
+pub const REGS_V_OFFSET: usize = 32 * 8;
+pub const REGS_SP_OFFSET: usize = REGS_V_OFFSET + 8 * 16;
+pub const REGS_PC_OFFSET: usize = REGS_SP_OFFSET + 8;
+pub const REGS_GUEST_LR_OFFSET: usize = REGS_PC_OFFSET + 8;
+/// Size of the assembly save frame (Regs rounded up to 16).
+pub const REGS_FRAME_SIZE: usize = 416;
+/// Byte offset in the patch-entry frame of the syscall error flag
+/// (8 bytes, in the frame padding past the [Regs] struct). The
+/// patch entry zeroes it before dispatch; a syscall handler sets
+/// it to the Darwin errno on failure, and the trampoline tail
+/// turns it into the carry flag (`subs` semantics) that Darwin
+/// `svc` wrappers test.
+pub const PATCH_ERROR_FLAG_OFFSET: usize = 408;
+
+/// Set the patch-entry carry flag outcome: `errno == 0` clears the
+/// carry (success), nonzero sets it (failure; the handler should
+/// also leave the errno in `x0`). Only meaningful for syscall
+/// patch sites.
+pub fn set_patch_error(regs: &mut Regs, errno: i32) {
+    // SAFETY: regs points at the patch trampoline's 416-byte frame;
+    // offset 408 is inside it (see PATCH_ERROR_FLAG_OFFSET). For
+    // call-entry frames this writes padding that is never read.
+    unsafe {
+        let slot = (regs as *mut Regs as *mut u8).add(PATCH_ERROR_FLAG_OFFSET) as *mut u64;
+        std::ptr::write_unaligned(slot, errno as u64);
+    }
+}
+
+impl Regs {
+    pub fn new() -> Regs {
+        Regs::default()
+    }
+
+    /// Integer/pointer argument `i` (0-based over all integer-class
+    /// arguments): registers first, then stack slots.
+    pub fn arg_int(&self, i: usize) -> u64 {
+        if i < 8 {
+            self.x[i]
+        } else {
+            self.stack_u64(((i - 8) * 8) as u64)
+        }
+    }
+
+    pub fn arg_i64(&self, i: usize) -> i64 {
+        self.arg_int(i) as i64
+    }
+
+    pub fn arg_i32(&self, i: usize) -> i32 {
+        self.arg_int(i) as u32 as i32
+    }
+
+    pub fn arg_u32(&self, i: usize) -> u32 {
+        self.arg_int(i) as u32
+    }
+
+    pub fn arg_u16(&self, i: usize) -> u16 {
+        self.arg_int(i) as u16
+    }
+
+    pub fn arg_u8(&self, i: usize) -> u8 {
+        self.arg_int(i) as u8
+    }
+
+    /// Darwin `bool` arrives zero-extended in a register; the low byte
+    /// is the value.
+    pub fn arg_bool(&self, i: usize) -> bool {
+        self.arg_int(i) as u8 != 0
+    }
+
+    pub fn arg_ptr<T>(&self, i: usize) -> ConstPtr<T> {
+        ConstPtr::from_bits(self.arg_int(i))
+    }
+
+    pub fn arg_mut_ptr<T>(&self, i: usize) -> MutPtr<T> {
+        MutPtr::from_bits(self.arg_int(i))
+    }
+
+    /// Floating-point argument `i` as f64 (v register, then stack).
+    pub fn arg_f64(&self, i: usize) -> f64 {
+        if i < 8 {
+            f64::from_bits(self.v[i][0])
+        } else {
+            f64::from_bits(self.stack_u64(((i - 8) * 8) as u64))
+        }
+    }
+
+    /// Floating-point argument `i` as f32 (low half of the v register).
+    pub fn arg_f32(&self, i: usize) -> f32 {
+        if i < 8 {
+            f32::from_bits(self.v[i][0] as u32)
+        } else {
+            f32::from_bits(self.stack_u64(((i - 8) * 8) as u64) as u32)
+        }
+    }
+
+    /// Read an 8-byte stack slot at `byte_offset` from the guest `sp`
+    /// at call entry.
+    pub fn stack_u64(&self, byte_offset: u64) -> u64 {
+        if self.sp == 0 {
+            return 0;
+        }
+        // SAFETY: `sp` points into the caller's stack (guest stack, or
+        // a test buffer arranged to look like one). Reading past the
+        // end of the caller's frame would be a guest ABI violation;
+        // the stack is mapped memory in practice.
+        unsafe { ((self.sp + byte_offset) as *const u64).read_unaligned() }
+    }
+
+    pub fn stack_u32(&self, byte_offset: u64) -> u32 {
+        self.stack_u64(byte_offset) as u32
+    }
+
+    /// Indirect-result (sret) pointer from `x8`.
+    pub fn sret_ptr<T>(&self) -> MutPtr<T> {
+        MutPtr::from_bits(self.x[8])
+    }
+
+    pub fn set_ret_int(&mut self, value: u64) {
+        self.x[0] = value;
+    }
+
+    pub fn set_ret_i64(&mut self, value: i64) {
+        self.x[0] = value as u64;
+    }
+
+    pub fn set_ret_i32(&mut self, value: i32) {
+        self.x[0] = value as i64 as u64;
+    }
+
+    pub fn set_ret_u32(&mut self, value: u32) {
+        self.x[0] = value as u64;
+    }
+
+    pub fn set_ret_bool(&mut self, value: bool) {
+        self.x[0] = value as u64;
+    }
+
+    pub fn set_ret_ptr<T>(&mut self, value: ConstPtr<T>) {
+        self.x[0] = value.to_bits();
+    }
+
+    pub fn set_ret_f64(&mut self, value: f64) {
+        self.v[0] = [value.to_bits(), 0];
+    }
+
+    pub fn set_ret_f32(&mut self, value: f32) {
+        self.v[0] = [value.to_bits() as u64, 0];
+    }
+
+    /// Second result register (for 128-bit integer returns).
+    pub fn set_ret_int2(&mut self, value: u64) {
+        self.x[1] = value;
+    }
+}
+
+/// Number of 8-byte stack slots consumed by named arguments before the
+/// variadic area starts. `other_stack_slots` counts stack-passed
+/// named arguments that are neither plain integers nor scalars
+/// (e.g. a 32-byte CGRect argument = 4 slots).
+pub fn named_stack_slots(int_args: usize, fp_args: usize, other_stack_slots: usize) -> usize {
+    int_args.saturating_sub(8) + fp_args.saturating_sub(8) + other_stack_slots
+}
+
+/// Cursor over a guest variadic argument area (Darwin: 8-byte slots
+/// starting at the first variadic stack slot; `va_list` is a `char*`
+/// to the next slot).
+pub struct VariadicArgs {
+    cursor: GuestUSize,
+}
+
+impl VariadicArgs {
+    /// Start after the named arguments of a call received in `regs`.
+    pub fn after_named(regs: &Regs, named_slots: usize) -> VariadicArgs {
+        VariadicArgs {
+            cursor: regs.sp + (named_slots as GuestUSize) * 8,
+        }
+    }
+
+    /// Start at an explicit guest `va_list` pointer.
+    pub fn from_pointer(ptr: GuestUSize) -> VariadicArgs {
+        VariadicArgs { cursor: ptr }
+    }
+
+    pub fn pointer(&self) -> GuestUSize {
+        self.cursor
+    }
+
+    fn take_u64(&mut self) -> u64 {
+        let value = if self.cursor == 0 {
+            0
+        } else {
+            // SAFETY: the cursor walks a mapped guest stack (or a
+            // va_list the guest built on its stack), 8 bytes at a time.
+            unsafe { (self.cursor as *const u64).read_unaligned() }
+        };
+        self.cursor += 8;
+        value
+    }
+
+    pub fn next_int(&mut self) -> u64 {
+        self.take_u64()
+    }
+
+    pub fn next_i64(&mut self) -> i64 {
+        self.take_u64() as i64
+    }
+
+    pub fn next_i32(&mut self) -> i32 {
+        self.take_u64() as u32 as i32
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        self.take_u64() as u32
+    }
+
+    pub fn next_bool(&mut self) -> bool {
+        self.take_u64() as u8 != 0
+    }
+
+    pub fn next_ptr<T>(&mut self) -> ConstPtr<T> {
+        ConstPtr::from_bits(self.take_u64())
+    }
+
+    pub fn next_mut_ptr<T>(&mut self) -> MutPtr<T> {
+        MutPtr::from_bits(self.take_u64())
+    }
+
+    /// Variadic FP arguments are promoted to `double` in their stack
+    /// slot by the default promotions.
+    pub fn next_f64(&mut self) -> f64 {
+        f64::from_bits(self.take_u64())
+    }
+
+    pub fn next_f32(&mut self) -> f32 {
+        self.next_f64() as f32
+    }
+}
+
+/// Builds a call to a guest function from the host: assigns registers
+/// and stack slots following the Darwin rules (see module docs).
+#[derive(Default)]
+pub struct GuestCallBuilder {
+    regs: Regs,
+    stack: Vec<u8>,
+    next_x: usize,
+    next_v: usize,
+}
+
+impl GuestCallBuilder {
+    pub fn new() -> GuestCallBuilder {
+        GuestCallBuilder::default()
+    }
+
+    fn push_stack_u64(&mut self, value: u64) {
+        self.stack.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn arg_int(&mut self, value: u64) {
+        if self.next_x < 8 {
+            self.regs.x[self.next_x] = value;
+            self.next_x += 1;
+        } else {
+            self.push_stack_u64(value);
+        }
+    }
+
+    pub fn arg_ptr(&mut self, value: GuestUSize) {
+        self.arg_int(value);
+    }
+
+    pub fn arg_bool(&mut self, value: bool) {
+        self.arg_int(value as u64);
+    }
+
+    pub fn arg_f64(&mut self, value: f64) {
+        if self.next_v < 8 {
+            self.regs.v[self.next_v] = [value.to_bits(), 0];
+            self.next_v += 1;
+        } else {
+            self.push_stack_u64(value.to_bits());
+        }
+    }
+
+    pub fn arg_f32(&mut self, value: f32) {
+        if self.next_v < 8 {
+            self.regs.v[self.next_v] = [value.to_bits() as u64, 0];
+            self.next_v += 1;
+        } else {
+            self.push_stack_u64(value.to_bits() as u64);
+        }
+    }
+
+    /// Two-integer struct (e.g. `NSRange`) passed by value.
+    pub fn arg_struct_2xu64(&mut self, a: u64, b: u64) {
+        if self.next_x + 1 < 8 {
+            self.regs.x[self.next_x] = a;
+            self.regs.x[self.next_x + 1] = b;
+            self.next_x += 2;
+        } else {
+            self.push_stack_u64(a);
+            self.push_stack_u64(b);
+        }
+    }
+
+    /// Two-double struct (e.g. `CGPoint`/`CGSize`) passed by value.
+    pub fn arg_struct_2xf64(&mut self, a: f64, b: f64) {
+        if self.next_v + 1 < 8 {
+            self.regs.v[self.next_v] = [a.to_bits(), 0];
+            self.regs.v[self.next_v + 1] = [b.to_bits(), 0];
+            self.next_v += 2;
+        } else {
+            self.push_stack_u64(a.to_bits());
+            self.push_stack_u64(b.to_bits());
+        }
+    }
+
+    /// Raw struct bytes (>16 bytes, or any stack-passed value). The
+    /// stack area is kept 8-byte aligned by construction.
+    pub fn arg_bytes(&mut self, bytes: &[u8]) {
+        self.stack.extend_from_slice(bytes);
+        while self.stack.len() % 8 != 0 {
+            self.stack.push(0);
+        }
+    }
+
+    /// Variadic arguments always go on the stack on Darwin ARM64.
+    pub fn variadic_int(&mut self, value: u64) {
+        self.push_stack_u64(value);
+    }
+
+    pub fn variadic_ptr(&mut self, value: GuestUSize) {
+        self.push_stack_u64(value);
+    }
+
+    pub fn variadic_f64(&mut self, value: f64) {
+        self.push_stack_u64(value.to_bits());
+    }
+
+    /// Indirect result location (struct returns >16 bytes).
+    pub fn set_sret(&mut self, ptr: GuestUSize) {
+        self.regs.x[8] = ptr;
+    }
+
+    pub fn finish(mut self) -> (Regs, Vec<u8>) {
+        while self.stack.len() % 8 != 0 {
+            self.stack.push(0);
+        }
+        (std::mem::take(&mut self.regs), std::mem::take(&mut self.stack))
+    }
+}
+
+/// A host function callable from guest code.
+pub type HostFn = fn(&mut Environment, &mut Regs);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestCallError {
+    /// Host architecture cannot execute guest code (not aarch64).
+    UnsupportedHostArch,
+    /// The target address is not a guest function we can call.
+    BadAddress(u64),
+}
+
+impl std::fmt::Display for GuestCallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GuestCallError::UnsupportedHostArch => {
+                write!(f, "guest execution requires an aarch64 host")
+            }
+            GuestCallError::BadAddress(addr) => write!(f, "bad guest function address {addr:#x}"),
+        }
+    }
+}
+
+impl std::error::Error for GuestCallError {}
+
+/// Call a guest function (or a host stub masquerading as one) with the
+/// arguments already laid out in `regs`/`stack_args`.
+///
+/// `stack_top` is the exclusive top of the guest stack to use; the
+/// stack arguments are copied just below it and the guest `sp` starts
+/// there, 16-byte aligned. Results come back in `regs`.
+pub fn call_guest_function(
+    env: &mut Environment,
+    addr: GuestUSize,
+    regs: &mut Regs,
+    stack_args: &[u8],
+    stack_top: GuestUSize,
+) -> Result<(), GuestCallError> {
+    if let Some(index) = env.host_stub_index(addr) {
+        env.dispatch(index, regs);
+        return Ok(());
+    }
+    #[cfg(all(target_arch = "aarch64", unix))]
+    {
+        let sp = crate::mem::align_down(
+            stack_top.saturating_sub(stack_args.len() as GuestUSize),
+            16,
+        );
+        if !stack_args.is_empty() {
+            // SAFETY: stack_top..stack_top-args_len is inside the
+            // caller's guest stack mapping (the caller allocated it).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    stack_args.as_ptr(),
+                    sp as *mut u8,
+                    stack_args.len(),
+                );
+            }
+        }
+        regs.sp = sp;
+        // SAFETY: i2d64_call_guest_asm preserves host callee-saved
+        // registers, switches stacks, and returns with results stored
+        // back into `regs`. `env` outlives the call.
+        unsafe {
+            i2d64_call_guest_asm(
+                env as *mut Environment as *mut c_void,
+                addr,
+                regs as *mut Regs,
+                sp,
+            )
+        };
+        Ok(())
+    }
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    {
+        let _ = (env, addr, regs, stack_args, stack_top);
+        Err(GuestCallError::UnsupportedHostArch)
+    }
+}
+
+/// The currently running guest environment, for the assembly entry
+/// points. One guest app runs per process, so a single slot suffices;
+/// set by the loader before any guest code runs.
+#[no_mangle]
+pub static I2D64_CURRENT_ENV: std::sync::atomic::AtomicPtr<Environment> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// The environment the trampolines dispatch into (null before the
+/// loader runs). Host worker threads (GCD queues, pthread start
+/// routines) use this to re-enter HLE code.
+pub fn current_env_ptr() -> *mut Environment {
+    I2D64_CURRENT_ENV.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Set the environment the trampolines should dispatch into.
+pub fn set_current_env(env: *mut Environment) {
+    I2D64_CURRENT_ENV.store(env, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Address of the host-entry assembly (call path), for trampoline
+/// literals. 0 on hosts that cannot run guest code.
+pub fn host_entry_call_addr() -> GuestUSize {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    {
+        i2d64_host_entry_call as usize as GuestUSize
+    }
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    {
+        0
+    }
+}
+
+/// Address of the host-entry assembly (patch-site path).
+pub fn host_entry_patch_addr() -> GuestUSize {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    {
+        i2d64_host_entry_patch as usize as GuestUSize
+    }
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    {
+        0
+    }
+}
+
+/// Dispatcher invoked from assembly. `index` is the raw `x16` value
+/// the stub loaded (host-function index, or PATCH_INDEX_TAG | site).
+#[no_mangle]
+pub extern "C-unwind" fn i2d64_dispatch_asm(env: *mut Environment, index: u64, regs: *mut Regs) {
+    // SAFETY: the assembly entry points guarantee both pointers are
+    // valid for the duration of the call and `regs` points at the
+    // saved register file on the stack. dispatch_from_asm takes the
+    // environment lock before forming &mut references, so concurrent
+    // guest threads serialize here.
+    unsafe {
+        Environment::dispatch_from_asm(env, index as u32, regs);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", unix))]
+unsafe extern "C" {
+    fn i2d64_host_entry_call();
+    fn i2d64_host_entry_patch();
+    fn i2d64_call_guest_asm(
+        env: *mut c_void,
+        addr: GuestUSize,
+        regs: *mut Regs,
+        stack_top: GuestUSize,
+    );
+}
+
+// The save/restore sequences below must match the Regs layout offsets
+// at the top of this file. The frame is 416 bytes: Regs (408) rounded
+// up to a 16-byte multiple so the stack stays 16-byte aligned for the
+// Rust call (the guest sp is 16-byte aligned at a call, and each
+// stub push is 16 bytes, so alignment is preserved throughout).
+#[cfg(all(target_arch = "aarch64", unix, target_os = "macos"))]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+
+    .globl i2d64_host_entry_call
+    .type i2d64_host_entry_call, %function
+i2d64_host_entry_call:
+    sub sp, sp, #416
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18, [sp, #144]
+    stp x19, x20, [sp, #152]
+    stp x21, x22, [sp, #168]
+    stp x23, x24, [sp, #184]
+    stp x25, x26, [sp, #200]
+    stp x27, x28, [sp, #216]
+    str x29, [sp, #232]
+    str x30, [sp, #240]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
+    add x9, sp, #416
+    str x9, [sp, #384]
+    str x30, [sp, #392]
+    str x30, [sp, #400]
+    adrp x9, I2D64_CURRENT_ENV@PAGE
+    add x9, x9, I2D64_CURRENT_ENV@PAGEOFF
+    ldr x0, [x9]
+    mov x1, x16
+    mov x2, sp
+    bl i2d64_dispatch_asm
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
+    ldr x30, [sp, #240]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x17, [sp, #384]
+    mov sp, x17
+    ret
+
+    .globl i2d64_host_entry_patch
+    .type i2d64_host_entry_patch, %function
+i2d64_host_entry_patch:
+    sub sp, sp, #416
+    str xzr, [sp, #408]
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18, [sp, #144]
+    stp x19, x20, [sp, #152]
+    stp x21, x22, [sp, #168]
+    stp x23, x24, [sp, #184]
+    stp x25, x26, [sp, #200]
+    stp x27, x28, [sp, #216]
+    str x29, [sp, #232]
+    str x30, [sp, #240]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
+    ldr x9, [sp, #416]
+    str x9, [sp, #128]
+    add x9, sp, #448
+    str x9, [sp, #384]
+    str x30, [sp, #392]
+    ldr x9, [sp, #432]
+    str x9, [sp, #400]
+    adrp x9, I2D64_CURRENT_ENV@PAGE
+    add x9, x9, I2D64_CURRENT_ENV@PAGEOFF
+    ldr x0, [x9]
+    mov x1, x16
+    mov x2, sp
+    bl i2d64_dispatch_asm
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x17, [sp, #392]
+    ldr x30, [sp, #400]
+    ldr x15, [sp, #384]
+    ldr x16, [sp, #408]
+    subs x16, x16, #1
+    mov sp, x15
+    br x17
+
+    .globl i2d64_call_guest_asm
+    .type i2d64_call_guest_asm, %function
+i2d64_call_guest_asm:
+    stp x29, x30, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+    mov x19, x2
+    mov x20, x1
+    mov x21, x3
+    mov x22, sp
+    ldp x0, x1, [x19, #0]
+    ldp x2, x3, [x19, #16]
+    ldp x4, x5, [x19, #32]
+    ldp x6, x7, [x19, #48]
+    ldr x8, [x19, #64]
+    ldp q0, q1, [x19, #256]
+    ldp q2, q3, [x19, #272]
+    ldp q4, q5, [x19, #288]
+    ldp q6, q7, [x19, #304]
+    mov sp, x21
+    adr x30, i2d64_guest_return
+    br x20
+i2d64_guest_return:
+    stp x0, x1, [x19, #0]
+    stp q0, q1, [x19, #256]
+    mov sp, x22
+    ldp x19, x20, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x27, x28, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+    "#
+);
+
+// ELF variant (Linux/Android): identical except for the
+// page-relocation syntax used to address I2D64_CURRENT_ENV.
+#[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
+core::arch::global_asm!(
+    r#"
+    .text
+    .p2align 4
+
+    .globl i2d64_host_entry_call
+    .type i2d64_host_entry_call, %function
+i2d64_host_entry_call:
+    sub sp, sp, #416
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18, [sp, #144]
+    stp x19, x20, [sp, #152]
+    stp x21, x22, [sp, #168]
+    stp x23, x24, [sp, #184]
+    stp x25, x26, [sp, #200]
+    stp x27, x28, [sp, #216]
+    str x29, [sp, #232]
+    str x30, [sp, #240]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
+    add x9, sp, #416
+    str x9, [sp, #384]
+    str x30, [sp, #392]
+    str x30, [sp, #400]
+    adrp x9, I2D64_CURRENT_ENV
+    add x9, x9, :lo12:I2D64_CURRENT_ENV
+    ldr x0, [x9]
+    mov x1, x16
+    mov x2, sp
+    bl i2d64_dispatch_asm
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
+    ldr x30, [sp, #240]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x17, [sp, #384]
+    mov sp, x17
+    ret
+
+    .globl i2d64_host_entry_patch
+    .type i2d64_host_entry_patch, %function
+i2d64_host_entry_patch:
+    sub sp, sp, #416
+    str xzr, [sp, #408]
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    str x18, [sp, #144]
+    stp x19, x20, [sp, #152]
+    stp x21, x22, [sp, #168]
+    stp x23, x24, [sp, #184]
+    stp x25, x26, [sp, #200]
+    stp x27, x28, [sp, #216]
+    str x29, [sp, #232]
+    str x30, [sp, #240]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
+    ldr x9, [sp, #416]
+    str x9, [sp, #128]
+    add x9, sp, #448
+    str x9, [sp, #384]
+    str x30, [sp, #392]
+    ldr x9, [sp, #432]
+    str x9, [sp, #400]
+    adrp x9, I2D64_CURRENT_ENV
+    add x9, x9, :lo12:I2D64_CURRENT_ENV
+    ldr x0, [x9]
+    mov x1, x16
+    mov x2, sp
+    bl i2d64_dispatch_asm
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
+    ldr x29, [sp, #232]
+    ldp x27, x28, [sp, #216]
+    ldp x25, x26, [sp, #200]
+    ldp x23, x24, [sp, #184]
+    ldp x21, x22, [sp, #168]
+    ldp x19, x20, [sp, #152]
+    ldr x18, [sp, #144]
+    ldp x16, x17, [sp, #128]
+    ldp x14, x15, [sp, #112]
+    ldp x12, x13, [sp, #96]
+    ldp x10, x11, [sp, #80]
+    ldp x8, x9, [sp, #64]
+    ldp x6, x7, [sp, #48]
+    ldp x4, x5, [sp, #32]
+    ldp x2, x3, [sp, #16]
+    ldp x0, x1, [sp, #0]
+    ldr x17, [sp, #392]
+    ldr x30, [sp, #400]
+    ldr x15, [sp, #384]
+    ldr x16, [sp, #408]
+    subs x16, x16, #1
+    mov sp, x15
+    br x17
+
+    .globl i2d64_call_guest_asm
+    .type i2d64_call_guest_asm, %function
+i2d64_call_guest_asm:
+    stp x29, x30, [sp, #-16]!
+    stp x27, x28, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x19, x20, [sp, #-16]!
+    mov x19, x2
+    mov x20, x1
+    mov x21, x3
+    mov x22, sp
+    ldp x0, x1, [x19, #0]
+    ldp x2, x3, [x19, #16]
+    ldp x4, x5, [x19, #32]
+    ldp x6, x7, [x19, #48]
+    ldr x8, [x19, #64]
+    ldp q0, q1, [x19, #256]
+    ldp q2, q3, [x19, #272]
+    ldp q4, q5, [x19, #288]
+    ldp q6, q7, [x19, #304]
+    mov sp, x21
+    adr x30, i2d64_guest_return
+    br x20
+i2d64_guest_return:
+    stp x0, x1, [x19, #0]
+    stp q0, q1, [x19, #256]
+    mov sp, x22
+    ldp x19, x20, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x23, x24, [sp], #16
+    ldp x25, x26, [sp], #16
+    ldp x27, x28, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+    "#
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regs_layout_matches_asm() {
+        assert_eq!(std::mem::offset_of!(Regs, x), REGS_X_OFFSET);
+        assert_eq!(std::mem::offset_of!(Regs, v), REGS_V_OFFSET);
+        assert_eq!(std::mem::offset_of!(Regs, sp), REGS_SP_OFFSET);
+        assert_eq!(std::mem::offset_of!(Regs, pc), REGS_PC_OFFSET);
+        assert_eq!(std::mem::offset_of!(Regs, guest_lr), REGS_GUEST_LR_OFFSET);
+        assert_eq!(std::mem::size_of::<Regs>(), 400);
+    }
+
+    #[test]
+    fn builder_assigns_registers_then_stack() {
+        let mut b = GuestCallBuilder::new();
+        for i in 0..10u64 {
+            b.arg_int(100 + i);
+        }
+        b.arg_f64(2.5);
+        b.arg_struct_2xu64(7, 8);
+        let (regs, stack) = b.finish();
+        assert_eq!(regs.x[0], 100);
+        assert_eq!(regs.x[7], 107);
+        // 9th and 10th ints overflowed to the stack.
+        assert_eq!(u64::from_le_bytes(stack[0..8].try_into().unwrap()), 108);
+        assert_eq!(u64::from_le_bytes(stack[8..16].try_into().unwrap()), 109);
+        assert_eq!(regs.v[0][0], 2.5f64.to_bits());
+        // Struct pair no longer fits in x regs (next_x == 8): stack.
+        assert_eq!(u64::from_le_bytes(stack[16..24].try_into().unwrap()), 7);
+        assert_eq!(u64::from_le_bytes(stack[24..32].try_into().unwrap()), 8);
+    }
+
+    #[test]
+    fn builder_variadic_always_stack() {
+        let mut b = GuestCallBuilder::new();
+        b.variadic_int(42);
+        b.arg_int(1);
+        let (regs, stack) = b.finish();
+        assert_eq!(regs.x[0], 1);
+        assert_eq!(u64::from_le_bytes(stack[0..8].try_into().unwrap()), 42);
+    }
+
+    #[test]
+    fn builder_sret_uses_x8() {
+        let mut b = GuestCallBuilder::new();
+        b.set_sret(0xdead_0000);
+        b.arg_int(5);
+        let (regs, _) = b.finish();
+        assert_eq!(regs.x[8], 0xdead_0000);
+        assert_eq!(regs.x[0], 5);
+    }
+
+    #[test]
+    fn regs_arg_accessors() {
+        // Fake stack buffer behind `sp`.
+        let mut backing = [0u64; 4];
+        backing[0] = 0x1122_3344_5566_7788;
+        backing[1] = 99;
+        let mut regs = Regs::new();
+        regs.x[0] = 10;
+        regs.x[1] = 20;
+        regs.v[0] = [3.25f64.to_bits(), 0];
+        regs.sp = backing.as_ptr() as u64;
+        assert_eq!(regs.arg_int(0), 10);
+        assert_eq!(regs.arg_int(8), 0x1122_3344_5566_7788);
+        assert_eq!(regs.arg_i32(8), 0x5566_7788u32 as i32);
+        assert_eq!(regs.arg_f64(0), 3.25);
+        regs.set_ret_bool(true);
+        assert_eq!(regs.x[0], 1);
+        regs.set_ret_f32(1.5);
+        assert_eq!(regs.v[0][0] as u32 as f32, 1.5f32);
+    }
+
+    #[test]
+    fn variadic_cursor_offsets() {
+        let mut backing = [0u64; 4];
+        backing[0] = 111;
+        backing[1] = 222;
+        backing[2] = 2.5f64.to_bits();
+        let mut regs = Regs::new();
+        regs.sp = backing.as_ptr() as u64;
+        // 9 named ints + 1 named double: 1 stack slot used by named.
+        assert_eq!(named_stack_slots(9, 1, 0), 1);
+        let mut va = VariadicArgs::after_named(&regs, named_stack_slots(9, 1, 0));
+        assert_eq!(va.next_int(), 222);
+        assert_eq!(va.next_f64(), 2.5);
+        let mut va2 = VariadicArgs::from_pointer(backing.as_ptr() as u64);
+        assert_eq!(va2.next_int(), 111);
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "i2d64-hle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "High-level emulation of iOS system libraries for i2D64"
+
+[dependencies]
+i2d64-core = { path = "../i2d64-core" }
+i2d64-log = { path = "../i2d64-log" }
+libc = "0.2"
+
+[lints]
+workspace = true

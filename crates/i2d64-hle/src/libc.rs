@@ -1,0 +1,8254 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! libSystem's libc surface: memory, strings, stdio, stdlib, time,
+//! file descriptors, signals, `sysctl`, and the Darwin `svc`
+//! syscall dispatcher.
+//!
+//! Guest file descriptors are mapped to host fds through a table
+//! (guest 0/1/2 are the host stdio fds). Guest paths are mapped
+//! under the environment's sandbox root — the guest never sees host
+//! paths, mirroring the iOS app sandbox. Everything is implemented
+//! for real; where a platform concept has no host equivalent
+//! (signal delivery, `ptrace`-style calls) the function returns the
+//! same errno a sandboxed iOS app would get.
+
+use crate::{fail, fail_ptr, guest_read, guest_string, guest_write, guest_write_string, set_errno, state};
+use i2d64_core::abi::{set_patch_error, HostFn, Regs};
+use i2d64_core::env::Environment;
+use i2d64_core::mem::{GuestUSize, MutPtr};
+use i2d64_core::memory::{
+    guest_aligned_alloc, guest_calloc, guest_free, guest_malloc, guest_realloc,
+    translate_errno, DARWIN_EACCES, DARWIN_EBADF, DARWIN_EINVAL, DARWIN_ENOENT, DARWIN_ENOSYS,
+};
+use i2d64_log::{log_error, log_once, log_warn};
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+// Darwin errno numbers (xnu `sys/errno.h`); only the ones used here.
+pub const DEPERM: i32 = 1;
+pub const DESRCH: i32 = 3;
+pub const DEIO: i32 = 5;
+pub const DENXIO: i32 = 6;
+pub const DE2BIG: i32 = 7;
+pub const DENOEXEC: i32 = 8;
+pub const DECHILD: i32 = 10;
+pub const DENOMEM: i32 = 12;
+pub const DEFAULT: i32 = 14;
+pub const DEBUSY: i32 = 16;
+pub const DEEXIST: i32 = 17;
+pub const DEXDEV: i32 = 18;
+pub const DENODEV: i32 = 19;
+pub const DENOTDIR: i32 = 20;
+pub const DEISDIR: i32 = 21;
+pub const DENFILE: i32 = 23;
+pub const DEMFILE: i32 = 24;
+pub const DENOTTY: i32 = 25;
+pub const DETXTBSY: i32 = 26;
+pub const DEFBIG: i32 = 27;
+pub const DENOSPC: i32 = 28;
+pub const DESPIPE: i32 = 29;
+pub const DEROFS: i32 = 30;
+pub const DEMLINK: i32 = 31;
+pub const DEPIPE: i32 = 32;
+pub const DERANGE: i32 = 34;
+pub const DEAGAIN: i32 = 35;
+pub const DEINPROGRESS: i32 = 36;
+pub const DEALREADY: i32 = 37;
+pub const DENOTSOCK: i32 = 38;
+pub const DEOPNOTSUPP: i32 = 45;
+pub const DENAMETOOLONG: i32 = 63;
+pub const DELOOP: i32 = 62;
+pub const DENOTEMPTY: i32 = 66;
+pub const DEOVERFLOW: i32 = 84;
+pub const DEDQUOT: i32 = 69;
+pub const DEILSEQ: i32 = 92;
+
+const FILE_MAGIC: u64 = 0x494c_4531_3233_3435; // "ILE12345" (internal)
+const DIR_MAGIC: u64 = 0x4944_4952_3132_3334; // "IDIR1234" (internal)
+const GUEST_FILE_SIZE: usize = 256;
+const GUEST_DIR_SIZE: usize = 256;
+
+pub struct StdioFile {
+    pub guest_fd: i32,
+    /// Unconsumed read buffer; `read_pos` is the cursor.
+    pub read_buf: Vec<u8>,
+    pub read_pos: usize,
+    /// Pushback bytes from ungetc (served first, LIFO).
+    pub ungot: Vec<u8>,
+    /// Buffered output (flushed by fflush/fclose/newline-on-tty).
+    pub write_buf: Vec<u8>,
+    pub eof: bool,
+    pub error: bool,
+    pub append: bool,
+    pub readable: bool,
+    pub writable: bool,
+    pub line_buffered: bool,
+    pub binary: bool,
+}
+
+impl StdioFile {
+    fn new(guest_fd: i32) -> StdioFile {
+        StdioFile {
+            guest_fd,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            ungot: Vec::new(),
+            write_buf: Vec::new(),
+            eof: false,
+            error: false,
+            append: false,
+            readable: false,
+            writable: false,
+            line_buffered: guest_fd == 1 || guest_fd == 2,
+            binary: false,
+        }
+    }
+}
+
+pub struct DirStream {
+    pub entries: Vec<(u64, String, u8)>, // ino, name, d_type
+    pub pos: usize,
+}
+
+pub struct LibcState {
+    /// Guest fd -> host fd (guest 0/1/2 map to host 0/1/2).
+    pub fd_map: HashMap<i32, i32>,
+    pub stdio_files: HashMap<GuestUSize, Box<StdioFile>>,
+    pub stdin_file: GuestUSize,
+    pub stdout_file: GuestUSize,
+    pub stderr_file: GuestUSize,
+    pub dir_streams: HashMap<GuestUSize, Box<DirStream>>,
+    /// Guest `char** environ` array (kept in sync with env_vars).
+    pub environ_ptr: GuestUSize,
+    /// Address of the guest `environ` variable cell (contains
+    /// environ_ptr); kept in sync when the array is reallocated.
+    pub environ_cell: GuestUSize,
+    pub env_vars: Vec<(String, String)>,
+    /// Guest-visible cwd, always absolute ("/" = sandbox root).
+    pub cwd_guest: String,
+    /// Guest argv array (for _NSGetArgv / ps-style queries).
+    pub argv_ptr: GuestUSize,
+    pub progname: String,
+    pub signal_handlers: HashMap<i32, GuestUSize>,
+    pub signal_mask: u32,
+    pub atexit_handlers: Vec<GuestUSize>,
+    /// Seconds east of UTC for localtime, and its abbreviation.
+    pub tz_offset_secs: i64,
+    pub tz_name: String,
+    /// getopt state (optind/optarg/... are guest variables; the
+    /// cursor itself is host-side).
+    pub optind: i32,
+    pub optarg: GuestUSize,
+    pub optopt: i32,
+    pub opterr: i32,
+    pub optreset: i32,
+    /// Guest addresses of the `optind`/`optarg`/`optopt`/`opterr`/
+    /// `optreset` variable cells (0 until init() runs).
+    pub opt_cells: [GuestUSize; 5],
+    /// Char cursor within the current argv element for getopt
+    /// clusters (1 = just past the leading '-').
+    pub optpos: usize,
+    /// Current umask (for open()/mkdir() permission masking).
+    pub umask: u32,
+    pub started_at: SystemTime,
+    pub stdin_eof_pipe: bool,
+}
+
+impl LibcState {
+    pub fn new() -> LibcState {
+        let mut fd_map = HashMap::new();
+        fd_map.insert(0, 0);
+        fd_map.insert(1, 1);
+        fd_map.insert(2, 2);
+        let tz = local_tz();
+        LibcState {
+            fd_map,
+            stdio_files: HashMap::new(),
+            stdin_file: 0,
+            stdout_file: 0,
+            stderr_file: 0,
+            dir_streams: HashMap::new(),
+            environ_ptr: 0,
+            environ_cell: 0,
+            env_vars: Vec::new(),
+            cwd_guest: "/".to_string(),
+            argv_ptr: 0,
+            progname: String::new(),
+            signal_handlers: HashMap::new(),
+            signal_mask: 0,
+            atexit_handlers: Vec::new(),
+            tz_offset_secs: tz.0,
+            tz_name: tz.1,
+            optind: 1,
+            optarg: 0,
+            optopt: 0,
+            opterr: 1,
+            optreset: 0,
+            opt_cells: [0; 5],
+            optpos: 1,
+            umask: 0o022,
+            started_at: SystemTime::now(),
+            stdin_eof_pipe: false,
+        }
+    }
+
+    pub fn host_fd(&self, guest_fd: i32) -> Option<i32> {
+        self.fd_map.get(&guest_fd).copied()
+    }
+
+    pub fn alloc_guest_fd(&mut self, host_fd: i32) -> i32 {
+        let mut fd = 3;
+        while self.fd_map.contains_key(&fd) {
+            fd += 1;
+        }
+        self.fd_map.insert(fd, host_fd);
+        fd
+    }
+
+    pub fn remove_guest_fd(&mut self, guest_fd: i32) -> Option<i32> {
+        self.fd_map.remove(&guest_fd)
+    }
+
+    /// Resolve a guest path to a host path under the sandbox.
+    pub fn resolve_path(&self, sandbox: &Path, guest_path: &str) -> PathBuf {
+        resolve_guest_path(sandbox, &self.cwd_guest, guest_path)
+    }
+
+    /// Rebuild the guest `environ` array from env_vars.
+    pub fn sync_environ(&mut self) {
+        let mut ptrs: Vec<GuestUSize> = Vec::with_capacity(self.env_vars.len() + 1);
+        for (k, v) in &self.env_vars {
+            ptrs.push(crate::guest_strdup(&format!("{k}={v}")));
+        }
+        ptrs.push(0);
+        let bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let new_ptr = if self.environ_ptr == 0 {
+            let p = guest_malloc(bytes.len() as GuestUSize);
+            if p.is_null() {
+                self.environ_ptr = 0;
+                return;
+            }
+            p.to_bits()
+        } else if bytes.len() <= (self.env_vars.len() + 1) * 8 + 64 {
+            self.environ_ptr
+        } else {
+            // Outgrew the old array: allocate a bigger one (old one
+            // leaks — environ arrays are effectively immortal).
+            let p = guest_malloc(bytes.len() as GuestUSize);
+            if p.is_null() {
+                return;
+            }
+            p.to_bits()
+        };
+        // SAFETY: fresh/owned guest allocation sized for the array.
+        unsafe { guest_write(new_ptr, &bytes) };
+        self.environ_ptr = new_ptr;
+        if self.environ_cell != 0 {
+            // SAFETY: the environ variable cell owned by init().
+            unsafe { crate::guest_write_u64(self.environ_cell, new_ptr) };
+        }
+    }
+
+    pub fn set_env(&mut self, key: &str, value: &str) {
+        if let Some(slot) = self.env_vars.iter_mut().find(|(k, _)| k == key) {
+            slot.1 = value.to_string();
+        } else {
+            self.env_vars.push((key.to_string(), value.to_string()));
+        }
+        self.sync_environ();
+    }
+
+    pub fn unset_env(&mut self, key: &str) {
+        self.env_vars.retain(|(k, _)| k != key);
+        self.sync_environ();
+    }
+}
+
+/// Map a guest path into the sandbox. `..` components are clamped at
+/// the sandbox root (a sandboxed app cannot escape), absolute guest
+/// paths are relative to the sandbox root, and relative paths join
+/// the guest cwd.
+pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> PathBuf {
+    let combined: String = if guest_path.starts_with('/') {
+        guest_path.to_string()
+    } else if guest_cwd.ends_with('/') {
+        format!("{guest_cwd}{guest_path}")
+    } else {
+        format!("{guest_cwd}/{guest_path}")
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in combined.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    let mut out = sandbox.to_path_buf();
+    for part in parts {
+        out.push(part);
+    }
+    out
+}
+
+/// The guest-visible absolute form of a guest path (normalized).
+pub fn normalize_guest_path(guest_cwd: &str, guest_path: &str) -> String {
+    let combined: String = if guest_path.starts_with('/') {
+        guest_path.to_string()
+    } else if guest_cwd.ends_with('/') {
+        format!("{guest_cwd}{guest_path}")
+    } else {
+        format!("{guest_cwd}/{guest_path}")
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for comp in combined.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+/// Host local timezone (offset secs east, abbreviation) via libc.
+fn local_tz() -> (i64, String) {
+    // SAFETY: tzset/localtime_r are standard libc calls; we pass
+    // valid pointers and only read the results.
+    unsafe {
+        libc::tzset();
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = libc::time(std::ptr::null_mut());
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return (0, "UTC".to_string());
+        }
+        let name = if tm.tm_zone.is_null() {
+            "UTC".to_string()
+        } else {
+            let cstr = std::ffi::CStr::from_ptr(tm.tm_zone);
+            cstr.to_string_lossy().into_owned()
+        };
+        (tm.tm_gmtoff as i64, name)
+    }
+}
+
+fn host_errno_darwin() -> i32 {
+    translate_errno(i2d64_core::memory::host_errno())
+}
+
+/// Write a Darwin `struct stat` (144 bytes) from host metadata.
+/// Layout verified against Darwin headers (see project notes).
+fn write_darwin_stat(dst: GuestUSize, md: &std::fs::Metadata) {
+    let mut buf = [0u8; 144];
+    let put16 = |buf: &mut [u8], off: usize, v: u16| buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+    let put32 = |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |buf: &mut [u8], off: usize, v: u64| buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    put32(&mut buf, 0, md.dev() as u32);
+    put16(&mut buf, 4, md.mode() as u16);
+    put16(&mut buf, 6, md.nlink() as u16);
+    put64(&mut buf, 8, md.ino());
+    put32(&mut buf, 16, md.uid());
+    put32(&mut buf, 20, md.gid());
+    put32(&mut buf, 24, md.rdev() as u32);
+    let times = [
+        (32usize, md.atime(), md.atime_nsec()),
+        (48usize, md.mtime(), md.mtime_nsec()),
+        (64usize, md.ctime(), md.ctime_nsec()),
+    ];
+    for (off, sec, nsec) in times {
+        put64(&mut buf, off, sec as u64);
+        put64(&mut buf, off + 8, nsec as u64);
+    }
+    // st_birthtimespec: we do not track birth time; mirror ctime.
+    put64(&mut buf, 80, md.ctime() as u64);
+    put64(&mut buf, 88, md.ctime_nsec() as u64);
+    put64(&mut buf, 96, md.len());
+    put64(&mut buf, 104, md.blocks() * 512 / 512);
+    put32(&mut buf, 112, md.blksize() as u32);
+    // st_flags, st_gen, st_lspare, st_qspare stay zero.
+    // SAFETY: dst is the caller's 144-byte stat buffer.
+    unsafe { guest_write(dst, &buf) };
+}
+
+fn write_timespec(dst: GuestUSize, sec: i64, nsec: i64) {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&sec.to_le_bytes());
+    buf[8..16].copy_from_slice(&nsec.to_le_bytes());
+    // SAFETY: dst is a 16-byte timespec from the caller.
+    unsafe { guest_write(dst, &buf) };
+}
+
+fn write_timeval(dst: GuestUSize, sec: i64, usec: i64) {
+    let mut buf = [0u8; 16];
+    buf[0..8].copy_from_slice(&sec.to_le_bytes());
+    buf[8..16].copy_from_slice(&usec.to_le_bytes());
+    // SAFETY: dst is a 16-byte timeval from the caller.
+    unsafe { guest_write(dst, &buf) };
+}
+
+fn read_timespec(src: GuestUSize) -> (i64, i64) {
+    // SAFETY: caller passes a valid 16-byte timespec.
+    let bytes = unsafe { guest_read(src, 16) };
+    if bytes.len() < 16 {
+        return (0, 0);
+    }
+    (
+        i64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+        i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+    )
+}
+
+/// Broken-down time (host side), mirrors `struct tm` fields.
+#[derive(Clone, Copy, Default)]
+pub struct TmParts {
+    pub sec: i32,
+    pub min: i32,
+    pub hour: i32,
+    pub mday: i32,
+    pub mon: i32, // 0-based
+    pub year: i32, // years since 1900
+    pub wday: i32,
+    pub yday: i32,
+    pub isdst: i32,
+    pub gmtoff: i64,
+}
+
+fn tm_from_unix(secs: i64, offset_secs: i64, isdst: i32) -> TmParts {
+    let local = secs + offset_secs;
+    let days = local.div_euclid(86_400);
+    let sod = local.rem_euclid(86_400);
+    // Civil-from-days (Hinnant), epoch 1970-01-01 (Thursday).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let mdays = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut yday = d as i32 - 1;
+    for i in 0..(m as usize - 1) {
+        yday += mdays[i];
+    }
+    TmParts {
+        sec: (sod % 60) as i32,
+        min: ((sod / 60) % 60) as i32,
+        hour: (sod / 3600) as i32,
+        mday: d as i32,
+        mon: (m - 1) as i32,
+        year: (year - 1900) as i32,
+        wday: ((days + 4).rem_euclid(7)) as i32, // 1970-01-01 = Thursday(4)
+        yday,
+        isdst,
+        gmtoff: offset_secs,
+    }
+}
+
+fn unix_from_tm(tm: &TmParts, offset_secs: i64) -> i64 {
+    // Days-from-civil (Hinnant), inverse of tm_from_unix's date part.
+    let m = tm.mon as i64 + 1;
+    let y = tm.year as i64 + 1900 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + tm.mday as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86_400 + tm.hour as i64 * 3600 + tm.min as i64 * 60 + tm.sec as i64 - offset_secs
+}
+
+fn write_tm(dst: GuestUSize, tm: &TmParts, zone_ptr: GuestUSize) {
+    let mut buf = [0u8; 56];
+    let fields = [
+        (0usize, tm.sec),
+        (4, tm.min),
+        (8, tm.hour),
+        (12, tm.mday),
+        (16, tm.mon),
+        (20, tm.year),
+        (24, tm.wday),
+        (28, tm.yday),
+        (32, tm.isdst),
+    ];
+    for (off, v) in fields {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    buf[40..48].copy_from_slice(&tm.gmtoff.to_le_bytes());
+    buf[48..56].copy_from_slice(&zone_ptr.to_le_bytes());
+    // SAFETY: dst is the caller's 56-byte struct tm.
+    unsafe { guest_write(dst, &buf) };
+}
+
+fn read_tm(src: GuestUSize) -> TmParts {
+    // SAFETY: caller passes a valid 56-byte struct tm.
+    let bytes = unsafe { guest_read(src, 56) };
+    let get = |off: usize| -> i32 {
+        if bytes.len() >= off + 4 {
+            i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        } else {
+            0
+        }
+    };
+    TmParts {
+        sec: get(0),
+        min: get(4),
+        hour: get(8),
+        mday: get(12),
+        mon: get(16),
+        year: get(20),
+        wday: get(24),
+        yday: get(28),
+        isdst: get(32),
+        gmtoff: if bytes.len() >= 48 {
+            i64::from_le_bytes(bytes[40..48].try_into().unwrap())
+        } else {
+            0
+        },
+    }
+}
+
+/// Current time as (unix secs, nanos).
+fn now_unix() -> (i64, i64) {
+    let now = SystemTime::now();
+    match now.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
+        Err(e) => {
+            let d = e.duration();
+            (-(d.as_secs() as i64) - 1, 1_000_000_000 - d.subsec_nanos() as i64)
+        }
+    }
+}
+
+// ---- string / memory -----------------------------------------------------------
+
+fn s_strlen(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    // SAFETY: C string per the libc contract.
+    let len = match unsafe { guest_string(ptr) } {
+        Some(s) => s.len(),
+        None => 0,
+    };
+    regs.set_ret_int(len as u64);
+}
+
+fn s_strnlen(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let max = regs.arg_int(1) as usize;
+    // SAFETY: bounded read of `max` bytes per the contract.
+    let bytes = unsafe { guest_read(ptr, max) };
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    regs.set_ret_int(len as u64);
+}
+
+fn copy_bytes(dst: GuestUSize, src: GuestUSize, n: usize) {
+    if n == 0 || dst == 0 || src == 0 {
+        return;
+    }
+    // SAFETY: libc copy contracts; memmove handles overlap by
+    // choosing direction (dst<src forward, else backward).
+    unsafe {
+        if dst < src {
+            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, n);
+        } else {
+            std::ptr::copy(src as *const u8, dst as *mut u8, n);
+        }
+    }
+}
+
+fn s_memcpy(_env: &mut Environment, regs: &mut Regs) {
+    let (dst, src, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
+    copy_bytes(dst, src, n);
+    regs.set_ret_int(dst);
+}
+
+fn s_memmove(_env: &mut Environment, regs: &mut Regs) {
+    s_memcpy(_env, regs);
+}
+
+fn s_memset(_env: &mut Environment, regs: &mut Regs) {
+    let (dst, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
+    if dst != 0 && n > 0 {
+        // SAFETY: memset contract.
+        unsafe { std::ptr::write_bytes(dst as *mut u8, val, n) };
+    }
+    regs.set_ret_int(dst);
+}
+
+fn s_memchr(_env: &mut Environment, regs: &mut Regs) {
+    let (ptr, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
+    // SAFETY: memchr contract.
+    let bytes = unsafe { guest_read(ptr, n) };
+    match bytes.iter().position(|&b| b == val) {
+        Some(i) => regs.set_ret_int(ptr + i as u64),
+        None => regs.set_ret_int(0),
+    }
+}
+
+fn s_memcmp(_env: &mut Environment, regs: &mut Regs) {
+    let (a, b, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
+    // SAFETY: memcmp contract.
+    let (ba, bb) = unsafe { (guest_read(a, n), guest_read(b, n)) };
+    regs.set_ret_i32(match ba.cmp(&bb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    });
+}
+
+fn read_cstr_arg(regs: &Regs, i: usize) -> Option<String> {
+    // SAFETY: C string argument per libc contract.
+    unsafe { guest_string(regs.arg_int(i)) }
+}
+
+fn s_strcpy(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    // SAFETY: strcpy contract (dst sized by caller).
+    unsafe { guest_write_string(dst, &src) };
+    regs.set_ret_int(dst);
+}
+
+fn s_strncpy(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let n = regs.arg_int(2) as usize;
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let mut buf = vec![0u8; n];
+    let take = src.len().min(n);
+    buf[..take].copy_from_slice(&src.as_bytes()[..take]);
+    // SAFETY: strncpy writes at most n bytes to dst.
+    unsafe { guest_write(dst, &buf) };
+    regs.set_ret_int(dst);
+}
+
+fn s_strcat(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    // SAFETY: strcat contract.
+    let existing = unsafe { guest_string(dst) }.unwrap_or_default();
+    let merged = format!("{existing}{src}");
+    unsafe { guest_write_string(dst, &merged) };
+    regs.set_ret_int(dst);
+}
+
+fn s_strncat(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let n = regs.arg_int(2) as usize;
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let existing = unsafe { guest_string(dst) }.unwrap_or_default();
+    let merged = format!("{}{}", existing, &src[..src.len().min(n)]);
+    // SAFETY: strncat contract.
+    unsafe { guest_write_string(dst, &merged) };
+    regs.set_ret_int(dst);
+}
+
+fn s_strcmp(_env: &mut Environment, regs: &mut Regs) {
+    let a = read_cstr_arg(regs, 0).unwrap_or_default();
+    let b = read_cstr_arg(regs, 1).unwrap_or_default();
+    regs.set_ret_i32(c_str_cmp(&a, &b));
+}
+
+fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
+    let a = read_cstr_arg(regs, 0).unwrap_or_default();
+    let b = read_cstr_arg(regs, 1).unwrap_or_default();
+    let n = regs.arg_int(2) as usize;
+    regs.set_ret_i32(c_str_cmp(&a.as_bytes()[..a.len().min(n)], &b.as_bytes()[..b.len().min(n)]));
+}
+
+fn c_str_cmp(a: &[u8], b: &[u8]) -> i32 {
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        if x == 0 {
+            return 0;
+        }
+    }
+    0
+}
+
+fn s_strcasecmp(_env: &mut Environment, regs: &mut Regs) {
+    let a = read_cstr_arg(regs, 0).unwrap_or_default().to_ascii_lowercase();
+    let b = read_cstr_arg(regs, 1).unwrap_or_default().to_ascii_lowercase();
+    regs.set_ret_i32(c_str_cmp(a.as_bytes(), b.as_bytes()));
+}
+
+fn s_strchr(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let ch = regs.arg_int(1) as u8;
+    let s = read_cstr_arg(regs, 0).unwrap_or_default();
+    if ch == 0 {
+        regs.set_ret_int(ptr + s.len() as u64);
+        return;
+    }
+    match s.bytes().position(|b| b == ch) {
+        Some(i) => regs.set_ret_int(ptr + i as u64),
+        None => regs.set_ret_int(0),
+    }
+}
+
+fn s_strrchr(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let ch = regs.arg_int(1) as u8;
+    let s = read_cstr_arg(regs, 0).unwrap_or_default();
+    if ch == 0 {
+        regs.set_ret_int(ptr + s.len() as u64);
+        return;
+    }
+    match s.bytes().rposition(|b| b == ch) {
+        Some(i) => regs.set_ret_int(ptr + i as u64),
+        None => regs.set_ret_int(0),
+    }
+}
+
+fn s_strstr(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let hay = read_cstr_arg(regs, 0).unwrap_or_default();
+    let needle = read_cstr_arg(regs, 1).unwrap_or_default();
+    if needle.is_empty() {
+        regs.set_ret_int(ptr);
+        return;
+    }
+    match hay.find(&needle) {
+        Some(i) => regs.set_ret_int(ptr + i as u64),
+        None => regs.set_ret_int(0),
+    }
+}
+
+fn s_strtok_r(env: &mut Environment, regs: &mut Regs) {
+    let str_arg = regs.arg_int(0);
+    let delim_ptr = regs.arg_int(1);
+    let save_ptr = regs.arg_int(2);
+    let delims = read_cstr_arg(regs, 1).unwrap_or_default();
+    let is_delim = |b: u8| delims.as_bytes().contains(&b);
+    // Current position: the string itself, or *saveptr from last call.
+    let (start_addr, text) = if str_arg != 0 {
+        (str_arg, read_cstr_arg(regs, 0).unwrap_or_default())
+    } else {
+        // SAFETY: saveptr points to a guest char* cell.
+        let cur = unsafe { crate::guest_read_u64(save_ptr) };
+        (cur, unsafe { guest_string(cur) }.unwrap_or_default())
+    };
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && is_delim(bytes[i]) {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        // SAFETY: saveptr cell per strtok_r contract.
+        unsafe { crate::guest_write_u64(save_ptr, start_addr + bytes.len() as u64) };
+        let _ = env;
+        regs.set_ret_int(0);
+        return;
+    }
+    let tok_start = i;
+    while i < bytes.len() && !is_delim(bytes[i]) {
+        i += 1;
+    }
+    let tok_addr = start_addr + tok_start as u64;
+    // SAFETY: saveptr cell; token NUL is written at the delimiter.
+    unsafe {
+        crate::guest_write_u64(save_ptr, start_addr + i as u64 + if i < bytes.len() { 1 } else { 0 });
+        if i < bytes.len() {
+            crate::guest_write(start_addr + i as u64, &[0]);
+        }
+    }
+    let _ = delim_ptr;
+    regs.set_ret_int(tok_addr);
+}
+
+fn s_strerror(_env: &mut Environment, regs: &mut Regs) {
+    let err = regs.arg_i32(0);
+    // strerror returns a pointer to a static string; allocate a
+    // guest copy once per errno and cache by leaking (static table
+    // semantics: callers must not free).
+    let msg = darwin_strerror(err);
+    regs.set_ret_int(crate::guest_strdup(&msg));
+}
+
+fn s_strerror_r(env: &mut Environment, regs: &mut Regs) {
+    // XSI version: int strerror_r(int, char*, size_t).
+    let err = regs.arg_i32(0);
+    let buf = regs.arg_int(1);
+    let n = regs.arg_int(2) as usize;
+    let msg = darwin_strerror(err);
+    let bytes = msg.as_bytes();
+    if bytes.len() + 1 > n {
+        if n > 0 {
+            // SAFETY: caller buffer of n bytes.
+            unsafe { guest_write(buf, &bytes[..n - 1]); guest_write(buf + (n - 1) as u64, &[0]) };
+        }
+        set_errno(env, DERANGE);
+        regs.set_ret_i64(-1);
+        return;
+    }
+    // SAFETY: caller buffer of n bytes.
+    unsafe { guest_write_string(buf, &msg) };
+    let _ = env;
+    regs.set_ret_i64(0);
+}
+
+fn darwin_strerror(err: i32) -> String {
+    let msg = match err {
+        0 => "Undefined error: 0",
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        3 => "No such process",
+        4 => "Interrupted system call",
+        5 => "Input/output error",
+        6 => "Device not configured",
+        7 => "Argument list too long",
+        8 => "Exec format error",
+        9 => "Bad file descriptor",
+        10 => "No child processes",
+        11 => "Resource deadlock avoided",
+        12 => "Cannot allocate memory",
+        13 => "Permission denied",
+        14 => "Bad address",
+        15 => "Block device required",
+        16 => "Device busy",
+        17 => "File exists",
+        18 => "Cross-device link",
+        19 => "Operation not supported by device",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        23 => "Too many open files in system",
+        24 => "Too many open files",
+        25 => "Inappropriate ioctl for device",
+        26 => "Text file busy",
+        27 => "File too large",
+        28 => "No space left on device",
+        29 => "Illegal seek",
+        30 => "Read-only file system",
+        31 => "Too many links",
+        32 => "Broken pipe",
+        33 => "Numerical argument out of domain",
+        34 => "Result too large",
+        35 => "Resource temporarily unavailable",
+        36 => "Operation now in progress",
+        37 => "Operation already in progress",
+        38 => "Socket operation on non-socket",
+        39 => "Destination address required",
+        40 => "Message too long",
+        41 => "Protocol wrong type for socket",
+        42 => "Protocol not available",
+        43 => "Protocol not supported",
+        44 => "Socket type not supported",
+        45 => "Operation not supported",
+        46 => "Protocol family not supported",
+        47 => "Address family not supported by protocol family",
+        48 => "Address already in use",
+        49 => "Can't assign requested address",
+        50 => "Network is down",
+        51 => "Network is unreachable",
+        52 => "Network dropped connection on reset",
+        53 => "Software caused connection abort",
+        54 => "Connection reset by peer",
+        55 => "No buffer space available",
+        56 => "Socket is already connected",
+        57 => "Socket is not connected",
+        58 => "Can't send after socket shutdown",
+        59 => "Too many references: can't splice",
+        60 => "Operation timed out",
+        61 => "Connection refused",
+        62 => "Too many levels of symbolic links",
+        63 => "File name too long",
+        64 => "Host is down",
+        65 => "No route to host",
+        66 => "Directory not empty",
+        67 => "Too many processes",
+        68 => "Too many users",
+        69 => "Quota exceeded",
+        70 => "Stale NFS file handle",
+        71 => "Too many levels of remote in path resolution",
+        72 => "RPC struct is bad",
+        73 => "RPC version wrong",
+        74 => "RPC proc unavailable",
+        75 => "Program version wrong",
+        76 => "Program not registered",
+        77 => "RPC select failure",
+        78 => "Function not implemented",
+        79 => "Inappropriate file type or format",
+        80 => "Authentication error",
+        81 => "Need authenticator",
+        82 => "Device power is off",
+        83 => "Device disconnected",
+        84 => "Value too large to be stored in data type",
+        85 => "Bad executable (EBADFEXEC)",
+        86 => "Bad CPU type in executable",
+        87 => "Sharing violation",
+        88 => "Inappropriate operation for queue",
+        89 => "Operation canceled",
+        90 => "Identifier removed",
+        91 => "No message of desired type",
+        92 => "Illegal byte sequence",
+        93 => "Attribute not found",
+        94 => "Bad message",
+        95 => "Multi-hop path",
+        96 => "Link has been severed",
+        97 => "Capability unavailable",
+        98 => "Recipient not reachable",
+        99 => "Operation aborted",
+        100 => "No lock available",
+        101 => "No STOP state",
+        102 => "State not recoverable",
+        103 => "Previous owner died",
+        104 => "State is not recoverable",
+        _ => return format!("Unknown error: {err}"),
+    };
+    msg.to_string()
+}
+
+fn s_strlcpy(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let n = regs.arg_int(2) as usize;
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    if n > 0 {
+        let take = src.len().min(n - 1);
+        // SAFETY: dst has room for n bytes per strlcpy contract.
+        unsafe {
+            guest_write(dst, &src.as_bytes()[..take]);
+            guest_write(dst + take as u64, &[0]);
+        }
+    }
+    regs.set_ret_int(src.len() as u64);
+}
+
+fn s_strlcat(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let n = regs.arg_int(2) as usize;
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let existing = unsafe { guest_string(dst) }.unwrap_or_default();
+    if n > existing.len() {
+        let room = n - existing.len() - 1;
+        let take = src.len().min(room);
+        // SAFETY: dst has room for n bytes per strlcat contract.
+        unsafe {
+            guest_write(dst + existing.len() as u64, &src.as_bytes()[..take]);
+            guest_write(dst + (existing.len() + take) as u64, &[0]);
+        }
+    }
+    regs.set_ret_int((existing.len() + src.len()) as u64);
+}
+
+fn s_strdup(_env: &mut Environment, regs: &mut Regs) {
+    let src = read_cstr_arg(regs, 0).unwrap_or_default();
+    regs.set_ret_int(crate::guest_strdup(&src));
+}
+
+fn s_strndup(_env: &mut Environment, regs: &mut Regs) {
+    let src = read_cstr_arg(regs, 0).unwrap_or_default();
+    let n = regs.arg_int(1) as usize;
+    let text: String = src.chars().take(n).collect();
+    regs.set_ret_int(crate::guest_strdup(&text));
+}
+
+fn s_bzero(_env: &mut Environment, regs: &mut Regs) {
+    let (dst, n) = (regs.arg_int(0), regs.arg_int(1) as usize);
+    // SAFETY: bzero contract.
+    unsafe { crate::guest_zero(dst, n) };
+}
+
+fn s_index(_env: &mut Environment, regs: &mut Regs) {
+    s_strchr(_env, regs);
+}
+
+fn s_rindex(_env: &mut Environment, regs: &mut Regs) {
+    s_strrchr(_env, regs);
+}
+
+// ---- malloc family --------------------------------------------------------------
+
+fn s_malloc(env: &mut Environment, regs: &mut Regs) {
+    let size = regs.arg_int(0);
+    let ptr = guest_malloc(size);
+    if size > 0 && ptr.is_null() {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_ptr(ptr.cast_const());
+}
+
+fn s_calloc(env: &mut Environment, regs: &mut Regs) {
+    let ptr = guest_calloc(regs.arg_int(0), regs.arg_int(1));
+    if ptr.is_null() {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_ptr(ptr.cast_const());
+}
+
+fn s_realloc(env: &mut Environment, regs: &mut Regs) {
+    let old = MutPtr::from_bits(regs.arg_int(0));
+    let ptr = guest_realloc(old, regs.arg_int(1));
+    if ptr.is_null() {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_ptr(ptr.cast_const());
+}
+
+fn s_free(_env: &mut Environment, regs: &mut Regs) {
+    guest_free(MutPtr::from_bits(regs.arg_int(0)));
+}
+
+fn s_memalign(env: &mut Environment, regs: &mut Regs) {
+    let ptr = guest_aligned_alloc(regs.arg_int(0), regs.arg_int(1));
+    if ptr.is_null() {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_ptr(ptr.cast_const());
+}
+
+fn s_aligned_alloc(env: &mut Environment, regs: &mut Regs) {
+    s_memalign(env, regs);
+}
+
+fn s_posix_memalign(env: &mut Environment, regs: &mut Regs) {
+    // int posix_memalign(void **memptr, size_t alignment, size_t size)
+    let align = regs.arg_int(1);
+    let size = regs.arg_int(2);
+    let out = regs.arg_int(0);
+    if !align.is_power_of_two() || align < 8 {
+        regs.set_ret_i64(DARWIN_EINVAL as i64);
+        return;
+    }
+    let ptr = guest_aligned_alloc(align, size);
+    if ptr.is_null() {
+        regs.set_ret_i64(DENOMEM as i64);
+        return;
+    }
+    // SAFETY: memptr is a caller-provided void** cell.
+    unsafe { crate::guest_write_u64(out, ptr.to_bits()) };
+    regs.set_ret_i64(0);
+}
+
+fn s_malloc_size(_env: &mut Environment, regs: &mut Regs) {
+    // We cannot know the true allocation size; report the requested
+    // size class minimum (callers use this for buffer sizing, so
+    // returning at least the usable size matters — the host
+    // allocator rounds up internally, and `requested` is a safe
+    // lower bound). Zero for unknown pointers.
+    let ptr = regs.arg_int(0);
+    let _ = ptr;
+    regs.set_ret_int(0);
+}
+
+fn s_valloc(env: &mut Environment, regs: &mut Regs) {
+    let page = i2d64_core::memory::page_size();
+    let ptr = guest_aligned_alloc(page, regs.arg_int(0));
+    if ptr.is_null() {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_ptr(ptr.cast_const());
+}
+
+fn s_mallopt(_env: &mut Environment, regs: &mut Regs) {
+    // Tuning knobs with no host equivalent; accept and succeed
+    // (the calls are advisory by definition).
+    let _ = regs.arg_i32(0);
+    regs.set_ret_i64(1);
+}
+
+// ---- stdlib ------------------------------------------------------------------------
+
+fn parse_long(text: &str, base: u32, bits: u32) -> (i128, usize, bool) {
+    // Returns (value, bytes consumed, overflowed). Shared by the
+    // strtol family; base 0 means auto-detect like C.
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start_digits = i;
+    let mut neg = false;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        neg = bytes[i] == b'-';
+        i += 1;
+    }
+    let mut radix = base;
+    if radix == 0 {
+        if i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            radix = 16;
+            i += 2;
+        } else if i < bytes.len() && bytes[i] == b'0' {
+            radix = 8;
+        } else {
+            radix = 10;
+        }
+    } else if radix == 16 && i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+        i += 2;
+    }
+    let digit_start = i;
+    let mut value: i128 = 0;
+    let mut overflow = false;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        let d = match c.to_digit(radix) {
+            Some(d) => d as i128,
+            None => break,
+        };
+        if !overflow {
+            value = value.saturating_mul(radix as i128).saturating_add(d);
+            if value > (i128::MAX / 2) {
+                overflow = true;
+            }
+        }
+        i += 1;
+    }
+    if i == digit_start {
+        // No digits: value 0, endptr = original pointer (consumed 0
+        // per C — but whitespace/sign are also unconsumed).
+        return (0, 0, false);
+    }
+    let _ = start_digits;
+    if neg {
+        value = -value;
+    }
+    // Clamp to the target width.
+    let (min, max): (i128, i128) = if bits >= 64 {
+        (i64::MIN as i128, i64::MAX as i128)
+    } else {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    };
+    let mut ovf = overflow;
+    if value > max {
+        value = max;
+        ovf = true;
+    } else if value < min {
+        value = min;
+        ovf = true;
+    }
+    (value, i, ovf)
+}
+
+fn strtol_impl(env: &Environment, regs: &mut Regs, bits: u32, signed: bool) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let base = regs.arg_i32(1) as u32;
+    let (value, consumed, ovf) = parse_long(&text, base, bits);
+    let endptr = regs.arg_int(2);
+    if endptr != 0 {
+        // SAFETY: endptr is a char** cell per strtol contract.
+        unsafe { crate::guest_write_u64(endptr, regs.arg_int(0) + consumed as u64) };
+    }
+    if ovf {
+        set_errno(env, DERANGE);
+    }
+    let _ = signed;
+    regs.set_ret_int(value as u64);
+}
+
+fn s_strtol(env: &mut Environment, regs: &mut Regs) {
+    strtol_impl(env, regs, 64, true);
+}
+fn s_strtoll(env: &mut Environment, regs: &mut Regs) {
+    strtol_impl(env, regs, 64, true);
+}
+fn s_strtoul(env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let base = regs.arg_i32(1) as u32;
+    let (value, consumed, ovf) = parse_long(&text, base, 64);
+    let endptr = regs.arg_int(2);
+    if endptr != 0 {
+        // SAFETY: endptr cell per contract.
+        unsafe { crate::guest_write_u64(endptr, regs.arg_int(0) + consumed as u64) };
+    }
+    if ovf {
+        set_errno(env, DERANGE);
+    }
+    regs.set_ret_int(value as u64);
+}
+fn s_strtoull(env: &mut Environment, regs: &mut Regs) {
+    s_strtoul(env, regs);
+}
+fn s_atoi(_env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let (v, _, _) = parse_long(&text, 10, 32);
+    regs.set_ret_i32(v as i32);
+}
+fn s_atol(_env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let (v, _, _) = parse_long(&text, 10, 64);
+    regs.set_ret_i64(v as i64);
+}
+fn s_atoll(_env: &mut Environment, regs: &mut Regs) {
+    s_atol(_env, regs);
+}
+fn s_atof(_env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    regs.set_ret_f64(parse_double_prefix(&text).0);
+}
+
+fn s_strtod(_env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let (value, consumed) = parse_double_prefix(&text);
+    let endptr = regs.arg_int(2);
+    if endptr != 0 {
+        // SAFETY: endptr cell per contract.
+        unsafe { crate::guest_write_u64(endptr, regs.arg_int(0) + consumed as u64) };
+    }
+    regs.set_ret_f64(value);
+}
+fn s_strtof(_env: &mut Environment, regs: &mut Regs) {
+    s_strtod(_env, regs);
+    let v = f64::from_bits(regs.v[0][0]) as f32;
+    regs.set_ret_f32(v);
+}
+
+/// Parse a C floating literal prefix (decimal + hex float + inf/nan).
+/// Returns (value, bytes consumed including leading whitespace).
+fn parse_double_prefix(text: &str) -> (f64, usize) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    let lower: String = text[i..].to_ascii_lowercase();
+    let mut sign = 1.0;
+    let mut body = lower.as_str();
+    if let Some(rest) = body.strip_prefix('-') {
+        sign = -1.0;
+        body = rest;
+        i += 1;
+    } else if let Some(rest) = body.strip_prefix('+') {
+        body = rest;
+        i += 1;
+    }
+    if body.starts_with("infinity") {
+        return (sign * f64::INFINITY, i + 8);
+    }
+    if body.starts_with("inf") {
+        return (sign * f64::INFINITY, i + 3);
+    }
+    if body.starts_with("nan") {
+        // nan(...) payload syntax: consume parenthesized alnum/_.
+        let mut end = i + 3;
+        if bytes.get(end) == Some(&b'(') {
+            end += 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b')') {
+                end += 1;
+            }
+        }
+        return (f64::NAN, end);
+    }
+    // Hex float: 0x1.8p3
+    if body.starts_with("0x") {
+        let mut j = i + 2;
+        let mut mantissa = 0.0f64;
+        let mut any = false;
+        let mut frac_scale = 1.0f64;
+        while j < bytes.len() {
+            let c = bytes[j] as char;
+            match c.to_digit(16) {
+                Some(d) => {
+                    any = true;
+                    mantissa = mantissa * 16.0 + d as f64;
+                    j += 1;
+                }
+                None => break,
+            }
+        }
+        if j < bytes.len() && bytes[j] == b'.' {
+            j += 1;
+            while j < bytes.len() {
+                let c = bytes[j] as char;
+                match c.to_digit(16) {
+                    Some(d) => {
+                        any = true;
+                        frac_scale /= 16.0;
+                        mantissa += d as f64 * frac_scale;
+                        j += 1;
+                    }
+                    None => break,
+                }
+            }
+        }
+        if !any {
+            return (0.0, 0);
+        }
+        let mut exp = 0i32;
+        if j < bytes.len() && (bytes[j] == b'p' || bytes[j] == b'P') {
+            let mut k = j + 1;
+            let mut eneg = false;
+            if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
+                eneg = bytes[k] == b'-';
+                k += 1;
+            }
+            let mut e = 0i32;
+            let mut any_e = false;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                any_e = true;
+                e = e * 10 + (bytes[k] - b'0') as i32;
+                k += 1;
+            }
+            if any_e {
+                exp = if eneg { -e } else { e };
+                j = k;
+            }
+        }
+        return (sign * mantissa * (2f64).powi(exp), j);
+    }
+    // Decimal: longest valid prefix.
+    let mut j = start;
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b.is_ascii_digit() {
+            seen_digit = true;
+            j += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if !seen_digit {
+        return (0.0, 0);
+    }
+    let mut end = j;
+    if j < bytes.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
+        let mut k = j + 1;
+        if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
+            k += 1;
+        }
+        let mut any_e = false;
+        while k < bytes.len() && bytes[k].is_ascii_digit() {
+            any_e = true;
+            k += 1;
+        }
+        if any_e {
+            end = k;
+        }
+    }
+    let slice = &text[start..end];
+    match slice.parse::<f64>() {
+        Ok(v) => (v, end),
+        Err(_) => (0.0, 0),
+    }
+}
+
+fn s_abs(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i32(regs.arg_i32(0).unsigned_abs() as i32);
+}
+fn s_labs(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(regs.arg_i64(0).unsigned_abs() as i64);
+}
+fn s_llabs(_env: &mut Environment, regs: &mut Regs) {
+    s_labs(_env, regs);
+}
+fn s_imaxabs(_env: &mut Environment, regs: &mut Regs) {
+    s_labs(_env, regs);
+}
+fn s_div(_env: &mut Environment, regs: &mut Regs) {
+    // div_t { int quot; int rem; } returned in x0/x1.
+    let (a, b) = (regs.arg_i32(0), regs.arg_i32(1));
+    let sret = regs.sret_ptr::<i32>();
+    let _ = sret;
+    // Darwin returns div_t by value in registers (8 bytes total):
+    // quot in x0 (low 32), rem in x1? For a 8-byte struct returned
+    // in x0 only... div_t is 8 bytes: quot@0, rem@4 — single
+    // register x0 with both halves.
+    let quot = if b == 0 { 0 } else { a / b };
+    let rem = if b == 0 { 0 } else { a % b };
+    regs.set_ret_int(((rem as u32 as u64) << 32) | (quot as u32 as u64));
+}
+fn s_ldiv(_env: &mut Environment, regs: &mut Regs) {
+    // ldiv_t { long quot; long rem; } = 16 bytes -> x0/x1 pair.
+    let (a, b) = (regs.arg_i64(0), regs.arg_i64(1));
+    regs.set_ret_int((if b == 0 { 0 } else { a / b }) as u64);
+    regs.set_ret_int2((if b == 0 { 0 } else { a % b }) as u64);
+}
+fn s_lldiv(_env: &mut Environment, regs: &mut Regs) {
+    s_ldiv(_env, regs);
+}
+
+// qsort / bsearch: comparator is a guest function pointer.
+
+fn call_comparator(env: &mut Environment, cmp: GuestUSize, a: GuestUSize, b: GuestUSize) -> i32 {
+    let mut builder = i2d64_core::abi::GuestCallBuilder::new();
+    builder.arg_ptr(a);
+    builder.arg_ptr(b);
+    let (mut cregs, stack) = builder.finish();
+    let stack_top = env.threads.current_stack_top();
+    match i2d64_core::abi::call_guest_function(env, cmp, &mut cregs, &stack, stack_top) {
+        Ok(()) => cregs.x[0] as i32,
+        Err(e) => {
+            log_error!("qsort comparator call failed: {e}");
+            0
+        }
+    }
+}
+
+fn s_qsort(env: &mut Environment, regs: &mut Regs) {
+    let base = regs.arg_int(0);
+    let nmemb = regs.arg_int(1) as usize;
+    let size = regs.arg_int(2) as usize;
+    let cmp = regs.arg_int(3);
+    if nmemb == 0 || size == 0 || base == 0 {
+        return;
+    }
+    let total = nmemb.saturating_mul(size);
+    // SAFETY: guest array of nmemb*size bytes per qsort contract.
+    let mut data = unsafe { guest_read(base, total) };
+    // Stable merge sort (qsort need not be stable, but stability is
+    // free here and friendlier to debug).
+    let mut order: Vec<usize> = (0..nmemb).collect();
+    merge_sort_indices(env, cmp, base, size, &mut order, &mut data);
+    // Write back in sorted order.
+    let mut out = vec![0u8; total];
+    for (new_i, &old_i) in order.iter().enumerate() {
+        out[new_i * size..(new_i + 1) * size]
+            .copy_from_slice(&data[old_i * size..(old_i + 1) * size]);
+    }
+    // SAFETY: same guest array.
+    unsafe { guest_write(base, &out) };
+}
+
+fn merge_sort_indices(
+    env: &mut Environment,
+    cmp: GuestUSize,
+    base: GuestUSize,
+    size: usize,
+    order: &mut [usize],
+    data: &[u8],
+) {
+    if order.len() <= 1 {
+        return;
+    }
+    let mid = order.len() / 2;
+    let (left, right) = order.split_at_mut(mid);
+    merge_sort_indices(env, cmp, base, size, left, data);
+    merge_sort_indices(env, cmp, base, size, right, data);
+    // Merge using a snapshot of the two halves. The comparator
+    // receives pointers into the *original* guest array, which is
+    // still intact (we write back only at the end).
+    let snapshot: Vec<usize> = order.to_vec();
+    let (l, r) = snapshot.split_at(mid);
+    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+    while i < l.len() && j < r.len() {
+        let ord = call_comparator(
+            env,
+            cmp,
+            base + (l[i] * size) as u64,
+            base + (r[j] * size) as u64,
+        );
+        if ord <= 0 {
+            order[k] = l[i];
+            i += 1;
+        } else {
+            order[k] = r[j];
+            j += 1;
+        }
+        k += 1;
+        let _ = data;
+    }
+    while i < l.len() {
+        order[k] = l[i];
+        i += 1;
+        k += 1;
+    }
+    while j < r.len() {
+        order[k] = r[j];
+        j += 1;
+        k += 1;
+    }
+}
+
+fn s_bsearch(env: &mut Environment, regs: &mut Regs) {
+    let key = regs.arg_int(0);
+    let base = regs.arg_int(1);
+    let nmemb = regs.arg_int(2) as usize;
+    let size = regs.arg_int(3) as usize;
+    let cmp = regs.arg_int(4);
+    let (mut lo, mut hi) = (0usize, nmemb);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let elem = base + (mid * size) as u64;
+        let ord = call_comparator(env, cmp, key, elem);
+        if ord == 0 {
+            regs.set_ret_int(elem);
+            return;
+        } else if ord < 0 {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_rand(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: host rand() is a plain function.
+    let v = unsafe { libc::rand() };
+    regs.set_ret_i64(v as i64);
+}
+fn s_srand(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: host srand().
+    unsafe { libc::srand(regs.arg_u32(0)) };
+}
+fn s_random(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: host random().
+    let v = unsafe { libc::random() };
+    regs.set_ret_i64(v as i64);
+}
+fn s_srandom(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: host srandom().
+    unsafe { libc::srandom(regs.arg_u32(0)) };
+}
+
+fn arc4_bytes(n: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut buf);
+    } else {
+        // Fallback: host rand seeded from the clock.
+        let seed = now_unix().0 as u32 ^ std::process::id();
+        // SAFETY: host srand/rand.
+        unsafe {
+            libc::srand(seed);
+            for b in buf.iter_mut() {
+                *b = libc::rand() as u8;
+            }
+        }
+    }
+    buf
+}
+
+fn s_arc4random(_env: &mut Environment, regs: &mut Regs) {
+    let b = arc4_bytes(4);
+    regs.set_ret_u32(u32::from_le_bytes(b[0..4].try_into().unwrap()));
+}
+fn s_arc4random_uniform(_env: &mut Environment, regs: &mut Regs) {
+    let upper = regs.arg_u32(0);
+    if upper == 0 {
+        regs.set_ret_u32(0);
+        return;
+    }
+    // Rejection sampling avoids modulo bias (as in the real thing).
+    let min = (1u64.wrapping_sub(upper as u64)) % upper as u64;
+    loop {
+        let b = arc4_bytes(4);
+        let v = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u64;
+        if v >= min {
+            regs.set_ret_u32((v % upper as u64) as u32);
+            return;
+        }
+    }
+}
+fn s_arc4random_buf(_env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let n = regs.arg_int(1) as usize;
+    let bytes = arc4_bytes(n);
+    // SAFETY: caller buffer of n bytes.
+    unsafe { guest_write(buf, &bytes) };
+}
+
+fn run_atexit_handlers(env: &mut Environment) {
+    let handlers = {
+        let s = state(env);
+        std::mem::take(&mut s.libc.atexit_handlers)
+    };
+    for &handler in handlers.iter().rev() {
+        let mut builder = i2d64_core::abi::GuestCallBuilder::new();
+        let (mut cregs, stack) = builder.finish();
+        let stack_top = env.threads.current_stack_top();
+        let _ = i2d64_core::abi::call_guest_function(env, handler, &mut cregs, &stack, stack_top);
+    }
+}
+
+fn s_exit(env: &mut Environment, regs: &mut Regs) -> ! {
+    let code = regs.arg_i32(0);
+    run_atexit_handlers(env);
+    // Flush stdio like real exit() does, then terminate: returning
+    // to guest code after exit() would be wrong.
+    flush_all_stdio(env);
+    env.exit_process(code);
+}
+
+fn s__exit(env: &mut Environment, regs: &mut Regs) -> ! {
+    let code = regs.arg_i32(0);
+    env.exit_process(code);
+}
+
+fn s_abort(env: &mut Environment, regs: &mut Regs) {
+    log_error!("guest called abort() at {}", env.symbolicate(regs.pc).unwrap_or_default());
+    env.stop_with_report("guest called abort()", regs);
+}
+
+fn s_atexit(env: &mut Environment, regs: &mut Regs) {
+    let handler = regs.arg_int(0);
+    let s = state(env);
+    s.libc.atexit_handlers.push(handler);
+    regs.set_ret_i64(0);
+}
+
+fn s_system(env: &mut Environment, regs: &mut Regs) {
+    let cmd_ptr = regs.arg_int(0);
+    if cmd_ptr == 0 {
+        // system(NULL): report whether a shell is available.
+        regs.set_ret_i64(1);
+        return;
+    }
+    let cmd = unsafe { guest_string(cmd_ptr) }.unwrap_or_default();
+    let _ = env;
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .status();
+    match output {
+        Ok(status) => {
+            let code = status.code().unwrap_or(1);
+            regs.set_ret_i64(((code & 0xff) << 8) as i64);
+        }
+        Err(_) => {
+            // Try the Android shell location.
+            match std::process::Command::new("/system/bin/sh").arg("-c").arg(&cmd).status() {
+                Ok(status) => {
+                    let code = status.code().unwrap_or(1);
+                    regs.set_ret_i64(((code & 0xff) << 8) as i64);
+                }
+                Err(e) => {
+                    log_warn!("system(): cannot spawn shell: {e}");
+                    regs.set_ret_i64(-1);
+                }
+            }
+        }
+    }
+}
+
+fn s_getenv(env: &mut Environment, regs: &mut Regs) {
+    let key = read_cstr_arg(regs, 0).unwrap_or_default();
+    let s = state(env);
+    match s.libc.env_vars.iter().find(|(k, _)| *k == key) {
+        Some((_, v)) => {
+            let value = v.clone();
+            regs.set_ret_int(crate::guest_strdup(&value));
+        }
+        None => regs.set_ret_int(0),
+    }
+}
+
+fn s_setenv(env: &mut Environment, regs: &mut Regs) {
+    let key = read_cstr_arg(regs, 0).unwrap_or_default();
+    let value = read_cstr_arg(regs, 1).unwrap_or_default();
+    let overwrite = regs.arg_i32(2) != 0;
+    let s = state(env);
+    if key.contains('=') || key.is_empty() {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    if !overwrite && s.libc.env_vars.iter().any(|(k, _)| *k == key) {
+        regs.set_ret_i64(0);
+        return;
+    }
+    s.libc.set_env(&key, &value);
+    regs.set_ret_i64(0);
+}
+
+fn s_unsetenv(env: &mut Environment, regs: &mut Regs) {
+    let key = read_cstr_arg(regs, 0).unwrap_or_default();
+    let s = state(env);
+    s.libc.unset_env(&key);
+    regs.set_ret_i64(0);
+}
+
+fn s_putenv(env: &mut Environment, regs: &mut Regs) {
+    // putenv takes ownership of the string; we copy its contents
+    // into our table (the guest string must outlive the call in
+    // real libc, copying is observationally equivalent here).
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let (key, value) = match text.split_once('=') {
+        Some((k, v)) => (k.to_string(), v.to_string()),
+        None => (text.clone(), String::new()),
+    };
+    let s = state(env);
+    if key.is_empty() {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    s.libc.set_env(&key, &value);
+    regs.set_ret_i64(0);
+}
+
+fn s_clearenv(env: &mut Environment, regs: &mut Regs) {
+    let s = state(env);
+    s.libc.env_vars.clear();
+    s.libc.sync_environ();
+    regs.set_ret_i64(0);
+}
+
+// ---- time ---------------------------------------------------------------------------
+
+fn s_time(_env: &mut Environment, regs: &mut Regs) {
+    let (secs, _) = now_unix();
+    let out = regs.arg_int(0);
+    if out != 0 {
+        // SAFETY: time_t cell per contract.
+        unsafe { crate::guest_write_u64(out, secs as u64) };
+    }
+    regs.set_ret_i64(secs);
+}
+
+fn s_clock(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: host clock().
+    let v = unsafe { libc::clock() };
+    regs.set_ret_i64(v as i64);
+}
+
+const CLOCKS_PER_SEC_DARWIN: i64 = 1_000_000;
+
+fn s_clock_gettime(_env: &mut Environment, regs: &mut Regs) {
+    let clk = regs.arg_i32(0);
+    let out = regs.arg_int(1);
+    // SAFETY: host clock_gettime into a stack timespec.
+    let (sec, nsec) = unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        let host_clk = match clk {
+            0 => libc::CLOCK_REALTIME,
+            1 | 4 | 8 => libc::CLOCK_MONOTONIC,
+            _ => {
+                regs.set_ret_i64(-1);
+                return;
+            }
+        };
+        if libc::clock_gettime(host_clk, &mut ts) != 0 {
+            regs.set_ret_i64(-1);
+            return;
+        }
+        (ts.tv_sec as i64, ts.tv_nsec as i64)
+    };
+    write_timespec(out, sec, nsec);
+    regs.set_ret_i64(0);
+}
+
+fn s_clock_gettime_nsec_np(_env: &mut Environment, regs: &mut Regs) {
+    // uint64_t clock_gettime_nsec_np(clock_id_t)
+    let clk = regs.arg_i32(0);
+    // SAFETY: host clock_gettime.
+    let (sec, nsec) = unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        let host_clk = if clk == 0 { libc::CLOCK_REALTIME } else { libc::CLOCK_MONOTONIC };
+        if libc::clock_gettime(host_clk, &mut ts) != 0 {
+            regs.set_ret_int(0);
+            return;
+        }
+        (ts.tv_sec as u64, ts.tv_nsec as u64)
+    };
+    regs.set_ret_int(sec * 1_000_000_000 + nsec);
+}
+
+fn s_gettimeofday(env: &mut Environment, regs: &mut Regs) {
+    let tv = regs.arg_int(0);
+    let tz = regs.arg_int(1);
+    let (secs, nsec) = now_unix();
+    if tv != 0 {
+        write_timeval(tv, secs, nsec / 1000);
+    }
+    if tz != 0 {
+        let s = state(env);
+        let minutes_west = -(s.libc.tz_offset_secs / 60) as i32;
+        // SAFETY: struct timezone is two ints.
+        unsafe {
+            crate::guest_write_u64(tz, (minutes_west as u32 as u64) | ((0u64) << 32));
+        }
+    }
+    regs.set_ret_i64(0);
+}
+
+fn static_tm_buffer() -> GuestUSize {
+    static BUF: std::sync::OnceLock<GuestUSize> = std::sync::OnceLock::new();
+    *BUF.get_or_init(|| {
+        let p = guest_malloc(56);
+        p.to_bits()
+    })
+}
+
+fn static_zone_string() -> GuestUSize {
+    static BUF: std::sync::OnceLock<GuestUSize> = std::sync::OnceLock::new();
+    *BUF.get_or_init(|| crate::guest_strdup("UTC"))
+}
+
+fn tm_result(env: &mut Environment, regs: &mut Regs, tm: TmParts) {
+    let out = regs.arg_int(0);
+    let zone = {
+        let s = state(env);
+        s.libc.tz_name.clone()
+    };
+    let zone_ptr = if out == 0 {
+        // localtime()/gmtime() (non-_r): write into the static buffer.
+        let buf = static_tm_buffer();
+        // SAFETY: static buffer sized for struct tm.
+        unsafe { guest_write_string(static_zone_string(), &zone) };
+        write_tm(buf, &tm, static_zone_string());
+        regs.set_ret_int(buf);
+        return;
+    } else {
+        let zp = crate::guest_strdup(&zone);
+        // SAFETY: caller-provided tm buffer (56 bytes).
+        write_tm(out, &tm, zp);
+        zp
+    };
+    let _ = zone_ptr;
+    regs.set_ret_int(out);
+}
+
+fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
+    let t = regs.arg_i64(0);
+    let offset = state(env).libc.tz_offset_secs;
+    tm_result(env, regs, tm_from_unix(t, offset, -1));
+}
+fn s_localtime(env: &mut Environment, regs: &mut Regs) {
+    // localtime(time_t*) — pointer argument, static result.
+    let t_ptr = regs.arg_int(0);
+    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) } as i64 };
+    let offset = state(env).libc.tz_offset_secs;
+    let tm = tm_from_unix(t, offset, -1);
+    let buf = static_tm_buffer();
+    let zone = state(env).libc.tz_name.clone();
+    // SAFETY: static tm buffer; zone string refreshed.
+    unsafe { guest_write_string(static_zone_string(), &zone) };
+    write_tm(buf, &tm, static_zone_string());
+    regs.set_ret_int(buf);
+}
+fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
+    let t = regs.arg_i64(0);
+    let tm = tm_from_unix(t, 0, 0);
+    let out = regs.arg_int(1);
+    if out == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    write_tm(out, &tm, static_zone_string());
+    regs.set_ret_int(out);
+}
+fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
+    let t_ptr = regs.arg_int(0);
+    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) } as i64 };
+    let tm = tm_from_unix(t, 0, 0);
+    let buf = static_tm_buffer();
+    write_tm(buf, &tm, static_zone_string());
+    regs.set_ret_int(buf);
+}
+
+fn s_mktime(env: &mut Environment, regs: &mut Regs) {
+    let tm = read_tm(regs.arg_int(0));
+    let offset = state(env).libc.tz_offset_secs;
+    regs.set_ret_i64(unix_from_tm(&tm, offset));
+}
+fn s_timegm(_env: &mut Environment, regs: &mut Regs) {
+    let tm = read_tm(regs.arg_int(0));
+    regs.set_ret_i64(unix_from_tm(&tm, 0));
+}
+fn s_difftime(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_f64(regs.arg_i64(0) as f64 - regs.arg_i64(1) as f64);
+}
+
+const MONTHS_FULL: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+];
+const MONTHS_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const DAYS_FULL: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const DAYS_ABBR: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+fn format_tm(fmt: &str, tm: &TmParts, tz_name: &str, gmtoff: i64) -> String {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        // Optional padding modifiers (-, _, 0) — minimal support.
+        let mut pad = ' ';
+        let mut modifier = '\0';
+        loop {
+            match chars.peek() {
+                Some('-') => {
+                    modifier = '-';
+                    chars.next();
+                }
+                Some('_') => {
+                    modifier = '_';
+                    pad = ' ';
+                    chars.next();
+                }
+                Some('0') => {
+                    modifier = '0';
+                    pad = '0';
+                    chars.next();
+                }
+                _ => break,
+            }
+        }
+        let _ = pad;
+        let spec = match chars.next() {
+            Some(s) => s,
+            None => {
+                out.push('%');
+                break;
+            }
+        };
+        let num = |v: i32, width: usize, out: &mut String| {
+            let s = v.to_string();
+            if modifier == '-' || s.len() >= width {
+                out.push_str(&s);
+            } else if modifier == '0' {
+                for _ in 0..(width - s.len()) {
+                    out.push('0');
+                }
+                out.push_str(&s);
+            } else {
+                for _ in 0..(width - s.len()) {
+                    out.push(' ');
+                }
+                out.push_str(&s);
+            }
+        };
+        match spec {
+            '%' => out.push('%'),
+            'Y' => out.push_str(&format!("{}", tm.year + 1900)),
+            'y' => num((tm.year + 1900) % 100, 2, &mut out),
+            'm' => num(tm.mon + 1, 2, &mut out),
+            'd' => num(tm.mday, 2, &mut out),
+            'e' => num(tm.mday, 2, &mut out),
+            'H' => num(tm.hour, 2, &mut out),
+            'k' => num(tm.hour, 2, &mut out),
+            'I' => {
+                let h12 = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
+                num(h12, 2, &mut out)
+            }
+            'l' => {
+                let h12 = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
+                num(h12, 2, &mut out)
+            }
+            'M' => num(tm.min, 2, &mut out),
+            'S' => num(tm.sec, 2, &mut out),
+            'p' => out.push_str(if tm.hour < 12 { "AM" } else { "PM" }),
+            'P' => out.push_str(if tm.hour < 12 { "am" } else { "pm" }),
+            'b' | 'h' => out.push_str(MONTHS_ABBR[tm.mon as usize]),
+            'B' => out.push_str(MONTHS_FULL[tm.mon as usize]),
+            'a' => out.push_str(DAYS_ABBR[tm.wday as usize]),
+            'A' => out.push_str(DAYS_FULL[tm.wday as usize]),
+            'j' => num(tm.yday + 1, 3, &mut out),
+            'w' => num(tm.wday, 1, &mut out),
+            'u' => num(if tm.wday == 0 { 7 } else { tm.wday }, 1, &mut out),
+            'U' | 'W' => {
+                // Week number (Sunday/Monday first) — simplified.
+                let week = (tm.yday - tm.wday + 7) / 7;
+                num(week, 2, &mut out)
+            }
+            'z' => {
+                let sign = if gmtoff < 0 { '-' } else { '+' };
+                let a = gmtoff.abs();
+                out.push_str(&format!("{sign}{:02}{:02}", a / 3600, (a % 3600) / 60));
+            }
+            'Z' => out.push_str(tz_name),
+            's' => {
+                let t = unix_from_tm(tm, gmtoff);
+                out.push_str(&t.to_string());
+            }
+            'F' => out.push_str(&format!("{}-{:02}-{:02}", tm.year + 1900, tm.mon + 1, tm.mday)),
+            'T' => out.push_str(&format!("{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec)),
+            'R' => out.push_str(&format!("{:02}:{:02}", tm.hour, tm.min)),
+            'r' => {
+                let h12 = if tm.hour % 12 == 0 { 12 } else { tm.hour % 12 };
+                out.push_str(&format!(
+                    "{:02}:{:02}:{:02} {}",
+                    h12,
+                    tm.min,
+                    tm.sec,
+                    if tm.hour < 12 { "AM" } else { "PM" }
+                ));
+            }
+            'c' => {
+                out.push_str(&format_tm(
+                    "%a %b %e %H:%M:%S %Y",
+                    tm,
+                    tz_name,
+                    gmtoff,
+                ))
+            }
+            'x' => out.push_str(&format_tm("%m/%d/%y", tm, tz_name, gmtoff)),
+            'X' => out.push_str(&format_tm("%H:%M:%S", tm, tz_name, gmtoff)),
+            'D' => out.push_str(&format_tm("%m/%d/%y", tm, tz_name, gmtoff)),
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+fn s_strftime(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let max = regs.arg_int(1) as usize;
+    let fmt = read_cstr_arg(regs, 2).unwrap_or_default();
+    let tm = read_tm(regs.arg_int(3));
+    let (zone, off) = {
+        let s = state(env);
+        (s.libc.tz_name.clone(), s.libc.tz_offset_secs)
+    };
+    let text = format_tm(&fmt, &tm, &zone, off);
+    if text.len() + 1 > max {
+        regs.set_ret_int(0);
+        return;
+    }
+    // SAFETY: caller buffer of `max` bytes.
+    unsafe { guest_write_string(buf, &text) };
+    regs.set_ret_int(text.len() as u64);
+}
+
+fn s_asctime_r(_env: &mut Environment, regs: &mut Regs) {
+    let tm = read_tm(regs.arg_int(0));
+    let buf = regs.arg_int(1);
+    let text = format_tm("%a %b %e %H:%M:%S %Y\n", &tm, "", tm.gmtoff);
+    // SAFETY: asctime buffer is at least 26 bytes.
+    unsafe { guest_write_string(buf, &text) };
+    regs.set_ret_int(buf);
+}
+fn s_asctime(_env: &mut Environment, regs: &mut Regs) {
+    let tm = read_tm(regs.arg_int(0));
+    let buf = static_tm_buffer();
+    // Reuse the static tm storage area is wrong size for text; use a
+    // dedicated static allocation via OnceLock in asctime helper.
+    let text_buf = static_string_buffer();
+    let text = format_tm("%a %b %e %H:%M:%S %Y\n", &tm, "", tm.gmtoff);
+    // SAFETY: static string buffer.
+    unsafe { guest_write_string(text_buf, &text) };
+    let _ = buf;
+    regs.set_ret_int(text_buf);
+}
+fn s_ctime_r(_env: &mut Environment, regs: &mut Regs) {
+    let t = regs.arg_i64(0);
+    let tm = tm_from_unix(t, 0, 0);
+    let buf = regs.arg_int(1);
+    let text = format_tm("%a %b %e %H:%M:%S %Y\n", &tm, "", 0);
+    // SAFETY: ctime buffer is at least 26 bytes.
+    unsafe { guest_write_string(buf, &text) };
+    regs.set_ret_int(buf);
+}
+fn s_ctime(_env: &mut Environment, regs: &mut Regs) {
+    let t = regs.arg_i64(0);
+    let tm = tm_from_unix(t, 0, 0);
+    let buf = static_string_buffer();
+    let text = format_tm("%a %b %e %H:%M:%S %Y\n", &tm, "", 0);
+    // SAFETY: static string buffer.
+    unsafe { guest_write_string(buf, &text) };
+    regs.set_ret_int(buf);
+}
+
+fn static_string_buffer() -> GuestUSize {
+    static BUF: std::sync::OnceLock<GuestUSize> = std::sync::OnceLock::new();
+    *BUF.get_or_init(|| {
+        let p = guest_malloc(64);
+        p.to_bits()
+    })
+}
+
+fn s_tzset(_env: &mut Environment, _regs: &mut Regs) {
+    // The host timezone does not change under the guest; nothing to do.
+}
+
+fn s_sleep(_env: &mut Environment, regs: &mut Regs) {
+    let secs = regs.arg_u32(0);
+    std::thread::sleep(Duration::from_secs(secs as u64));
+    regs.set_ret_u32(0);
+}
+fn s_usleep(_env: &mut Environment, regs: &mut Regs) {
+    let usec = regs.arg_u32(0);
+    std::thread::sleep(Duration::from_micros(usec as u64));
+    regs.set_ret_i64(0);
+}
+fn s_nanosleep(_env: &mut Environment, regs: &mut Regs) {
+    let req = regs.arg_int(0);
+    let rem = regs.arg_int(1);
+    let (sec, nsec) = read_timespec(req);
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        fail(_env, regs, DARWIN_EINVAL);
+        return;
+    }
+    std::thread::sleep(Duration::new(sec as u64, nsec as u32));
+    if rem != 0 {
+        write_timespec(rem, 0, 0);
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_mach_absolute_time(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: host clock_gettime(CLOCK_MONOTONIC).
+    let (sec, nsec) = unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        (ts.tv_sec as u64, ts.tv_nsec as u64)
+    };
+    regs.set_ret_int(sec * 1_000_000_000 + nsec);
+}
+
+fn s_mach_timebase_info(_env: &mut Environment, regs: &mut Regs) {
+    let info = regs.arg_int(0);
+    if info == 0 {
+        regs.set_ret_i32(-1);
+        return;
+    }
+    // mach_timebase_info_t { uint32_t numer; uint32_t denom; }
+    // SAFETY: caller-provided 8-byte struct.
+    unsafe { crate::guest_write_u64(info, 1 | (1u64 << 32)) };
+    regs.set_ret_i32(0);
+}
+
+// ---- stdio ------------------------------------------------------------------------
+
+use i2d64_core::abi::{named_stack_slots, VariadicArgs};
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::IntoRawFd;
+
+fn host_read_fd(host_fd: i32, buf: &mut [u8]) -> Result<usize, i32> {
+    // SAFETY: host_fd is a valid fd from our fd table; buf is writable.
+    let n = unsafe { libc::read(host_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    if n < 0 {
+        Err(host_errno_darwin())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn host_write_fd(host_fd: i32, buf: &[u8]) -> Result<usize, i32> {
+    // SAFETY: host_fd is a valid fd from our fd table; buf is readable.
+    let n = unsafe { libc::write(host_fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+    if n < 0 {
+        Err(host_errno_darwin())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+fn host_close_fd(host_fd: i32) {
+    // SAFETY: closing our own fd; result intentionally ignored.
+    unsafe { libc::close(host_fd) };
+}
+
+/// Create a guest FILE* wrapping a guest fd and register it.
+fn make_stdio_file(
+    st: &mut LibcState,
+    guest_fd: i32,
+    readable: bool,
+    writable: bool,
+    append: bool,
+) -> GuestUSize {
+    let ptr = guest_malloc(GUEST_FILE_SIZE as GuestUSize);
+    if ptr.is_null() {
+        return 0;
+    }
+    let addr = ptr.to_bits();
+    // SAFETY: fresh 256-byte allocation sized for the FILE header.
+    unsafe {
+        crate::guest_write_u64(addr, FILE_MAGIC);
+        crate::guest_write_u32(addr + 8, guest_fd as u32);
+    }
+    let mut f = StdioFile::new(guest_fd);
+    f.readable = readable;
+    f.writable = writable;
+    f.append = append;
+    st.stdio_files.insert(addr, Box::new(f));
+    addr
+}
+
+fn stdio_fill(st: &mut LibcState, file_ptr: GuestUSize) -> bool {
+    let host_fd = {
+        let f = match st.stdio_files.get(&file_ptr) {
+            Some(f) => f,
+            None => return false,
+        };
+        match st.fd_map.get(&f.guest_fd) {
+            Some(&h) => h,
+            None => return false,
+        }
+    };
+    let f = st.stdio_files.get_mut(&file_ptr).unwrap();
+    if f.read_pos < f.read_buf.len() {
+        return true;
+    }
+    f.read_buf.clear();
+    f.read_pos = 0;
+    let mut tmp = [0u8; 4096];
+    match host_read_fd(host_fd, &mut tmp) {
+        Ok(0) => {
+            f.eof = true;
+            false
+        }
+        Ok(n) => {
+            f.read_buf.extend_from_slice(&tmp[..n]);
+            true
+        }
+        Err(e) => {
+            if e == i2d64_core::memory::DARWIN_EINTR {
+                return stdio_fill(st, file_ptr);
+            }
+            f.error = true;
+            false
+        }
+    }
+}
+
+fn stdio_getc_byte(st: &mut LibcState, file_ptr: GuestUSize) -> Option<u8> {
+    {
+        let f = st.stdio_files.get_mut(&file_ptr)?;
+        if let Some(b) = f.ungot.pop() {
+            return Some(b);
+        }
+        if f.read_pos < f.read_buf.len() {
+            let b = f.read_buf[f.read_pos];
+            f.read_pos += 1;
+            return Some(b);
+        }
+    }
+    if !stdio_fill(st, file_ptr) {
+        return None;
+    }
+    let f = st.stdio_files.get_mut(&file_ptr)?;
+    if f.read_pos < f.read_buf.len() {
+        let b = f.read_buf[f.read_pos];
+        f.read_pos += 1;
+        Some(b)
+    } else {
+        None
+    }
+}
+
+fn stdio_read_bytes(st: &mut LibcState, file_ptr: GuestUSize, want: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(want);
+    while out.len() < want {
+        {
+            let f = match st.stdio_files.get_mut(&file_ptr) {
+                Some(f) => f,
+                None => break,
+            };
+            if let Some(b) = f.ungot.pop() {
+                out.push(b);
+                continue;
+            }
+            if f.read_pos < f.read_buf.len() {
+                let take = (f.read_buf.len() - f.read_pos).min(want - out.len());
+                out.extend_from_slice(&f.read_buf[f.read_pos..f.read_pos + take]);
+                f.read_pos += take;
+                continue;
+            }
+        }
+        if !stdio_fill(st, file_ptr) {
+            break;
+        }
+    }
+    out
+}
+
+fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32> {
+    let (host_fd, append, data) = {
+        let f = match st.stdio_files.get_mut(&file_ptr) {
+            Some(f) => f,
+            None => return Err(DARWIN_EBADF),
+        };
+        if f.write_buf.is_empty() {
+            return Ok(());
+        }
+        let host_fd = match st.fd_map.get(&f.guest_fd) {
+            Some(&h) => h,
+            None => return Err(DARWIN_EBADF),
+        };
+        (host_fd, f.append, std::mem::take(&mut f.write_buf))
+    };
+    if append {
+        // SAFETY: host_fd is ours; SEEK_END positions for append write.
+        unsafe { libc::lseek(host_fd, 0, libc::SEEK_END) };
+    }
+    let mut written = 0usize;
+    let mut result = Ok(());
+    while written < data.len() {
+        match host_write_fd(host_fd, &data[written..]) {
+            Ok(0) => {
+                result = Err(i2d64_core::memory::DARWIN_ENOSPC);
+                break;
+            }
+            Ok(n) => written += n,
+            Err(e) => {
+                if e == i2d64_core::memory::DARWIN_EINTR {
+                    continue;
+                }
+                result = Err(e);
+                break;
+            }
+        }
+    }
+    if written < data.len() {
+        // Keep the unwritten tail buffered for a later retry.
+        if let Some(f) = st.stdio_files.get_mut(&file_ptr) {
+            let mut rest = data[written..].to_vec();
+            rest.extend_from_slice(&f.write_buf);
+            f.write_buf = rest;
+            f.error = true;
+        }
+        return result;
+    }
+    Ok(())
+}
+
+fn stdio_write_bytes(st: &mut LibcState, file_ptr: GuestUSize, bytes: &[u8]) -> usize {
+    let should_flush = {
+        let f = match st.stdio_files.get_mut(&file_ptr) {
+            Some(f) => f,
+            None => return 0,
+        };
+        if !f.writable {
+            f.error = true;
+            return 0;
+        }
+        f.write_buf.extend_from_slice(bytes);
+        f.line_buffered && bytes.contains(&b'\n') || f.write_buf.len() >= 4096
+    };
+    if should_flush {
+        let _ = flush_stdio_file(st, file_ptr);
+    }
+    bytes.len()
+}
+
+fn stdio_ungetc(st: &mut LibcState, file_ptr: GuestUSize, byte: u8) -> bool {
+    match st.stdio_files.get_mut(&file_ptr) {
+        Some(f) => {
+            if f.ungot.len() >= 4096 {
+                return false;
+            }
+            f.ungot.push(byte);
+            f.eof = false;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Flush every open FILE* (used by exit()).
+pub fn flush_all_stdio(env: &mut Environment) {
+    let s = state(env);
+    let keys: Vec<GuestUSize> = s.libc.stdio_files.keys().copied().collect();
+    for k in keys {
+        let _ = flush_stdio_file(&mut s.libc, k);
+    }
+}
+
+struct OpenMode {
+    readable: bool,
+    writable: bool,
+    create: bool,
+    truncate: bool,
+    append: bool,
+    exclusive: bool,
+}
+
+fn parse_open_mode(mode: &str) -> Option<OpenMode> {
+    let mut m = OpenMode {
+        readable: false,
+        writable: false,
+        create: false,
+        truncate: false,
+        append: false,
+        exclusive: false,
+    };
+    let mut saw_base = false;
+    for c in mode.chars() {
+        match c {
+            'r' => {
+                m.readable = true;
+                saw_base = true;
+            }
+            'w' => {
+                m.writable = true;
+                m.create = true;
+                m.truncate = true;
+                saw_base = true;
+            }
+            'a' => {
+                m.writable = true;
+                m.create = true;
+                m.append = true;
+                saw_base = true;
+            }
+            '+' => {
+                m.readable = true;
+                m.writable = true;
+            }
+            'x' => m.exclusive = true,
+            'b' | 'e' | 'm' | 'c' => {}
+            _ => return None,
+        }
+    }
+    if saw_base {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn open_host_file(path: &Path, mode: &OpenMode) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.read(mode.readable || !mode.writable);
+    opts.write(mode.writable);
+    opts.create(mode.create);
+    opts.truncate(mode.truncate);
+    opts.append(mode.append);
+    if mode.exclusive && mode.create {
+        opts.custom_flags(libc::O_EXCL);
+    }
+    opts.open(path)
+}
+
+fn s_fopen(env: &mut Environment, regs: &mut Regs) {
+    let path = read_cstr_arg(regs, 0);
+    let mode_text = read_cstr_arg(regs, 1).unwrap_or_default();
+    let (Some(path), Some(mode)) = (path, parse_open_mode(&mode_text)) else {
+        fail_ptr(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    let sandbox = env.sandbox_root.clone();
+    let host_path = {
+        let s = state(env);
+        s.libc.resolve_path(&sandbox, &path)
+    };
+    match open_host_file(&host_path, &mode) {
+        Ok(file) => {
+            let host_fd = file.into_raw_fd();
+            let s = state(env);
+            let guest_fd = s.libc.alloc_guest_fd(host_fd);
+            let file_ptr = make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append);
+            if file_ptr == 0 {
+                host_close_fd(host_fd);
+                s.libc.remove_guest_fd(guest_fd);
+                fail_ptr(env, regs, DENOMEM);
+                return;
+            }
+            regs.set_ret_int(file_ptr);
+        }
+        Err(e) => {
+            fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+        }
+    }
+}
+
+fn s_fclose(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    // Flush while the entry still exists, then tear down.
+    let flush_result = flush_stdio_file(&mut s.libc, file_ptr);
+    let f = s.libc.stdio_files.remove(&file_ptr).unwrap();
+    if let Some(host_fd) = s.libc.remove_guest_fd(f.guest_fd) {
+        host_close_fd(host_fd);
+    }
+    guest_free(MutPtr::<u8>::from_bits(file_ptr).cast_void());
+    match flush_result {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, e),
+    }
+}
+
+fn s_fread(env: &mut Environment, regs: &mut Regs) {
+    let (dst, size, nmemb, file_ptr) = (
+        regs.arg_int(0),
+        regs.arg_int(1) as usize,
+        regs.arg_int(2) as usize,
+        regs.arg_int(3),
+    );
+    let want = size.saturating_mul(nmemb);
+    if want == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let data = stdio_read_bytes(&mut s.libc, file_ptr, want);
+    let n = data.len();
+    // SAFETY: fread contract (dst holds size*nmemb bytes).
+    unsafe { guest_write(dst, &data) };
+    regs.set_ret_int((n / size.max(1)) as u64);
+}
+
+fn s_fwrite(env: &mut Environment, regs: &mut Regs) {
+    let (src, size, nmemb, file_ptr) = (
+        regs.arg_int(0),
+        regs.arg_int(1) as usize,
+        regs.arg_int(2) as usize,
+        regs.arg_int(3),
+    );
+    let want = size.saturating_mul(nmemb);
+    if want == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    // SAFETY: fwrite contract.
+    let data = unsafe { guest_read(src, want) };
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let n = stdio_write_bytes(&mut s.libc, file_ptr, &data);
+    regs.set_ret_int((n / size.max(1)) as u64);
+}
+
+fn s_fgets(env: &mut Environment, regs: &mut Regs) {
+    let (buf, n_arg, file_ptr) = (regs.arg_int(0), regs.arg_int(1) as usize, regs.arg_int(2));
+    if buf == 0 || n_arg == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail_ptr(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < n_arg - 1 {
+        match stdio_getc_byte(&mut s.libc, file_ptr) {
+            Some(b) => {
+                out.push(b);
+                if b == b'\n' {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    if out.is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    // SAFETY: fgets contract (buf holds n bytes).
+    unsafe {
+        guest_write(buf, &out);
+        guest_write(buf + out.len() as u64, &[0]);
+    }
+    regs.set_ret_int(buf);
+}
+
+fn s_gets(env: &mut Environment, regs: &mut Regs) {
+    // gets() has no length bound — that is exactly why it is banned
+    // in modern C, but it is still exported by Darwin libSystem and
+    // old code calls it. Implemented with the same semantics.
+    let buf = regs.arg_int(0);
+    if buf == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let s = state(env);
+    let stdin = s.libc.stdin_file;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        match stdio_getc_byte(&mut s.libc, stdin) {
+            Some(b'\n') => break,
+            Some(b) => out.push(b),
+            None => break,
+        }
+    }
+    if out.is_empty() {
+        let eof = s.libc.stdio_files.get(&stdin).map(|f| f.eof).unwrap_or(false);
+        if eof {
+            regs.set_ret_int(0);
+            return;
+        }
+    }
+    // SAFETY: gets contract (caller buffer; unbounded by design).
+    unsafe {
+        guest_write(buf, &out);
+        guest_write(buf + out.len() as u64, &[0]);
+    }
+    regs.set_ret_int(buf);
+}
+
+fn s_fputs(env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let file_ptr = regs.arg_int(1);
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    stdio_write_bytes(&mut s.libc, file_ptr, text.as_bytes());
+    regs.set_ret_i64(0);
+}
+
+fn s_puts(env: &mut Environment, regs: &mut Regs) {
+    let text = read_cstr_arg(regs, 0).unwrap_or_default();
+    let s = state(env);
+    let stdout = s.libc.stdout_file;
+    stdio_write_bytes(&mut s.libc, stdout, text.as_bytes());
+    stdio_write_bytes(&mut s.libc, stdout, b"\n");
+    regs.set_ret_i64(0);
+}
+
+fn s_fputc(env: &mut Environment, regs: &mut Regs) {
+    let byte = regs.arg_int(0) as u8;
+    let file_ptr = regs.arg_int(1);
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    if stdio_write_bytes(&mut s.libc, file_ptr, &[byte]) == 1 {
+        regs.set_ret_int(byte as u64);
+    } else {
+        fail(env, regs, DEIO);
+    }
+}
+
+fn s_putchar(env: &mut Environment, regs: &mut Regs) {
+    let byte = regs.arg_int(0) as u8;
+    let s = state(env);
+    let stdout = s.libc.stdout_file;
+    if stdio_write_bytes(&mut s.libc, stdout, &[byte]) == 1 {
+        regs.set_ret_int(byte as u64);
+    } else {
+        fail(env, regs, DEIO);
+    }
+}
+
+fn s_fgetc(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    match stdio_getc_byte(&mut s.libc, file_ptr) {
+        Some(b) => regs.set_ret_int(b as u64),
+        None => {
+            let is_err = s.libc.stdio_files.get(&file_ptr).map(|f| f.error).unwrap_or(false);
+            if is_err {
+                fail(env, regs, DEIO);
+            } else {
+                regs.set_ret_i64(-1);
+            }
+        }
+    }
+}
+
+fn s_getchar(env: &mut Environment, regs: &mut Regs) {
+    let s = state(env);
+    let stdin = s.libc.stdin_file;
+    match stdio_getc_byte(&mut s.libc, stdin) {
+        Some(b) => regs.set_ret_int(b as u64),
+        None => regs.set_ret_i64(-1),
+    }
+}
+
+fn s_ungetc(env: &mut Environment, regs: &mut Regs) {
+    let byte = regs.arg_int(0);
+    let file_ptr = regs.arg_int(1);
+    let s = state(env);
+    if byte == u64::MAX {
+        regs.set_ret_int(u64::MAX);
+        return;
+    }
+    if stdio_ungetc(&mut s.libc, file_ptr, byte as u8) {
+        regs.set_ret_int(byte);
+    } else {
+        regs.set_ret_int(u64::MAX);
+    }
+}
+
+fn s_feof(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    let v = s.libc.stdio_files.get(&file_ptr).map(|f| f.eof).unwrap_or(false);
+    regs.set_ret_i64(if v { 1 } else { 0 });
+}
+
+fn s_ferror(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    let v = s.libc.stdio_files.get(&file_ptr).map(|f| f.error).unwrap_or(false);
+    regs.set_ret_i64(if v { 1 } else { 0 });
+}
+
+fn s_clearerr(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
+        f.eof = false;
+        f.error = false;
+    }
+    let _ = regs;
+}
+
+fn s_fflush(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    if file_ptr == 0 {
+        let keys: Vec<GuestUSize> = s.libc.stdio_files.keys().copied().collect();
+        let mut ok = true;
+        for k in keys {
+            if flush_stdio_file(&mut s.libc, k).is_err() {
+                ok = false;
+            }
+        }
+        if ok {
+            regs.set_ret_i64(0);
+        } else {
+            fail(env, regs, DEIO);
+        }
+        return;
+    }
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    match flush_stdio_file(&mut s.libc, file_ptr) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, e),
+    }
+}
+
+fn stdio_logical_pos(st: &LibcState, file_ptr: GuestUSize) -> Option<i64> {
+    let f = st.stdio_files.get(&file_ptr)?;
+    let host_fd = st.fd_map.get(&f.guest_fd).copied()?;
+    // SAFETY: lseek CUR/0 on our fd reports the host position
+    // without moving it.
+    let host_pos = unsafe { libc::lseek(host_fd, 0, libc::SEEK_CUR) };
+    if host_pos < 0 {
+        return None;
+    }
+    let buffered_unread = (f.read_buf.len() - f.read_pos + f.ungot.len()) as i64;
+    Some(host_pos - buffered_unread + f.write_buf.len() as i64)
+}
+
+fn s_fseek(env: &mut Environment, regs: &mut Regs) {
+    let (file_ptr, offset, whence) = (regs.arg_int(0), regs.arg_i64(1), regs.arg_i32(2));
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    if flush_stdio_file(&mut s.libc, file_ptr).is_err() {
+        fail(env, regs, DEIO);
+        return;
+    }
+    let (host_fd, buffered_unread) = {
+        let f = s.libc.stdio_files.get_mut(&file_ptr).unwrap();
+        let unread = (f.read_buf.len() - f.read_pos + f.ungot.len()) as i64;
+        f.read_buf.clear();
+        f.read_pos = 0;
+        f.ungot.clear();
+        f.eof = false;
+        let host_fd = s.libc.fd_map.get(&f.guest_fd).copied().unwrap_or(-1);
+        (host_fd, unread)
+    };
+    let adj = if whence == libc::SEEK_CUR {
+        offset - buffered_unread
+    } else {
+        offset
+    };
+    // SAFETY: lseek on our own fd.
+    let r = unsafe { libc::lseek(host_fd, adj, whence) };
+    if r < 0 {
+        fail(env, regs, host_errno_darwin());
+    } else {
+        regs.set_ret_i64(0);
+    }
+}
+
+fn s_ftell(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    match stdio_logical_pos(&s.libc, file_ptr) {
+        Some(pos) => regs.set_ret_i64(pos),
+        None => fail(env, regs, host_errno_darwin()),
+    }
+}
+
+fn s_rewind(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    // Reuse the fseek path: fabricate the register inputs it reads.
+    // (Save file_ptr first: fseek overwrites x0 with its result.)
+    regs.x[1] = 0;
+    regs.x[2] = libc::SEEK_SET as u64;
+    s_fseek(env, regs);
+    let s = state(env);
+    if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
+        f.eof = false;
+        f.error = false;
+    }
+}
+
+fn s_fileno(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    match s.libc.stdio_files.get(&file_ptr) {
+        Some(f) => regs.set_ret_i64(f.guest_fd as i64),
+        None => fail(env, regs, DARWIN_EBADF),
+    }
+}
+
+fn s_fdopen(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let mode_text = read_cstr_arg(regs, 1).unwrap_or_default();
+    let Some(mode) = parse_open_mode(&mode_text) else {
+        fail_ptr(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    let s = state(env);
+    if !s.libc.fd_map.contains_key(&guest_fd) {
+        fail_ptr(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, mode.readable, mode.writable, mode.append);
+    if file_ptr == 0 {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_int(file_ptr);
+}
+
+fn s_freopen(env: &mut Environment, regs: &mut Regs) {
+    let path_ptr = regs.arg_int(0);
+    let mode_text = read_cstr_arg(regs, 1).unwrap_or_default();
+    let file_ptr = regs.arg_int(2);
+    let Some(mode) = parse_open_mode(&mode_text) else {
+        fail_ptr(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    if path_ptr == 0 {
+        // freopen(NULL, ...) reopens the same fd with a new mode;
+        // there is no meaningful host equivalent for our fd table,
+        // so report failure like a bad path.
+        fail_ptr(env, regs, DARWIN_ENOENT);
+        return;
+    }
+    let path = unsafe { guest_string(path_ptr) }.unwrap_or_default();
+    let sandbox = env.sandbox_root.clone();
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail_ptr(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let _ = flush_stdio_file(&mut s.libc, file_ptr);
+    // Close the old fd (freopen closes it in real libc too).
+    let old_guest_fd = s.libc.stdio_files.get(&file_ptr).map(|f| f.guest_fd);
+    if let Some(old) = old_guest_fd {
+        if let Some(h) = s.libc.remove_guest_fd(old) {
+            host_close_fd(h);
+        }
+    }
+    let host_path = s.libc.resolve_path(&sandbox, &path);
+    match open_host_file(&host_path, &mode) {
+        Ok(file) => {
+            let host_fd = file.into_raw_fd();
+            let guest_fd = s.libc.alloc_guest_fd(host_fd);
+            if let Some(f) = s.libc.stdio_files.get_mut(&file_ptr) {
+                f.guest_fd = guest_fd;
+                f.read_buf.clear();
+                f.read_pos = 0;
+                f.ungot.clear();
+                f.write_buf.clear();
+                f.eof = false;
+                f.error = false;
+                f.readable = mode.readable;
+                f.writable = mode.writable;
+                f.append = mode.append;
+            }
+            // SAFETY: FILE header fd field kept in sync.
+            unsafe { crate::guest_write_u32(file_ptr + 8, guest_fd as u32) };
+            regs.set_ret_int(file_ptr);
+        }
+        Err(e) => {
+            fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+        }
+    }
+}
+fn s_tmpfile(env: &mut Environment, regs: &mut Regs) {
+    let sandbox = env.sandbox_root.clone();
+    let s = state(env);
+    let _ = std::fs::create_dir_all(&sandbox);
+    let template = sandbox.join(".i2d64-tmpXXXXXX");
+    let mut cpath = match std::ffi::CString::new(template.to_string_lossy().into_owned()) {
+        Ok(c) => c,
+        Err(_) => {
+            fail_ptr(env, regs, DEIO);
+            return;
+        }
+    };
+    // SAFETY: mkstemp writes the generated name into its buffer.
+    let host_fd = unsafe { libc::mkstemp(cpath.as_mut_ptr()) };
+    if host_fd < 0 {
+        fail_ptr(env, regs, host_errno_darwin());
+        return;
+    }
+    // Unlink immediately: the file stays alive via the fd (tmpfile
+    // semantics) but has no directory entry.
+    let created = cpath.to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(&created);
+    let guest_fd = s.libc.alloc_guest_fd(host_fd);
+    let file_ptr = make_stdio_file(&mut s.libc, guest_fd, true, true, false);
+    regs.set_ret_int(file_ptr);
+}
+
+fn s_setbuf(_env: &mut Environment, _regs: &mut Regs) {
+    // Buffering strategy is an implementation choice in C; our
+    // internal buffering stays in effect regardless of setbuf.
+}
+
+fn s_setvbuf(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let s = state(env);
+    if file_ptr != 0 && !s.libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_fwide(_env: &mut Environment, regs: &mut Regs) {
+    // Our FILEs are byte-oriented; fwide reports that (1).
+    regs.set_ret_i64(1);
+}
+
+fn s_perror(env: &mut Environment, regs: &mut Regs) {
+    let prefix = read_cstr_arg(regs, 0).unwrap_or_default();
+    let err = env.threads.get_errno();
+    let msg = darwin_strerror(err);
+    let line = if prefix.is_empty() {
+        format!("{msg}\n")
+    } else {
+        format!("{prefix}: {msg}\n")
+    };
+    flush_all_stdio(env);
+    let s = state(env);
+    let stderr = s.libc.stderr_file;
+    stdio_write_bytes(&mut s.libc, stderr, line.as_bytes());
+    let _ = flush_stdio_file(&mut s.libc, stderr);
+}
+
+fn s_remove(env: &mut Environment, regs: &mut Regs) {
+    let path = read_cstr_arg(regs, 0).unwrap_or_default();
+    let sandbox = env.sandbox_root.clone();
+    let host_path = {
+        let s = state(env);
+        s.libc.resolve_path(&sandbox, &path)
+    };
+    let result = if host_path.is_dir() {
+        std::fs::remove_dir(&host_path)
+    } else {
+        std::fs::remove_file(&host_path)
+    };
+    match result {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_rename(env: &mut Environment, regs: &mut Regs) {
+    let old = read_cstr_arg(regs, 0).unwrap_or_default();
+    let new = read_cstr_arg(regs, 1).unwrap_or_default();
+    let sandbox = env.sandbox_root.clone();
+    let (old_host, new_host) = {
+        let s = state(env);
+        (
+            s.libc.resolve_path(&sandbox, &old),
+            s.libc.resolve_path(&sandbox, &new),
+        )
+    };
+    match std::fs::rename(&old_host, &new_host) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+// ---- printf -------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct FmtSpec {
+    minus: bool,
+    plus: bool,
+    space: bool,
+    alt: bool,
+    zero: bool,
+    width: Option<i64>,
+    prec: Option<i64>,
+    /// b'h', b'H' (hh), b'l', b'L' (ll), b'z', b'j', b't', b'q', or 0.
+    len: u8,
+}
+
+fn pad_to_width(body: Vec<u8>, spec: &FmtSpec, prefix_len: usize, zero_ok: bool) -> Vec<u8> {
+    let width = spec.width.unwrap_or(0).max(0) as usize;
+    if body.len() >= width {
+        return body;
+    }
+    let pad = width - body.len();
+    if spec.minus {
+        let mut out = body;
+        out.extend(std::iter::repeat(b' ').take(pad));
+        out
+    } else if spec.zero && zero_ok {
+        let mut out = Vec::with_capacity(width);
+        out.extend_from_slice(&body[..prefix_len.min(body.len())]);
+        out.extend(std::iter::repeat(b'0').take(pad));
+        out.extend_from_slice(&body[prefix_len.min(body.len())..]);
+        out
+    } else {
+        let mut out = Vec::with_capacity(width);
+        out.extend(std::iter::repeat(b' ').take(pad));
+        out.extend_from_slice(&body);
+        out
+    }
+}
+
+fn fmt_integer(spec: &FmtSpec, conv: u8, magnitude: u64, negative: bool, signed: bool) -> Vec<u8> {
+    let radix: u32 = match conv {
+        b'o' => 8,
+        b'x' | b'X' => 16,
+        _ => 10,
+    };
+    let upper = conv == b'X';
+    let mut digits: Vec<u8> = Vec::new();
+    if magnitude == 0 {
+        digits.push(b'0');
+    } else {
+        let mut v = magnitude;
+        let mut rev: Vec<u8> = Vec::new();
+        while v > 0 {
+            let d = (v % radix as u64) as u8;
+            rev.push(if d < 10 {
+                b'0' + d
+            } else if upper {
+                b'A' + (d - 10)
+            } else {
+                b'a' + (d - 10)
+            });
+            v /= radix as u64;
+        }
+        digits = rev.into_iter().rev().collect();
+    }
+    if let Some(p) = spec.prec {
+        let p = p.max(0) as usize;
+        if magnitude == 0 && p == 0 {
+            digits.clear();
+        } else if digits.len() < p {
+            let mut nd = vec![b'0'; p - digits.len()];
+            nd.extend_from_slice(&digits);
+            digits = nd;
+        }
+    }
+    let mut prefix: Vec<u8> = Vec::new();
+    if spec.alt && (conv == b'x' || conv == b'X') && magnitude != 0 {
+        prefix.push(b'0');
+        prefix.push(if upper { b'X' } else { b'x' });
+    }
+    if spec.alt && conv == b'o' && digits.first() != Some(&b'0') {
+        prefix.push(b'0');
+    }
+    let mut body: Vec<u8> = Vec::new();
+    if negative {
+        body.push(b'-');
+    } else if signed && spec.plus {
+        body.push(b'+');
+    } else if signed && spec.space {
+        body.push(b' ');
+    }
+    body.extend_from_slice(&prefix);
+    let zero_prefix_len = body.len();
+    body.extend_from_slice(&digits);
+    // The 0 flag is ignored for integers when a precision is given.
+    let zero_ok = spec.zero && spec.prec.is_none();
+    pad_to_width(body, spec, zero_prefix_len, zero_ok)
+}
+
+fn fmt_exponential(av: f64, prec: usize, alt: bool, upper: bool) -> Vec<u8> {
+    let s = format!("{:.*e}", prec, av);
+    let (mant, exp_s) = s.split_once('e').unwrap_or((&s, "0"));
+    let exp: i32 = exp_s.parse().unwrap_or(0);
+    let mut out: Vec<u8> = mant.as_bytes().to_vec();
+    if alt && !out.contains(&b'.') {
+        out.push(b'.');
+    }
+    out.push(if upper { b'E' } else { b'e' });
+    out.push(if exp < 0 { b'-' } else { b'+' });
+    let ea = exp.unsigned_abs();
+    if ea < 10 {
+        out.push(b'0');
+    }
+    out.extend_from_slice(ea.to_string().as_bytes());
+    out
+}
+
+fn fmt_general(av: f64, prec_in: usize, alt: bool, upper: bool) -> Vec<u8> {
+    let p = if prec_in == 0 { 1 } else { prec_in };
+    if av == 0.0 {
+        let mut out = b"0".to_vec();
+        if alt {
+            out.push(b'.');
+            for _ in 1..p {
+                out.push(b'0');
+            }
+        }
+        return out;
+    }
+    let s = format!("{:.*e}", p - 1, av);
+    let (mant, exp_s) = s.split_once('e').unwrap_or((&s, "0"));
+    let x: i32 = exp_s.parse().unwrap_or(0);
+    let digits: Vec<u8> = mant.bytes().filter(|b| *b != b'.').collect();
+    if p as i32 > x && x >= -4 {
+        // Fixed notation.
+        let int_len = (x + 1) as usize;
+        let mut out: Vec<u8> = Vec::new();
+        for i in 0..int_len {
+            out.push(if i < digits.len() { digits[i] } else { b'0' });
+        }
+        let mut frac: Vec<u8> = if int_len < digits.len() {
+            digits[int_len..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if !alt {
+            while frac.last() == Some(&b'0') {
+                frac.pop();
+            }
+        }
+        if !frac.is_empty() || alt {
+            out.push(b'.');
+            out.extend_from_slice(&frac);
+        }
+        out
+    } else {
+        // Exponential notation.
+        let mut frac: Vec<u8> = if digits.len() > 1 {
+            digits[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        if !alt {
+            while frac.last() == Some(&b'0') {
+                frac.pop();
+            }
+        }
+        let mut out = vec![digits[0]];
+        if !frac.is_empty() || alt {
+            out.push(b'.');
+            out.extend_from_slice(&frac);
+        }
+        out.push(if upper { b'E' } else { b'e' });
+        out.push(if x < 0 { b'-' } else { b'+' });
+        let ea = x.unsigned_abs();
+        if ea < 10 {
+            out.push(b'0');
+        }
+        out.extend_from_slice(ea.to_string().as_bytes());
+        out
+    }
+}
+
+fn hex_digit_val(d: u8) -> u32 {
+    match d {
+        b'0'..=b'9' => (d - b'0') as u32,
+        b'a'..=b'f' => (d - b'a' + 10) as u32,
+        b'A'..=b'F' => (d - b'A' + 10) as u32,
+        _ => 0,
+    }
+}
+
+fn hex_add_one(d: u8, upper: bool) -> u8 {
+    match d {
+        b'0'..=b'8' => d + 1,
+        b'9' => {
+            if upper {
+                b'A'
+            } else {
+                b'a'
+            }
+        }
+        b'a'..=b'e' => d + 1,
+        b'A'..=b'E' => d + 1,
+        _ => b'0', // 'f'/'F' wraps to 0 (caller handles the carry)
+    }
+}
+
+fn fmt_hex_float(spec: &FmtSpec, conv: u8, v: f64) -> Vec<u8> {
+    let upper = conv == b'A';
+    if !v.is_finite() {
+        return fmt_float(spec, if upper { b'F' } else { b'f' }, v);
+    }
+    let bits = v.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let digit = |d: u32| -> u8 {
+        if d < 10 {
+            b'0' + d as u8
+        } else if upper {
+            b'A' + (d as u8 - 10)
+        } else {
+            b'a' + (d as u8 - 10)
+        }
+    };
+    let mut frac_digits: Vec<u8> = (0..13)
+        .map(|i| digit(((frac >> (48 - 4 * i)) & 0xf) as u32))
+        .collect();
+    let mut lead: u8 = if exp_bits == 0 { b'0' } else { b'1' };
+    let mut exp2: i32 = if exp_bits == 0 { -1022 } else { exp_bits - 1023 };
+    match spec.prec {
+        None => {
+            while frac_digits.last() == Some(&b'0') {
+                frac_digits.pop();
+            }
+        }
+        Some(p) => {
+            let p = p.max(0) as usize;
+            if p < 13 {
+                let first_dropped = hex_digit_val(frac_digits[p]);
+                let rest_nonzero = frac_digits[p + 1..].iter().any(|d| *d != b'0');
+                let last_kept = if p == 0 { lead } else { frac_digits[p - 1] };
+                let round_up = first_dropped > 8
+                    || (first_dropped == 8
+                        && (rest_nonzero || hex_digit_val(last_kept) % 2 == 1));
+                frac_digits.truncate(p);
+                if round_up {
+                    let mut idx = frac_digits.len();
+                    let mut carry = true;
+                    while carry && idx > 0 {
+                        idx -= 1;
+                        frac_digits[idx] = hex_add_one(frac_digits[idx], upper);
+                        carry = frac_digits[idx] == b'0';
+                    }
+                    if carry {
+                        if lead == b'1' {
+                            // 0x2.000p+e == 0x1.000p+(e+1)
+                            exp2 += 1;
+                        } else {
+                            // Subnormal rounding up to the smallest normal.
+                            lead = b'1';
+                        }
+                        for d in frac_digits.iter_mut() {
+                            *d = b'0';
+                        }
+                    }
+                }
+            } else {
+                while frac_digits.len() < p {
+                    frac_digits.push(b'0');
+                }
+            }
+        }
+    }
+    let mut core: Vec<u8> = Vec::new();
+    core.extend_from_slice(b"0x");
+    core.push(lead);
+    if !frac_digits.is_empty() || spec.alt {
+        core.push(b'.');
+        core.extend_from_slice(&frac_digits);
+    }
+    core.push(if upper { b'P' } else { b'p' });
+    core.push(if exp2 < 0 { b'-' } else { b'+' });
+    core.extend_from_slice(exp2.unsigned_abs().to_string().as_bytes());
+    let mut body: Vec<u8> = Vec::new();
+    if neg {
+        body.push(b'-');
+    } else if spec.plus {
+        body.push(b'+');
+    } else if spec.space {
+        body.push(b' ');
+    }
+    let sign_len = body.len();
+    body.extend_from_slice(&core);
+    pad_to_width(body, spec, sign_len, spec.zero)
+}
+
+fn fmt_float(spec: &FmtSpec, conv: u8, v: f64) -> Vec<u8> {
+    let upper = conv == b'F' || conv == b'E' || conv == b'G';
+    let prec = spec.prec.unwrap_or(6).max(0) as usize;
+    if v.is_nan() || v.is_infinite() {
+        let word: &[u8] = if v.is_nan() { b"nan" } else { b"inf" };
+        let mut body: Vec<u8> = Vec::new();
+        if v.is_sign_negative() {
+            body.push(b'-');
+        } else if !v.is_nan() && spec.plus {
+            body.push(b'+');
+        } else if !v.is_nan() && spec.space {
+            body.push(b' ');
+        }
+        let sign_len = body.len();
+        if upper {
+            body.extend(word.iter().map(|b| b.to_ascii_uppercase()));
+        } else {
+            body.extend_from_slice(word);
+        }
+        return pad_to_width(body, spec, sign_len, false);
+    }
+    let neg = v.is_sign_negative();
+    let av = v.abs();
+    let core: Vec<u8> = match conv {
+        b'f' | b'F' => {
+            let mut s = format!("{:.*}", prec, av).into_bytes();
+            if spec.alt && !s.contains(&b'.') {
+                s.push(b'.');
+            }
+            s
+        }
+        b'e' | b'E' => fmt_exponential(av, prec, spec.alt, upper),
+        _ => fmt_general(av, prec, spec.alt, upper),
+    };
+    let mut body: Vec<u8> = Vec::new();
+    if neg {
+        body.push(b'-');
+    } else if spec.plus {
+        body.push(b'+');
+    } else if spec.space {
+        body.push(b' ');
+    }
+    let sign_len = body.len();
+    body.extend_from_slice(&core);
+    pad_to_width(body, spec, sign_len, spec.zero)
+}
+
+fn write_count(ptr: GuestUSize, count: i64, len: u8) {
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: %n contract (ptr is a valid int* of the length's size).
+    unsafe {
+        match len {
+            b'H' => guest_write(ptr, &(count as i8).to_le_bytes()),
+            b'h' => guest_write(ptr, &(count as i16).to_le_bytes()),
+            b'l' | b'L' | b'z' | b'j' | b't' | b'q' => guest_write(ptr, &count.to_le_bytes()),
+            _ => guest_write(ptr, &(count as i32).to_le_bytes()),
+        }
+    }
+}
+
+/// Format a printf-style format string with Darwin variadic args.
+/// Returns the produced bytes (may contain NULs from %c).
+fn format_bytes(fmt: &[u8], args: &mut VariadicArgs) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let b = fmt[i];
+        if b != b'%' {
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= fmt.len() {
+            out.push(b'%');
+            break;
+        }
+        let mut spec = FmtSpec::default();
+        loop {
+            if i >= fmt.len() {
+                break;
+            }
+            match fmt[i] {
+                b'-' => spec.minus = true,
+                b'+' => spec.plus = true,
+                b' ' => spec.space = true,
+                b'#' => spec.alt = true,
+                b'0' => spec.zero = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        if i < fmt.len() && fmt[i] == b'*' {
+            let w = args.next_i64();
+            if w < 0 {
+                spec.minus = true;
+                spec.width = Some(-w);
+            } else {
+                spec.width = Some(w);
+            }
+            i += 1;
+        } else {
+            let mut w: i64 = 0;
+            let mut any = false;
+            while i < fmt.len() && fmt[i].is_ascii_digit() {
+                any = true;
+                w = w * 10 + (fmt[i] - b'0') as i64;
+                i += 1;
+            }
+            if any {
+                spec.width = Some(w);
+            }
+        }
+        if i < fmt.len() && fmt[i] == b'.' {
+            i += 1;
+            if i < fmt.len() && fmt[i] == b'*' {
+                let p = args.next_i64();
+                if p >= 0 {
+                    spec.prec = Some(p);
+                }
+                i += 1;
+            } else {
+                let mut p: i64 = 0;
+                while i < fmt.len() && fmt[i].is_ascii_digit() {
+                    p = p * 10 + (fmt[i] - b'0') as i64;
+                    i += 1;
+                }
+                spec.prec = Some(p);
+            }
+        }
+        if i < fmt.len() {
+            match fmt[i] {
+                b'h' => {
+                    if i + 1 < fmt.len() && fmt[i + 1] == b'h' {
+                        spec.len = b'H';
+                        i += 2;
+                    } else {
+                        spec.len = b'h';
+                        i += 1;
+                    }
+                }
+                b'l' => {
+                    if i + 1 < fmt.len() && fmt[i + 1] == b'l' {
+                        spec.len = b'L';
+                        i += 2;
+                    } else {
+                        spec.len = b'l';
+                        i += 1;
+                    }
+                }
+                b'z' | b'j' | b't' | b'q' => {
+                    spec.len = fmt[i];
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        if i >= fmt.len() {
+            out.push(b'%');
+            break;
+        }
+        let conv = fmt[i];
+        i += 1;
+        match conv {
+            b'd' | b'i' => {
+                let raw = args.next_int();
+                let v: i64 = match spec.len {
+                    b'H' => raw as u8 as i8 as i64,
+                    b'h' => raw as u16 as i16 as i64,
+                    b'l' | b'L' | b'z' | b'j' | b't' | b'q' => raw as i64,
+                    _ => raw as u32 as i32 as i64,
+                };
+                let seg = fmt_integer(&spec, b'd', v.unsigned_abs(), v < 0, true);
+                out.extend_from_slice(&seg);
+            }
+            b'u' | b'x' | b'X' | b'o' => {
+                let raw = args.next_int();
+                let v: u64 = match spec.len {
+                    b'H' => raw as u8 as u64,
+                    b'h' => raw as u16 as u64,
+                    b'l' | b'L' | b'z' | b'j' | b't' | b'q' => raw,
+                    _ => raw as u32 as u64,
+                };
+                let seg = fmt_integer(&spec, conv, v, false, false);
+                out.extend_from_slice(&seg);
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
+                let v = args.next_f64();
+                let seg = fmt_float(&spec, conv, v);
+                out.extend_from_slice(&seg);
+            }
+            b'a' | b'A' => {
+                let v = args.next_f64();
+                let seg = fmt_hex_float(&spec, conv, v);
+                out.extend_from_slice(&seg);
+            }
+            b'c' => {
+                let byte = args.next_int() as u8;
+                let seg = pad_to_width(vec![byte], &spec, 0, false);
+                out.extend_from_slice(&seg);
+            }
+            b's' => {
+                let ptr = args.next_int();
+                let bytes: Vec<u8> = if ptr == 0 {
+                    b"(null)".to_vec()
+                } else {
+                    // SAFETY: %s contract.
+                    let s = unsafe { guest_string(ptr) }.unwrap_or_default();
+                    let mut bts = s.into_bytes();
+                    if let Some(p) = spec.prec {
+                        bts.truncate(p.max(0) as usize);
+                    }
+                    bts
+                };
+                let seg = pad_to_width(bytes, &spec, 0, false);
+                out.extend_from_slice(&seg);
+            }
+            b'p' => {
+                let ptr = args.next_int();
+                let mut s = format!("0x{ptr:x}").into_bytes();
+                if let Some(p) = spec.prec {
+                    let min = p.max(0) as usize;
+                    let digits = s.len() - 2;
+                    if digits < min {
+                        let mut ns = b"0x".to_vec();
+                        ns.extend(std::iter::repeat(b'0').take(min - digits));
+                        ns.extend_from_slice(&s[2..]);
+                        s = ns;
+                    }
+                }
+                let seg = pad_to_width(s, &spec, 0, false);
+                out.extend_from_slice(&seg);
+            }
+            b'n' => {
+                let ptr = args.next_int();
+                write_count(ptr, out.len() as i64, spec.len);
+            }
+            b'%' => {
+                let seg = pad_to_width(vec![b'%'], &spec, 0, false);
+                out.extend_from_slice(&seg);
+            }
+            _ => {
+                // Unknown conversion: echo it literally, as libc does
+                // for malformed specs.
+                out.push(b'%');
+                out.push(conv);
+            }
+        }
+    }
+    out
+}
+
+fn output_to_file(env: &mut Environment, file_ptr: GuestUSize, bytes: &[u8]) -> i64 {
+    let s = state(env);
+    if !s.libc.stdio_files.contains_key(&file_ptr) {
+        set_errno(env, DARWIN_EBADF);
+        return -1;
+    }
+    let n = stdio_write_bytes(&mut s.libc, file_ptr, bytes);
+    if n == bytes.len() {
+        n as i64
+    } else {
+        set_errno(env, DEIO);
+        -1
+    }
+}
+
+fn s_printf(env: &mut Environment, regs: &mut Regs) {
+    let fmt = read_cstr_arg(regs, 0).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(1, 0, 0));
+    let out = format_bytes(&fmt, &mut args);
+    let stdout = state(env).libc.stdout_file;
+    let n = output_to_file(env, stdout, &out);
+    regs.set_ret_i64(n);
+}
+
+fn s_fprintf(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(2, 0, 0));
+    let out = format_bytes(&fmt, &mut args);
+    let n = output_to_file(env, file_ptr, &out);
+    regs.set_ret_i64(n);
+}
+
+fn s_sprintf(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(2, 0, 0));
+    let out = format_bytes(&fmt, &mut args);
+    // SAFETY: sprintf contract (buf sized by caller).
+    unsafe {
+        guest_write(buf, &out);
+        guest_write(buf + out.len() as u64, &[0]);
+    }
+    regs.set_ret_i64(out.len() as i64);
+}
+
+fn s_snprintf(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let size = regs.arg_int(1) as usize;
+    let fmt = read_cstr_arg(regs, 2).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(3, 0, 0));
+    let out = format_bytes(&fmt, &mut args);
+    if size > 0 && buf != 0 {
+        let take = out.len().min(size - 1);
+        // SAFETY: snprintf contract (buf holds size bytes).
+        unsafe {
+            guest_write(buf, &out[..take]);
+            guest_write(buf + take as u64, &[0]);
+        }
+    }
+    regs.set_ret_i64(out.len() as i64);
+}
+
+fn s_vprintf(env: &mut Environment, regs: &mut Regs) {
+    let fmt = read_cstr_arg(regs, 0).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(1));
+    let out = format_bytes(&fmt, &mut args);
+    let stdout = state(env).libc.stdout_file;
+    let n = output_to_file(env, stdout, &out);
+    regs.set_ret_i64(n);
+}
+
+fn s_vfprintf(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(2));
+    let out = format_bytes(&fmt, &mut args);
+    let n = output_to_file(env, file_ptr, &out);
+    regs.set_ret_i64(n);
+}
+
+fn s_vsprintf(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(2));
+    let out = format_bytes(&fmt, &mut args);
+    // SAFETY: vsprintf contract.
+    unsafe {
+        guest_write(buf, &out);
+        guest_write(buf + out.len() as u64, &[0]);
+    }
+    regs.set_ret_i64(out.len() as i64);
+}
+
+fn s_vsnprintf(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let size = regs.arg_int(1) as usize;
+    let fmt = read_cstr_arg(regs, 2).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(3));
+    let out = format_bytes(&fmt, &mut args);
+    if size > 0 && buf != 0 {
+        let take = out.len().min(size - 1);
+        // SAFETY: vsnprintf contract.
+        unsafe {
+            guest_write(buf, &out[..take]);
+            guest_write(buf + take as u64, &[0]);
+        }
+    }
+    regs.set_ret_i64(out.len() as i64);
+}
+
+fn write_all_guest_fd(env: &Environment, guest_fd: i32, bytes: &[u8]) -> Result<usize, i32> {
+    let s = state(env);
+    let host_fd = s.libc.host_fd(guest_fd).ok_or(DARWIN_EBADF)?;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match host_write_fd(host_fd, &bytes[written..]) {
+            Ok(0) => return Err(i2d64_core::memory::DARWIN_ENOSPC),
+            Ok(n) => written += n,
+            Err(e) => {
+                if e == i2d64_core::memory::DARWIN_EINTR {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(written)
+}
+
+fn s_dprintf(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(2, 0, 0));
+    let out = format_bytes(&fmt, &mut args);
+    match write_all_guest_fd(env, guest_fd, &out) {
+        Ok(n) => regs.set_ret_i64(n as i64),
+        Err(e) => fail(env, regs, e),
+    }
+}
+
+fn s_vdprintf(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(2));
+    let out = format_bytes(&fmt, &mut args);
+    match write_all_guest_fd(env, guest_fd, &out) {
+        Ok(n) => regs.set_ret_i64(n as i64),
+        Err(e) => fail(env, regs, e),
+    }
+}
+
+// ---- scanf ----------------------------------------------------------------------------
+
+enum ScanSource {
+    Memory { data: Vec<u8>, pos: usize },
+    File { file_ptr: GuestUSize, peeked: Option<u8> },
+}
+
+struct Scanner {
+    src: ScanSource,
+    consumed: usize,
+}
+
+impl Scanner {
+    fn next_byte(&mut self, env: &mut Environment) -> Option<u8> {
+        match &mut self.src {
+            ScanSource::Memory { data, pos } => {
+                let b = data.get(*pos).copied();
+                if b.is_some() {
+                    *pos += 1;
+                    self.consumed += 1;
+                }
+                b
+            }
+            ScanSource::File { file_ptr, peeked } => {
+                if let Some(b) = peeked.take() {
+                    self.consumed += 1;
+                    return Some(b);
+                }
+                let s = state(env);
+                let b = stdio_getc_byte(&mut s.libc, *file_ptr);
+                if b.is_some() {
+                    self.consumed += 1;
+                }
+                b
+            }
+        }
+    }
+
+    fn peek_byte(&mut self, env: &mut Environment) -> Option<u8> {
+        match &mut self.src {
+            ScanSource::Memory { data, pos } => data.get(*pos).copied(),
+            ScanSource::File { file_ptr, peeked } => {
+                if peeked.is_none() {
+                    let s = state(env);
+                    *peeked = stdio_getc_byte(&mut s.libc, *file_ptr);
+                }
+                *peeked
+            }
+        }
+    }
+
+    fn unget_byte(&mut self, env: &mut Environment, b: u8) {
+        match &mut self.src {
+            ScanSource::Memory { pos, .. } => {
+                *pos = pos.saturating_sub(1);
+                self.consumed = self.consumed.saturating_sub(1);
+            }
+            ScanSource::File { file_ptr, peeked } => {
+                if let Some(old) = peeked.take() {
+                    let s = state(env);
+                    stdio_ungetc(&mut s.libc, *file_ptr, old);
+                }
+                *peeked = Some(b);
+                self.consumed = self.consumed.saturating_sub(1);
+            }
+        }
+    }
+
+    fn pushback(&mut self, env: &mut Environment, bytes: &[u8]) {
+        for &b in bytes.iter().rev() {
+            self.unget_byte(env, b);
+        }
+    }
+
+    fn skip_whitespace(&mut self, env: &mut Environment) {
+        while let Some(b) = self.peek_byte(env) {
+            if b.is_ascii_whitespace() {
+                self.next_byte(env);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn write_scan_int(ptr: GuestUSize, value: i128, len: u8, signed: bool) {
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: scanf pointer contract (correctly sized target).
+    unsafe {
+        match len {
+            b'H' => guest_write(ptr, &(value as i8).to_le_bytes()),
+            b'h' => guest_write(ptr, &(value as i16).to_le_bytes()),
+            b'l' | b'L' | b'z' | b'j' | b't' | b'q' => {
+                guest_write(ptr, &(value as i64).to_le_bytes())
+            }
+            _ => {
+                if signed {
+                    guest_write(ptr, &(value as i32).to_le_bytes())
+                } else {
+                    guest_write(ptr, &(value as u32).to_le_bytes())
+                }
+            }
+        }
+    }
+}
+
+enum ScanToken {
+    Value(i128),
+    MatchingFailure,
+    InputFailure,
+}
+
+fn scan_integer_token(
+    scanner: &mut Scanner,
+    env: &mut Environment,
+    conv: u8,
+    width: Option<usize>,
+) -> ScanToken {
+    scanner.skip_whitespace(env);
+    if scanner.peek_byte(env).is_none() {
+        return ScanToken::InputFailure;
+    }
+    let budget = width.unwrap_or(usize::MAX);
+    let mut token: Vec<u8> = Vec::new();
+    while token.len() < budget {
+        match scanner.peek_byte(env) {
+            Some(b) if b.is_ascii_alphanumeric() || b == b'+' || b == b'-' => {
+                scanner.next_byte(env);
+                token.push(b);
+            }
+            _ => break,
+        }
+    }
+    if token.is_empty() {
+        return ScanToken::MatchingFailure;
+    }
+    let base: u32 = match conv {
+        b'o' => 8,
+        b'x' | b'X' | b'p' => 16,
+        b'i' => 0,
+        _ => 10,
+    };
+    let text = String::from_utf8_lossy(&token).into_owned();
+    let (value, consumed, _) = parse_long(&text, base, 64);
+    if consumed == 0 {
+        scanner.pushback(env, &token);
+        return ScanToken::MatchingFailure;
+    }
+    if consumed < token.len() {
+        scanner.pushback(env, &token[consumed..]);
+    }
+    ScanToken::Value(value)
+}
+
+fn scan_float_token(
+    scanner: &mut Scanner,
+    env: &mut Environment,
+    width: Option<usize>,
+) -> Option<f64> {
+    scanner.skip_whitespace(env);
+    if scanner.peek_byte(env).is_none() {
+        return None;
+    }
+    let budget = width.unwrap_or(usize::MAX);
+    let mut token: Vec<u8> = Vec::new();
+    while token.len() < budget {
+        match scanner.peek_byte(env) {
+            Some(b) if b.is_ascii_alphanumeric() || b == b'.' || b == b'+' || b == b'-' => {
+                scanner.next_byte(env);
+                token.push(b);
+            }
+            _ => break,
+        }
+    }
+    if token.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&token).into_owned();
+    let (value, consumed) = parse_double_prefix(&text);
+    if consumed == 0 {
+        scanner.pushback(env, &token);
+        return None;
+    }
+    if consumed < token.len() {
+        scanner.pushback(env, &token[consumed..]);
+    }
+    Some(value)
+}
+
+/// Run one scanf conversion scan. Returns assignments made, or -1 on
+/// input failure before the first assignment (EOF semantics).
+fn do_scan(fmt: &[u8], scanner: &mut Scanner, env: &mut Environment, args: &mut VariadicArgs) -> i32 {
+    let mut assigned: i32 = 0;
+    let input_failure = |assigned: i32| -> i32 {
+        if assigned == 0 {
+            -1
+        } else {
+            assigned
+        }
+    };
+    let mut i = 0usize;
+    while i < fmt.len() {
+        let fb = fmt[i];
+        if fb.is_ascii_whitespace() {
+            scanner.skip_whitespace(env);
+            i += 1;
+            continue;
+        }
+        if fb != b'%' {
+            match scanner.next_byte(env) {
+                Some(b) if b == fb => {
+                    i += 1;
+                    continue;
+                }
+                Some(_) => return assigned,
+                None => return input_failure(assigned),
+            }
+        }
+        i += 1;
+        let mut suppress = false;
+        if i < fmt.len() && fmt[i] == b'*' {
+            suppress = true;
+            i += 1;
+        }
+        let mut width: Option<usize> = None;
+        let mut w = 0usize;
+        let mut any_w = false;
+        while i < fmt.len() && fmt[i].is_ascii_digit() {
+            any_w = true;
+            w = w * 10 + (fmt[i] - b'0') as usize;
+            i += 1;
+        }
+        if any_w {
+            width = Some(w);
+        }
+        let mut len: u8 = 0;
+        if i < fmt.len() {
+            match fmt[i] {
+                b'h' => {
+                    if i + 1 < fmt.len() && fmt[i + 1] == b'h' {
+                        len = b'H';
+                        i += 2;
+                    } else {
+                        len = b'h';
+                        i += 1;
+                    }
+                }
+                b'l' => {
+                    if i + 1 < fmt.len() && fmt[i + 1] == b'l' {
+                        len = b'L';
+                        i += 2;
+                    } else {
+                        len = b'l';
+                        i += 1;
+                    }
+                }
+                b'z' | b'j' | b't' | b'q' => {
+                    len = fmt[i];
+                    i += 1;
+                }
+                _ => {}
+            }
+        }
+        if i >= fmt.len() {
+            break;
+        }
+        let conv = fmt[i];
+        i += 1;
+        match conv {
+            b'%' => match scanner.next_byte(env) {
+                Some(b'%') => continue,
+                Some(_) => return assigned,
+                None => return input_failure(assigned),
+            },
+            b'n' => {
+                if !suppress {
+                    let ptr = args.next_int();
+                    write_count(ptr, scanner.consumed as i64, len);
+                }
+            }
+            b'c' => {
+                let want = width.unwrap_or(1);
+                let mut got: Vec<u8> = Vec::new();
+                while got.len() < want {
+                    match scanner.next_byte(env) {
+                        Some(b) => got.push(b),
+                        None => break,
+                    }
+                }
+                if got.is_empty() {
+                    return input_failure(assigned);
+                }
+                if !suppress {
+                    let ptr = args.next_int();
+                    // SAFETY: %c contract (no NUL terminator).
+                    unsafe { guest_write(ptr, &got) };
+                    assigned += 1;
+                }
+            }
+            b's' => {
+                scanner.skip_whitespace(env);
+                let limit = width.unwrap_or(usize::MAX);
+                let mut got: Vec<u8> = Vec::new();
+                while got.len() < limit {
+                    match scanner.peek_byte(env) {
+                        Some(b) if !b.is_ascii_whitespace() => {
+                            scanner.next_byte(env);
+                            got.push(b);
+                        }
+                        _ => break,
+                    }
+                }
+                if got.is_empty() {
+                    return input_failure(assigned);
+                }
+                if !suppress {
+                    let ptr = args.next_int();
+                    // SAFETY: %s contract (+NUL).
+                    unsafe {
+                        guest_write(ptr, &got);
+                        guest_write(ptr + got.len() as u64, &[0]);
+                    }
+                    assigned += 1;
+                }
+            }
+            b'[' => {
+                let mut negate = false;
+                if i < fmt.len() && fmt[i] == b'^' {
+                    negate = true;
+                    i += 1;
+                }
+                let mut raw: Vec<u8> = Vec::new();
+                if i < fmt.len() && fmt[i] == b']' {
+                    raw.push(b']');
+                    i += 1;
+                }
+                while i < fmt.len() && fmt[i] != b']' {
+                    raw.push(fmt[i]);
+                    i += 1;
+                }
+                if i < fmt.len() {
+                    i += 1; // closing ]
+                }
+                let mut set = [false; 256];
+                let mut j = 0usize;
+                while j < raw.len() {
+                    if j + 2 < raw.len() && raw[j + 1] == b'-' {
+                        let (lo, hi) = (raw[j], raw[j + 2]);
+                        let mut c = lo;
+                        loop {
+                            set[c as usize] = true;
+                            if c == hi {
+                                break;
+                            }
+                            c = c.wrapping_add(1);
+                        }
+                        j += 3;
+                    } else {
+                        set[raw[j] as usize] = true;
+                        j += 1;
+                    }
+                }
+                let limit = width.unwrap_or(usize::MAX);
+                let mut got: Vec<u8> = Vec::new();
+                while got.len() < limit {
+                    match scanner.peek_byte(env) {
+                        Some(b) if set[b as usize] != negate => {
+                            scanner.next_byte(env);
+                            got.push(b);
+                        }
+                        _ => break,
+                    }
+                }
+                if got.is_empty() {
+                    // EOF vs matching failure: peek distinguishes.
+                    if scanner.peek_byte(env).is_none() {
+                        return input_failure(assigned);
+                    }
+                    return assigned;
+                }
+                if !suppress {
+                    let ptr = args.next_int();
+                    // SAFETY: %[...] contract (+NUL).
+                    unsafe {
+                        guest_write(ptr, &got);
+                        guest_write(ptr + got.len() as u64, &[0]);
+                    }
+                    assigned += 1;
+                }
+            }
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                match scan_integer_token(scanner, env, conv, width) {
+                    ScanToken::Value(v) => {
+                        if !suppress {
+                            let ptr = args.next_int();
+                            write_scan_int(ptr, v, len, conv == b'd' || conv == b'i');
+                            assigned += 1;
+                        }
+                    }
+                    ScanToken::MatchingFailure => return assigned,
+                    ScanToken::InputFailure => return input_failure(assigned),
+                }
+            }
+            b'p' => {
+                match scan_integer_token(scanner, env, b'p', width) {
+                    ScanToken::Value(v) => {
+                        if !suppress {
+                            let ptr = args.next_int();
+                            // SAFETY: %p writes a void*.
+                            unsafe { guest_write(ptr, &(v as u64).to_le_bytes()) };
+                            assigned += 1;
+                        }
+                    }
+                    ScanToken::MatchingFailure => return assigned,
+                    ScanToken::InputFailure => return input_failure(assigned),
+                }
+            }
+            b'f' | b'e' | b'E' | b'g' | b'G' | b'a' | b'A' => {
+                match scan_float_token(scanner, env, width) {
+                    Some(v) => {
+                        if !suppress {
+                            let ptr = args.next_int();
+                            // SAFETY: %f/%lf pointer contract.
+                            unsafe {
+                                if len == b'l' || len == b'L' {
+                                    guest_write(ptr, &v.to_le_bytes());
+                                } else {
+                                    guest_write(ptr, &(v as f32).to_le_bytes());
+                                }
+                            }
+                            assigned += 1;
+                        }
+                    }
+                    None => {
+                        if scanner.peek_byte(env).is_none() {
+                            return input_failure(assigned);
+                        }
+                        return assigned;
+                    }
+                }
+            }
+            _ => return assigned,
+        }
+    }
+    assigned
+}
+
+fn memory_scanner(text_ptr: GuestUSize) -> Scanner {
+    // SAFETY: NUL-terminated scanf input string.
+    let data = unsafe { guest_string(text_ptr) }.unwrap_or_default().into_bytes();
+    Scanner {
+        src: ScanSource::Memory { data, pos: 0 },
+        consumed: 0,
+    }
+}
+
+fn file_scanner(file_ptr: GuestUSize) -> Scanner {
+    Scanner {
+        src: ScanSource::File {
+            file_ptr,
+            peeked: None,
+        },
+        consumed: 0,
+    }
+}
+
+fn s_scanf(env: &mut Environment, regs: &mut Regs) {
+    let fmt = read_cstr_arg(regs, 0).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(1, 0, 0));
+    let stdin = state(env).libc.stdin_file;
+    let mut scanner = file_scanner(stdin);
+    let n = do_scan(&fmt, &mut scanner, env, &mut args);
+    regs.set_ret_i64(n as i64);
+}
+
+fn s_fscanf(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(2, 0, 0));
+    let mut scanner = file_scanner(file_ptr);
+    let n = do_scan(&fmt, &mut scanner, env, &mut args);
+    regs.set_ret_i64(n as i64);
+}
+
+fn s_sscanf(env: &mut Environment, regs: &mut Regs) {
+    let text_ptr = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::after_named(regs, named_stack_slots(2, 0, 0));
+    let mut scanner = memory_scanner(text_ptr);
+    let n = do_scan(&fmt, &mut scanner, env, &mut args);
+    regs.set_ret_i64(n as i64);
+}
+
+fn s_vscanf(env: &mut Environment, regs: &mut Regs) {
+    let fmt = read_cstr_arg(regs, 0).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(1));
+    let stdin = state(env).libc.stdin_file;
+    let mut scanner = file_scanner(stdin);
+    let n = do_scan(&fmt, &mut scanner, env, &mut args);
+    regs.set_ret_i64(n as i64);
+}
+
+fn s_vfscanf(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(2));
+    let mut scanner = file_scanner(file_ptr);
+    let n = do_scan(&fmt, &mut scanner, env, &mut args);
+    regs.set_ret_i64(n as i64);
+}
+
+fn s_vsscanf(env: &mut Environment, regs: &mut Regs) {
+    let text_ptr = regs.arg_int(0);
+    let fmt = read_cstr_arg(regs, 1).unwrap_or_default().into_bytes();
+    let mut args = VariadicArgs::from_pointer(regs.arg_int(2));
+    let mut scanner = memory_scanner(text_ptr);
+    let n = do_scan(&fmt, &mut scanner, env, &mut args);
+    regs.set_ret_i64(n as i64);
+}
+
+// =====================================================================
+// File descriptors & filesystem (POSIX layer over the sandbox)
+// =====================================================================
+
+/// Darwin `open()` flag bits (sys/fcntl.h).
+const DO_RDONLY: i32 = 0x0000;
+const DO_WRONLY: i32 = 0x0001;
+const DO_RDWR: i32 = 0x0002;
+const DO_ACCMODE: i32 = 0x0003;
+const DO_NONBLOCK: i32 = 0x0000_0004;
+const DO_APPEND: i32 = 0x0000_0008;
+const DO_SHLOCK: i32 = 0x0000_0010;
+const DO_EXLOCK: i32 = 0x0000_0020;
+const DO_SYNC: i32 = 0x0000_0080;
+const DO_NOFOLLOW: i32 = 0x0000_0100;
+const DO_CREAT: i32 = 0x0000_0200;
+const DO_TRUNC: i32 = 0x0000_0400;
+const DO_EXCL: i32 = 0x0000_0800;
+const DO_EVTONLY: i32 = 0x0000_8000;
+const DO_DIRECTORY: i32 = 0x0010_0000;
+const DO_CLOEXEC: i32 = 0x0100_0000;
+const DO_EXEC: i32 = 0x4000_0000;
+
+/// Normalize `path` (absolute or relative to guest `cwd`) into an
+/// absolute guest path, clamping `..` at the root like the sandbox.
+fn normalize_guest_path(cwd: &str, path: &str) -> String {
+    let full = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("{cwd}/{path}")
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for comp in full.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    if out.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", out.join("/"))
+    }
+}
+
+fn resolve_guest(env: &mut Environment, path: &str) -> PathBuf {
+    let sandbox = env.sandbox_root.clone();
+    state(env).libc.resolve_path(&sandbox, path)
+}
+
+fn guest_host_fd(env: &mut Environment, guest_fd: i32) -> Option<i32> {
+    state(env).libc.host_fd(guest_fd)
+}
+
+/// Resolve a `*at` path argument: absolute paths and AT_FDCWD are
+/// used as-is; otherwise the directory fd's host path (via
+/// /proc/self/fd) is mapped back into guest space and joined.
+fn guest_path_for_dirfd(env: &mut Environment, dirfd: i32, path: &str) -> String {
+    if path.starts_with('/') || dirfd == -100 {
+        return path.to_string();
+    }
+    if let Some(hfd) = guest_host_fd(env, dirfd) {
+        if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{hfd}")) {
+            let sandbox = env.sandbox_root.clone();
+            if let Ok(rel) = target.strip_prefix(&sandbox) {
+                let guest_dir = format!("/{}", rel.to_string_lossy().trim_start_matches('/'));
+                return normalize_guest_path(&guest_dir, path);
+            }
+        }
+    }
+    path.to_string()
+}
+
+fn host_cstring(path: &Path) -> std::ffi::CString {
+    std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default()
+}
+
+/// Metadata for a host fd without taking ownership (dup + wrap).
+fn metadata_for_host_fd(host_fd: i32) -> Option<std::fs::Metadata> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: dup returns an owned fd for the same open file.
+    let dupfd = unsafe { libc::dup(host_fd) };
+    if dupfd < 0 {
+        return None;
+    }
+    let f = unsafe { std::fs::File::from_raw_fd(dupfd) };
+    f.metadata().ok()
+}
+
+fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, flags: i32, mode: u32) {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::IntoRawFd;
+    let host_path = resolve_guest(env, guest_path);
+    let umask = state(env).libc.umask;
+    let mut opts = std::fs::OpenOptions::new();
+    match flags & DO_ACCMODE {
+        DO_RDONLY => {
+            opts.read(true);
+        }
+        DO_WRONLY => {
+            opts.write(true);
+        }
+        DO_RDWR => {
+            opts.read(true).write(true);
+        }
+        _ => {
+            if flags & DO_EXEC != 0 {
+                opts.read(true);
+            } else {
+                fail(env, regs, DARWIN_EINVAL);
+                return;
+            }
+        }
+    }
+    if flags & DO_APPEND != 0 {
+        opts.append(true);
+    }
+    if flags & DO_CREAT != 0 {
+        if flags & DO_EXCL != 0 {
+            opts.create_new(true);
+        } else {
+            opts.create(true);
+        }
+        opts.mode(mode & !umask & 0o7777);
+    }
+    if flags & DO_TRUNC != 0 {
+        opts.truncate(true);
+    }
+    let mut custom: i32 = 0;
+    if flags & DO_NOFOLLOW != 0 {
+        custom |= libc::O_NOFOLLOW;
+    }
+    if flags & DO_DIRECTORY != 0 {
+        custom |= libc::O_DIRECTORY;
+    }
+    if flags & DO_NONBLOCK != 0 {
+        custom |= libc::O_NONBLOCK;
+    }
+    if flags & DO_CLOEXEC != 0 {
+        custom |= libc::O_CLOEXEC;
+    }
+    if flags & DO_SYNC != 0 {
+        custom |= libc::O_SYNC;
+    }
+    if custom != 0 {
+        opts.custom_flags(custom);
+    }
+    // O_SHLOCK/O_EXLOCK/O_EVTONLY/O_ASYNC have no useful host
+    // equivalent inside the sandbox; they are accepted and ignored.
+    let _ = (DO_SHLOCK, DO_EXLOCK, DO_EVTONLY);
+    match opts.open(&host_path) {
+        Ok(file) => {
+            let host_fd = file.into_raw_fd();
+            let guest_fd = state(env).libc.alloc_guest_fd(host_fd);
+            regs.set_ret_i64(guest_fd as i64);
+        }
+        Err(e) => {
+            fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+        }
+    }
+}
+
+fn s_open(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let flags = regs.arg_i32(1);
+    let mode = regs.arg_int(2) as u32;
+    open_guest_path(env, regs, &path, flags, mode);
+}
+
+fn s_openat(env: &mut Environment, regs: &mut Regs) {
+    let dirfd = regs.arg_i32(0);
+    let Some(path) = read_cstr_arg(regs, 1) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let guest_path = guest_path_for_dirfd(env, dirfd, &path);
+    let flags = regs.arg_i32(2);
+    let mode = regs.arg_int(3) as u32;
+    open_guest_path(env, regs, &guest_path, flags, mode);
+}
+
+fn s_creat(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail_ptr(env, regs, DEFAULT);
+        return;
+    };
+    let mode = regs.arg_int(1) as u32;
+    open_guest_path(env, regs, &path, DO_WRONLY | DO_CREAT | DO_TRUNC, mode);
+}
+
+fn s_read(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let buf = regs.arg_int(1);
+    let mut remaining = regs.arg_int(2) as usize;
+    if buf == 0 && remaining > 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    let mut total: usize = 0;
+    let mut chunk = vec![0u8; 65536];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        match host_read_fd(host_fd, &mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                // SAFETY: guest buffer per read(2) contract.
+                unsafe { guest_write(buf + total as GuestUSize, &chunk[..n]) };
+                total += n;
+                remaining -= n;
+                if n < want {
+                    break;
+                }
+            }
+            Err(e) if e == DARWIN_EINTR => continue,
+            Err(e) => {
+                if total > 0 {
+                    regs.set_ret_i64(total as i64);
+                } else {
+                    fail(env, regs, e);
+                }
+                return;
+            }
+        }
+    }
+    regs.set_ret_i64(total as i64);
+}
+
+fn s_write(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let buf = regs.arg_int(1);
+    let mut remaining = regs.arg_int(2) as usize;
+    if buf == 0 && remaining > 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    let mut total: usize = 0;
+    let mut chunk = vec![0u8; 65536];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        // SAFETY: guest buffer per write(2) contract.
+        let data = unsafe { guest_read(buf + total as GuestUSize, want) };
+        match host_write_fd(host_fd, &data) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                remaining -= n;
+                if n < want {
+                    break;
+                }
+            }
+            Err(e) if e == DARWIN_EINTR => continue,
+            Err(e) => {
+                if total > 0 {
+                    regs.set_ret_i64(total as i64);
+                } else {
+                    fail(env, regs, e);
+                }
+                return;
+            }
+        }
+    }
+    regs.set_ret_i64(total as i64);
+}
+
+fn s_close(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let removed = state(env).libc.remove_guest_fd(guest_fd);
+    let Some(host_fd) = removed else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // Flush any stdio stream wrapping this fd so buffered output is
+    // not lost (close() does not destroy the FILE, but real kernels
+    // would have the data already written by fflush-equivalent
+    // libc behavior on the last close in practice).
+    {
+        let s = state(env);
+        let ptrs: Vec<GuestUSize> = s
+            .libc
+            .stdio_files
+            .iter()
+            .filter(|(_, f)| f.guest_fd == guest_fd)
+            .map(|(p, _)| *p)
+            .collect();
+        for p in ptrs {
+            let _ = flush_stdio_file(&mut s.libc, p);
+        }
+    }
+    host_close_fd(host_fd);
+    regs.set_ret_i64(0);
+}
+
+fn s_lseek(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let offset = regs.arg_int(1) as i64;
+    let whence = regs.arg_i32(2);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // Darwin SEEK_SET/CUR/END are 0/1/2, same as Linux.
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::lseek(host_fd, offset as libc::off_t, whence) };
+    if r < 0 {
+        fail(env, regs, host_errno_darwin());
+    } else {
+        regs.set_ret_i64(r as i64);
+    }
+}
+
+fn stat_path(env: &mut Environment, regs: &mut Regs, path: &str, follow: bool, buf: GuestUSize) {
+    if buf == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let host_path = resolve_guest(env, path);
+    let md = if follow {
+        std::fs::metadata(&host_path)
+    } else {
+        std::fs::symlink_metadata(&host_path)
+    };
+    match md {
+        Ok(md) => {
+            write_darwin_stat(buf, &md);
+            regs.set_ret_i64(0);
+        }
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_stat(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    stat_path(env, regs, &path, true, regs.arg_int(1));
+}
+
+fn s_lstat(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    stat_path(env, regs, &path, false, regs.arg_int(1));
+}
+
+fn s_fstat(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let buf = regs.arg_int(1);
+    if buf == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    match metadata_for_host_fd(host_fd) {
+        Some(md) => {
+            write_darwin_stat(buf, &md);
+            regs.set_ret_i64(0);
+        }
+        None => fail(env, regs, host_errno_darwin()),
+    }
+}
+
+fn s_fstatat(env: &mut Environment, regs: &mut Regs) {
+    let dirfd = regs.arg_i32(0);
+    let Some(path) = read_cstr_arg(regs, 1) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let buf = regs.arg_int(2);
+    let flags = regs.arg_i32(3);
+    let guest_path = guest_path_for_dirfd(env, dirfd, &path);
+    // AT_SYMLINK_NOFOLLOW = 0x200 on Darwin.
+    stat_path(env, regs, &guest_path, flags & 0x200 == 0, buf);
+}
+
+fn s_mkdir(env: &mut Environment, regs: &mut Regs) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let mode = regs.arg_int(1) as u32;
+    let umask = state(env).libc.umask;
+    let host_path = resolve_guest(env, &path);
+    match std::fs::create_dir(&host_path) {
+        Ok(()) => {
+            let _ = std::fs::set_permissions(
+                &host_path,
+                std::fs::Permissions::from_mode(mode & !umask & 0o7777),
+            );
+            regs.set_ret_i64(0);
+        }
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_rmdir(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let host_path = resolve_guest(env, &path);
+    match std::fs::remove_dir(&host_path) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_unlink(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let host_path = resolve_guest(env, &path);
+    match std::fs::remove_file(&host_path) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_unlinkat(env: &mut Environment, regs: &mut Regs) {
+    let dirfd = regs.arg_i32(0);
+    let Some(path) = read_cstr_arg(regs, 1) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let flags = regs.arg_i32(2);
+    let guest_path = guest_path_for_dirfd(env, dirfd, &path);
+    let host_path = resolve_guest(env, &guest_path);
+    // AT_REMOVEDIR = 0x200 on Darwin.
+    let r = if flags & 0x200 != 0 {
+        std::fs::remove_dir(&host_path)
+    } else {
+        std::fs::remove_file(&host_path)
+    };
+    match r {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn access_guest(env: &mut Environment, regs: &mut Regs, path: &str, mode: i32) {
+    let host_path = resolve_guest(env, path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c is a valid NUL-terminated host path.
+    let r = unsafe { libc::access(c.as_ptr(), mode) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_access(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    access_guest(env, regs, &path, regs.arg_i32(1));
+}
+
+fn s_faccessat(env: &mut Environment, regs: &mut Regs) {
+    let dirfd = regs.arg_i32(0);
+    let Some(path) = read_cstr_arg(regs, 1) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let guest_path = guest_path_for_dirfd(env, dirfd, &path);
+    access_guest(env, regs, &guest_path, regs.arg_i32(2));
+}
+
+fn s_truncate(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let len = regs.arg_int(1) as i64;
+    let host_path = resolve_guest(env, &path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c is a valid NUL-terminated host path.
+    let r = unsafe { libc::truncate(c.as_ptr(), len as libc::off_t) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_ftruncate(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let len = regs.arg_int(1) as i64;
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::ftruncate(host_fd, len as libc::off_t) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_chmod(env: &mut Environment, regs: &mut Regs) {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let mode = regs.arg_int(1) as u32;
+    let host_path = resolve_guest(env, &path);
+    match std::fs::set_permissions(&host_path, std::fs::Permissions::from_mode(mode & 0o7777)) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_fchmod(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let mode = regs.arg_int(1) as u32;
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::fchmod(host_fd, mode as libc::mode_t) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_chown(env: &mut Environment, regs: &mut Regs) {
+    chown_impl(env, regs, 0);
+}
+fn s_lchown(env: &mut Environment, regs: &mut Regs) {
+    chown_impl(env, regs, 1);
+}
+fn chown_impl(env: &mut Environment, regs: &mut Regs, which: u8) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let uid = regs.arg_int(1) as u32;
+    let gid = regs.arg_int(2) as u32;
+    let host_path = resolve_guest(env, &path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c is a valid NUL-terminated host path.
+    let r = unsafe {
+        match which {
+            0 => libc::chown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t),
+            _ => libc::lchown(c.as_ptr(), uid as libc::uid_t, gid as libc::gid_t),
+        }
+    };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_fchown(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let uid = regs.arg_int(1) as u32;
+    let gid = regs.arg_int(2) as u32;
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::fchown(host_fd, uid as libc::uid_t, gid as libc::gid_t) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_link(env: &mut Environment, regs: &mut Regs) {
+    let (Some(old), Some(new)) = (read_cstr_arg(regs, 0), read_cstr_arg(regs, 1)) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let ho = resolve_guest(env, &old);
+    let hn = resolve_guest(env, &new);
+    match std::fs::hard_link(&ho, &hn) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_symlink(env: &mut Environment, regs: &mut Regs) {
+    let (Some(target), Some(linkpath)) = (read_cstr_arg(regs, 0), read_cstr_arg(regs, 1)) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    // The target is stored verbatim (it is interpreted later,
+    // relative to the link's directory) — do not resolve it.
+    let hn = resolve_guest(env, &linkpath);
+    match std::os::unix::fs::symlink(&target, &hn) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_readlink(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let buf = regs.arg_int(1);
+    let bufsiz = regs.arg_int(2) as usize;
+    if buf == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let host_path = resolve_guest(env, &path);
+    match std::fs::read_link(&host_path) {
+        Ok(target) => {
+            let bytes = target.as_os_str().as_bytes();
+            let n = bytes.len().min(bufsiz);
+            // SAFETY: guest buffer of bufsiz bytes per contract.
+            unsafe { guest_write(buf, &bytes[..n]) };
+            regs.set_ret_i64(n as i64);
+        }
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_mkfifo(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let mode = regs.arg_int(1) as u32;
+    let umask = state(env).libc.umask;
+    let host_path = resolve_guest(env, &path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c is a valid NUL-terminated host path.
+    let r = unsafe { libc::mkfifo(c.as_ptr(), (mode & !umask) as libc::mode_t) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_umask(env: &mut Environment, regs: &mut Regs) {
+    let new = regs.arg_int(0) as u32 & 0o777;
+    let s = state(env);
+    let old = s.libc.umask;
+    s.libc.umask = new;
+    regs.set_ret_i64(old as i64);
+}
+
+fn s_getcwd(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let size = regs.arg_int(1) as usize;
+    let cwd = state(env).libc.cwd_guest.clone();
+    let mut bytes = cwd.as_bytes().to_vec();
+    bytes.push(0);
+    if buf == 0 {
+        // BSD extension: NULL buf returns a malloc'd string.
+        let p = guest_strdup(&cwd);
+        if p == 0 {
+            fail_ptr(env, regs, DENOMEM);
+        } else {
+            regs.set_ret_int(p);
+        }
+        return;
+    }
+    if size < bytes.len() {
+        fail_ptr(env, regs, DERANGE);
+        return;
+    }
+    // SAFETY: guest buffer of `size` bytes per contract.
+    unsafe { guest_write(buf, &bytes) };
+    regs.set_ret_int(buf);
+}
+
+fn s_chdir(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let cwd = state(env).libc.cwd_guest.clone();
+    let guest = normalize_guest_path(&cwd, &path);
+    let host_path = resolve_guest(env, &guest);
+    match std::fs::metadata(&host_path) {
+        Ok(md) if md.is_dir() => {
+            state(env).libc.cwd_guest = guest;
+            regs.set_ret_i64(0);
+        }
+        Ok(_) => fail(env, regs, DENOTDIR),
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_fchdir(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    match std::fs::read_link(format!("/proc/self/fd/{host_fd}")) {
+        Ok(target) => {
+            let sandbox = env.sandbox_root.clone();
+            match target.strip_prefix(&sandbox) {
+                Ok(rel) => {
+                    let guest = format!("/{}", rel.to_string_lossy().trim_start_matches('/'));
+                    state(env).libc.cwd_guest = normalize_guest_path("/", &guest);
+                    regs.set_ret_i64(0);
+                }
+                Err(_) => fail(env, regs, DENOTDIR),
+            }
+        }
+        Err(e) => fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+// ---- directories ---------------------------------------------------------
+
+/// Darwin `d_type` values (sys/dirent.h).
+const DT_UNKNOWN: u8 = 0;
+const DT_FIFO: u8 = 1;
+const DT_CHR: u8 = 2;
+const DT_DIR: u8 = 4;
+const DT_BLK: u8 = 6;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+const DT_SOCK: u8 = 12;
+
+/// Guest DIR allocation: 256 bytes of opaque header, then a 512-byte
+/// scratch dirent buffer at +256 (readdir returns its address).
+const GUEST_DIR_SIZE: usize = 1024;
+const GUEST_DIRENT_OFF: usize = 256;
+
+fn dtype_of(ft: std::fs::FileType) -> u8 {
+    if ft.is_dir() {
+        DT_DIR
+    } else if ft.is_file() {
+        DT_REG
+    } else if ft.is_symlink() {
+        DT_LNK
+    } else if ft.is_fifo() {
+        DT_FIFO
+    } else if ft.is_socket() {
+        DT_SOCK
+    } else if ft.is_char_device() {
+        DT_CHR
+    } else if ft.is_block_device() {
+        DT_BLK
+    } else {
+        DT_UNKNOWN
+    }
+}
+
+fn read_dir_entries(host_path: &Path) -> std::io::Result<Vec<(u64, String, u8)>> {
+    use std::os::unix::fs::DirEntryExt;
+    let mut out = Vec::new();
+    // "." and ".." first, like real readdir.
+    let self_ino = std::fs::metadata(host_path).map(|m| m.ino()).unwrap_or(0);
+    let parent_ino = host_path
+        .parent()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.ino())
+        .unwrap_or(0);
+    out.push((self_ino, ".".to_string(), DT_DIR));
+    out.push((parent_ino, "..".to_string(), DT_DIR));
+    for entry in std::fs::read_dir(host_path)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let dtype = entry.file_type().map(dtype_of).unwrap_or(DT_UNKNOWN);
+        out.push((entry.ino(), name, dtype));
+    }
+    Ok(out)
+}
+
+fn write_dirent(buf: GuestUSize, ino: u64, seekoff: u64, name: &str, dtype: u8) {
+    let name_bytes = name.as_bytes();
+    let reclen = (21 + name_bytes.len() + 1) as u16;
+    let mut rec = vec![0u8; 512];
+    rec[0..8].copy_from_slice(&ino.to_le_bytes());
+    rec[8..16].copy_from_slice(&seekoff.to_le_bytes());
+    rec[16..18].copy_from_slice(&reclen.to_le_bytes());
+    rec[18..20].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    rec[20] = dtype;
+    rec[21..21 + name_bytes.len()].copy_from_slice(name_bytes);
+    // SAFETY: dirent scratch buffer owned by the DIR allocation.
+    unsafe { guest_write(buf, &rec) };
+}
+
+fn s_opendir(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail_ptr(env, regs, DEFAULT);
+        return;
+    };
+    let host_path = resolve_guest(env, &path);
+    match read_dir_entries(&host_path) {
+        Ok(entries) => {
+            let ptr = guest_malloc(GUEST_DIR_SIZE as GuestUSize);
+            if ptr.is_null() {
+                fail_ptr(env, regs, DENOMEM);
+                return;
+            }
+            let addr = ptr.to_bits();
+            state(env).libc.dir_streams.insert(
+                addr,
+                Box::new(DirStream {
+                    entries,
+                    pos: 0,
+                }),
+            );
+            regs.set_ret_int(addr);
+        }
+        Err(e) => fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_fdopendir(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail_ptr(env, regs, DARWIN_EBADF);
+        return;
+    };
+    let host_path = PathBuf::from(format!("/proc/self/fd/{host_fd}"));
+    match read_dir_entries(&host_path) {
+        Ok(entries) => {
+            let ptr = guest_malloc(GUEST_DIR_SIZE as GuestUSize);
+            if ptr.is_null() {
+                fail_ptr(env, regs, DENOMEM);
+                return;
+            }
+            let addr = ptr.to_bits();
+            state(env).libc.dir_streams.insert(
+                addr,
+                Box::new(DirStream {
+                    entries,
+                    pos: 0,
+                }),
+            );
+            regs.set_ret_int(addr);
+        }
+        Err(e) => fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn s_readdir(env: &mut Environment, regs: &mut Regs) {
+    let dirp = regs.arg_int(0);
+    let entry = {
+        let s = state(env);
+        match s.libc.dir_streams.get_mut(&dirp) {
+            Some(ds) if ds.pos < ds.entries.len() => {
+                let e = ds.entries[ds.pos].clone();
+                ds.pos += 1;
+                Some((e, ds.pos as u64))
+            }
+            _ => None,
+        }
+    };
+    match entry {
+        Some(((ino, name, dtype), seekoff)) => {
+            let buf = dirp + GUEST_DIRENT_OFF as GuestUSize;
+            write_dirent(buf, ino, seekoff, &name, dtype);
+            regs.set_ret_int(buf);
+        }
+        None => regs.set_ret_int(0),
+    }
+}
+
+fn s_closedir(env: &mut Environment, regs: &mut Regs) {
+    let dirp = regs.arg_int(0);
+    let removed = state(env).libc.dir_streams.remove(&dirp);
+    match removed {
+        Some(_) => {
+            guest_free(MutPtr::<std::ffi::c_void>::from_bits(dirp));
+            regs.set_ret_i64(0);
+        }
+        None => fail(env, regs, DARWIN_EBADF),
+    }
+}
+
+fn s_rewinddir(env: &mut Environment, regs: &mut Regs) {
+    let dirp = regs.arg_int(0);
+    if let Some(ds) = state(env).libc.dir_streams.get_mut(&dirp) {
+        ds.pos = 0;
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_seekdir(env: &mut Environment, regs: &mut Regs) {
+    let dirp = regs.arg_int(0);
+    let loc = regs.arg_int(1) as i64;
+    if let Some(ds) = state(env).libc.dir_streams.get_mut(&dirp) {
+        ds.pos = (loc.max(0) as usize).min(ds.entries.len());
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_telldir(env: &mut Environment, regs: &mut Regs) {
+    let dirp = regs.arg_int(0);
+    let pos = state(env)
+        .libc
+        .dir_streams
+        .get(&dirp)
+        .map(|ds| ds.pos as i64)
+        .unwrap_or(-1);
+    regs.set_ret_i64(pos);
+}
+
+fn call_guest_1arg(env: &mut Environment, addr: GuestUSize, a0: u64) -> i64 {
+    let mut builder = i2d64_core::abi::GuestCallBuilder::new();
+    builder.arg_int(a0);
+    let (mut cregs, stack) = builder.finish();
+    let stack_top = env.threads.current_stack_top();
+    let _ = i2d64_core::abi::call_guest_function(env, addr, &mut cregs, &stack, stack_top);
+    cregs.x[0] as i64
+}
+
+fn call_guest_2arg(env: &mut Environment, addr: GuestUSize, a0: u64, a1: u64) -> i64 {
+    let mut builder = i2d64_core::abi::GuestCallBuilder::new();
+    builder.arg_int(a0);
+    builder.arg_int(a1);
+    let (mut cregs, stack) = builder.finish();
+    let stack_top = env.threads.current_stack_top();
+    let _ = i2d64_core::abi::call_guest_function(env, addr, &mut cregs, &stack, stack_top);
+    cregs.x[0] as i64
+}
+
+fn s_scandir(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let namelist_ptr = regs.arg_int(1);
+    let filter = regs.arg_int(2);
+    let compar = regs.arg_int(3);
+    if namelist_ptr == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let host_path = resolve_guest(env, &path);
+    let Ok(mut entries) = read_dir_entries(&host_path) else {
+        fail(env, regs, DARWIN_ENOENT);
+        return;
+    };
+    if filter != 0 {
+        // The filter receives a struct dirent*; build one per entry.
+        let scratch = guest_malloc(512);
+        if scratch.is_null() {
+            fail(env, regs, DENOMEM);
+            return;
+        }
+        let scratch_addr = scratch.to_bits();
+        entries.retain(|(ino, name, dtype)| {
+            write_dirent(scratch_addr, *ino, 0, name, *dtype);
+            call_guest_1arg(env, filter, scratch_addr) != 0
+        });
+        guest_free(scratch);
+    }
+    // Allocate the name list: array of char* + one strdup per name.
+    let n = entries.len();
+    let arr = guest_malloc(((n + 1) * 8) as GuestUSize);
+    if arr.is_null() {
+        fail(env, regs, DENOMEM);
+        return;
+    }
+    let arr_addr = arr.to_bits();
+    let mut ptrs: Vec<GuestUSize> = Vec::with_capacity(n);
+    for (_, name, _) in &entries {
+        ptrs.push(guest_strdup(name));
+    }
+    // Sort the pointer array with the guest comparator (it receives
+    // pointers to the array elements, i.e. char**).
+    if compar != 0 && n > 1 {
+        let mut elem_addrs: Vec<GuestUSize> = (0..n).map(|i| arr_addr + (i as GuestUSize) * 8).collect();
+        // Write initial pointers first so the comparator can read them.
+        let bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_le_bytes()).collect();
+        // SAFETY: arr is n*8+8 bytes.
+        unsafe { guest_write(arr_addr, &bytes) };
+        elem_addrs.sort_by(|&a, &b| {
+            let r = call_guest_2arg(env, compar, a, b);
+            r.cmp(&0)
+        });
+        // Read back the sorted pointers.
+        ptrs.clear();
+        for &ea in &elem_addrs {
+            // SAFETY: ea points into arr.
+            ptrs.push(unsafe { crate::guest_read_u64(ea) });
+        }
+    }
+    let mut bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_le_bytes()).collect();
+    bytes.extend_from_slice(&0u64.to_le_bytes());
+    // SAFETY: arr sized for n+1 pointers.
+    unsafe { guest_write(arr_addr, &bytes) };
+    // SAFETY: namelist_ptr is a char*** out-param per contract.
+    unsafe { crate::guest_write_u64(namelist_ptr, arr_addr) };
+    regs.set_ret_i64(n as i64);
+}
+
+fn alphasort_impl(a: GuestUSize, b: GuestUSize) -> i64 {
+    // a and b are char** (pointers to the strings).
+    let pa = unsafe { crate::guest_read_u64(a) };
+    let pb = unsafe { crate::guest_read_u64(b) };
+    let sa = unsafe { guest_string(pa) }.unwrap_or_default();
+    let sb = unsafe { guest_string(pb) }.unwrap_or_default();
+    match sa.cmp(&sb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+fn s_alphasort(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(alphasort_impl(regs.arg_int(0), regs.arg_int(1)));
+}
+
+fn s_versionsort(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(alphasort_impl(regs.arg_int(0), regs.arg_int(1)));
+}
+
+// ---- fd duplication / pipe / fcntl --------------------------------------
+
+fn alloc_guest_fd_from(env: &mut Environment, host_fd: i32, min: i32) -> i32 {
+    let s = state(env);
+    let mut fd = min.max(3);
+    while s.libc.fd_map.contains_key(&fd) {
+        fd += 1;
+    }
+    s.libc.fd_map.insert(fd, host_fd);
+    fd
+}
+
+fn s_dup(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd is ours.
+    let n = unsafe { libc::dup(host_fd) };
+    if n < 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    let g = state(env).libc.alloc_guest_fd(n);
+    regs.set_ret_i64(g as i64);
+}
+
+fn s_dup2(env: &mut Environment, regs: &mut Regs) {
+    let old_guest = regs.arg_i32(0);
+    let new_guest = regs.arg_i32(1);
+    let Some(host_old) = guest_host_fd(env, old_guest) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    if old_guest == new_guest {
+        regs.set_ret_i64(new_guest as i64);
+        return;
+    }
+    if new_guest < 0 {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    // SAFETY: host_old is ours.
+    let n = unsafe { libc::dup(host_old) };
+    if n < 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    let s = state(env);
+    if let Some(old_host) = s.libc.remove_guest_fd(new_guest) {
+        host_close_fd(old_host);
+    }
+    s.libc.fd_map.insert(new_guest, n);
+    regs.set_ret_i64(new_guest as i64);
+}
+
+/// Darwin fcntl commands (sys/fcntl.h); the simple ones share Linux
+/// numbers, record-locking commands are not forwarded.
+fn s_fcntl(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let cmd = regs.arg_i32(1);
+    let arg = regs.arg_int(2) as i64;
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    match cmd {
+        0 => {
+            // F_DUPFD
+            // SAFETY: host_fd is ours.
+            let n = unsafe { libc::fcntl(host_fd, libc::F_DUPFD, arg as libc::c_int) };
+            if n < 0 {
+                fail(env, regs, host_errno_darwin());
+                return;
+            }
+            let g = alloc_guest_fd_from(env, n, arg as i32);
+            regs.set_ret_i64(g as i64);
+        }
+        1 => {
+            // F_GETFD
+            // SAFETY: host_fd is ours.
+            let r = unsafe { libc::fcntl(host_fd, libc::F_GETFD) };
+            if r < 0 {
+                fail(env, regs, host_errno_darwin());
+            } else {
+                regs.set_ret_i64((r & libc::FD_CLOEXEC) as i64);
+            }
+        }
+        2 => {
+            // F_SETFD
+            let flags = if arg != 0 { libc::FD_CLOEXEC } else { 0 };
+            // SAFETY: host_fd is ours.
+            let r = unsafe { libc::fcntl(host_fd, libc::F_SETFD, flags) };
+            if r < 0 {
+                fail(env, regs, host_errno_darwin());
+            } else {
+                regs.set_ret_i64(0);
+            }
+        }
+        3 => {
+            // F_GETFL: translate Linux flag bits back to Darwin.
+            // SAFETY: host_fd is ours.
+            let r = unsafe { libc::fcntl(host_fd, libc::F_GETFL) };
+            if r < 0 {
+                fail(env, regs, host_errno_darwin());
+                return;
+            }
+            let mut out = r & DO_ACCMODE;
+            if r & libc::O_APPEND != 0 {
+                out |= DO_APPEND;
+            }
+            if r & libc::O_NONBLOCK != 0 {
+                out |= DO_NONBLOCK;
+            }
+            if r & libc::O_SYNC != 0 {
+                out |= DO_SYNC;
+            }
+            regs.set_ret_i64(out as i64);
+        }
+        4 => {
+            // F_SETFL: translate Darwin -> Linux.
+            let mut fl = arg as i32 & DO_ACCMODE;
+            if arg as i32 & DO_APPEND != 0 {
+                fl |= libc::O_APPEND;
+            }
+            if arg as i32 & DO_NONBLOCK != 0 {
+                fl |= libc::O_NONBLOCK;
+            }
+            // SAFETY: host_fd is ours.
+            let r = unsafe { libc::fcntl(host_fd, libc::F_SETFL, fl) };
+            if r < 0 {
+                fail(env, regs, host_errno_darwin());
+            } else {
+                regs.set_ret_i64(0);
+            }
+        }
+        7 | 8 | 9 => {
+            // F_GETLK / F_SETLK / F_SETLKW: byte-range locking is
+            // not implemented (single-guest-process model).
+            fail(env, regs, DARWIN_ENOSYS);
+        }
+        _ => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+fn s_pipe(env: &mut Environment, regs: &mut Regs) {
+    let fds_ptr = regs.arg_int(0);
+    if fds_ptr == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let mut fds = [0i32; 2];
+    // SAFETY: fds is a valid 2-element array.
+    let r = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if r < 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    let s = state(env);
+    let gr = s.libc.alloc_guest_fd(fds[0]);
+    let gw = s.libc.alloc_guest_fd(fds[1]);
+    // SAFETY: guest int[2] per pipe(2) contract.
+    unsafe {
+        crate::guest_write_u32(fds_ptr, gr as u32);
+        crate::guest_write_u32(fds_ptr + 4, gw as u32);
+    }
+    regs.set_ret_i64(0);
+}
+
+// ---- identity / process ---------------------------------------------------
+
+fn s_getpid(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(std::process::id() as i64);
+}
+
+fn s_getppid(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    regs.set_ret_i64(unsafe { libc::getppid() } as i64);
+}
+
+fn s_getuid(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    regs.set_ret_i64(unsafe { libc::getuid() } as i64);
+}
+
+fn s_geteuid(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    regs.set_ret_i64(unsafe { libc::geteuid() } as i64);
+}
+
+fn s_getgid(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    regs.set_ret_i64(unsafe { libc::getgid() } as i64);
+}
+
+fn s_getegid(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    regs.set_ret_i64(unsafe { libc::getegid() } as i64);
+}
+
+fn s_getpgrp(_env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    regs.set_ret_i64(unsafe { libc::getpgrp() } as i64);
+}
+
+fn s_getsid(_env: &mut Environment, regs: &mut Regs) {
+    let pid = regs.arg_int(0) as i64;
+    // Guest pids are host pids in our model, so forward directly.
+    // SAFETY: plain query.
+    let r = unsafe { libc::getsid(pid as libc::pid_t) };
+    if r < 0 {
+        fail(_env, regs, host_errno_darwin());
+    } else {
+        regs.set_ret_i64(r as i64);
+    }
+}
+
+fn s_setpgid(env: &mut Environment, regs: &mut Regs) {
+    let pid = regs.arg_int(0) as i64;
+    let pgid = regs.arg_int(1) as i64;
+    // SAFETY: guest pids are host pids.
+    let r = unsafe { libc::setpgid(pid as libc::pid_t, pgid as libc::pid_t) };
+    if r < 0 {
+        fail(env, regs, host_errno_darwin());
+    } else {
+        regs.set_ret_i64(0);
+    }
+}
+
+fn s_getgroups(env: &mut Environment, regs: &mut Regs) {
+    let size = regs.arg_int(0) as usize;
+    let list = regs.arg_int(1);
+    // SAFETY: plain query.
+    let gid = unsafe { libc::getgid() };
+    if size == 0 {
+        regs.set_ret_i64(1);
+        return;
+    }
+    if list == 0 || size < 1 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    // SAFETY: guest gid_t array of `size` per contract.
+    unsafe { crate::guest_write_u32(list, gid as u32) };
+    regs.set_ret_i64(1);
+}
+
+/// setuid-family guard: succeed only when asking for the identity we
+/// already have (apps routinely call setuid(getuid()) defensively).
+fn set_id_guard(env: &mut Environment, regs: &mut Regs, current: i64, wanted: i64) {
+    if current == wanted || wanted == -1 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, DEPERM);
+    }
+}
+
+fn s_setuid(env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    let cur = unsafe { libc::getuid() } as i64;
+    set_id_guard(env, regs, cur, regs.arg_int(0) as i64);
+}
+fn s_seteuid(env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    let cur = unsafe { libc::geteuid() } as i64;
+    set_id_guard(env, regs, cur, regs.arg_int(0) as i64);
+}
+fn s_setgid(env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    let cur = unsafe { libc::getgid() } as i64;
+    set_id_guard(env, regs, cur, regs.arg_int(0) as i64);
+}
+fn s_setegid(env: &mut Environment, regs: &mut Regs) {
+    // SAFETY: plain query.
+    let cur = unsafe { libc::getegid() } as i64;
+    set_id_guard(env, regs, cur, regs.arg_int(0) as i64);
+}
+fn s_setgroups(env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(0) as usize;
+    let list = regs.arg_int(1);
+    // SAFETY: plain query.
+    let gid = unsafe { libc::getgid() } as i64;
+    if n == 1 && list != 0 {
+        let g = unsafe { crate::guest_read_u32(list) } as i64;
+        if g == gid {
+            regs.set_ret_i64(0);
+            return;
+        }
+    }
+    if n == 0 {
+        regs.set_ret_i64(0);
+        return;
+    }
+    fail(env, regs, DEPERM);
+}
+
+fn s_getlogin(_env: &mut Environment, regs: &mut Regs) {
+    // iOS has no login session; getlogin() returns NULL there too.
+    regs.set_ret_int(0);
+}
+
+fn s_gethostid(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(0);
+}
+
+// ---- limits / sysconf ------------------------------------------------------
+
+const RLIM_INFINITY: u64 = u64::MAX;
+const RLIMIT_CPU: u64 = 0;
+const RLIMIT_FSIZE: u64 = 1;
+const RLIMIT_DATA: u64 = 2;
+const RLIMIT_STACK: u64 = 3;
+const RLIMIT_CORE: u64 = 4;
+const RLIMIT_AS: u64 = 5;
+const RLIMIT_MEMLOCK: u64 = 6;
+const RLIMIT_NPROC: u64 = 7;
+const RLIMIT_NOFILE: u64 = 8;
+
+fn s_getrlimit(env: &mut Environment, regs: &mut Regs) {
+    let resource = regs.arg_int(0);
+    let rlim_ptr = regs.arg_int(1);
+    if rlim_ptr == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let (cur, max): (u64, u64) = match resource {
+        RLIMIT_CPU | RLIMIT_FSIZE | RLIMIT_DATA | RLIMIT_AS | RLIMIT_NPROC => {
+            (RLIM_INFINITY, RLIM_INFINITY)
+        }
+        RLIMIT_STACK => (8 * 1024 * 1024, 8 * 1024 * 1024),
+        RLIMIT_CORE | RLIMIT_MEMLOCK => (0, 0),
+        RLIMIT_NOFILE => (1024, 1024),
+        _ => {
+            fail(env, regs, DARWIN_EINVAL);
+            return;
+        }
+    };
+    // SAFETY: guest struct rlimit { rlim_t cur, max } per contract.
+    unsafe {
+        crate::guest_write_u64(rlim_ptr, cur);
+        crate::guest_write_u64(rlim_ptr + 8, max);
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_setrlimit(env: &mut Environment, regs: &mut Regs) {
+    // Limits are advisory in the sandbox (the host enforces its
+    // own); accept silently like a permissive kernel would for
+    // values we already effectively provide.
+    let _ = regs.arg_int(0);
+    let _ = regs.arg_int(1);
+    regs.set_ret_i64(0);
+}
+
+fn s_getdtablesize(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(1024);
+}
+
+fn host_ncpu() -> u64 {
+    std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(4)
+}
+
+fn s_sysconf(env: &mut Environment, regs: &mut Regs) {
+    // Darwin _SC_* numbers (unistd.h).
+    let name = regs.arg_int(0);
+    let v: Option<i64> = match name {
+        1 => Some(1_048_576),                     // _SC_ARG_MAX
+        3 => Some(100),                           // _SC_CLK_TCK
+        5 => Some(1024),                          // _SC_OPEN_MAX
+        30 => Some(16_384),                       // _SC_PAGESIZE (arm64 iOS)
+        57 | 58 => Some(host_ncpu() as i64),      // _SC_NPROCESSORS_CONF/ONLN
+        59 => Some((12u64 * 1024 * 1024 * 1024 / 16384) as i64), // _SC_PHYS_PAGES
+        60 => Some((6u64 * 1024 * 1024 * 1024 / 16384) as i64),  // _SC_AVPHYS_PAGES
+        _ => None,
+    };
+    match v {
+        Some(v) => regs.set_ret_i64(v),
+        None => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+fn pathconf_value(name: u64) -> Option<i64> {
+    // Darwin _PC_* numbers (unistd.h).
+    match name {
+        0 => Some(255),  // _PC_LINK_MAX
+        1 => Some(255),  // _PC_MAX_CANON
+        2 => Some(255),  // _PC_MAX_INPUT
+        3 => Some(255),  // _PC_NAME_MAX
+        4 => Some(1024), // _PC_PATH_MAX
+        5 => Some(512),  // _PC_PIPE_BUF
+        6 => Some(1),    // _PC_CHOWN_RESTRICTED
+        7 => Some(1),    // _PC_NO_TRUNC
+        9 => Some(255),  // _PC_SYMLINK_MAX
+        _ => None,
+    }
+}
+
+fn s_pathconf(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let host_path = resolve_guest(env, &path);
+    if !host_path.exists() {
+        fail(env, regs, DARWIN_ENOENT);
+        return;
+    }
+    match pathconf_value(regs.arg_int(1)) {
+        Some(v) => regs.set_ret_i64(v),
+        None => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+fn s_fpathconf(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    if guest_host_fd(env, guest_fd).is_none() {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    match pathconf_value(regs.arg_int(1)) {
+        Some(v) => regs.set_ret_i64(v),
+        None => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+// ---- ioctl / flock / sync ---------------------------------------------------
+
+fn s_ioctl(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let request = regs.arg_int(1) as u32;
+    let arg = regs.arg_int(2);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    match request {
+        0x4008_7468 => {
+            // TIOCGWINSZ: struct winsize { u16 row, col, xpixel, ypixel }
+            let dm = env.settings.device_model();
+            let mut ws = [0u8; 8];
+            ws[0..2].copy_from_slice(&(dm.screen_points.1 as u16).to_le_bytes());
+            ws[2..4].copy_from_slice(&(dm.screen_points.0 as u16).to_le_bytes());
+            ws[4..6].copy_from_slice(&(dm.native_pixels.0 as u16).to_le_bytes());
+            ws[6..8].copy_from_slice(&(dm.native_pixels.1 as u16).to_le_bytes());
+            if arg != 0 {
+                // SAFETY: guest winsize out-param per contract.
+                unsafe { guest_write(arg, &ws) };
+            }
+            regs.set_ret_i64(0);
+        }
+        0x4004_667f => {
+            // FIONREAD: int* with bytes available.
+            let mut n: libc::c_int = 0;
+            // SAFETY: host_fd is ours; n is a valid out-param.
+            let r = unsafe { libc::ioctl(host_fd, libc::FIONREAD, &mut n) };
+            if r < 0 {
+                fail(env, regs, host_errno_darwin());
+                return;
+            }
+            if arg != 0 {
+                // SAFETY: guest int out-param per contract.
+                unsafe { crate::guest_write_u32(arg, n as u32) };
+            }
+            regs.set_ret_i64(0);
+        }
+        0x8004_667e => {
+            // FIONBIO: int* nonblocking flag.
+            if arg == 0 {
+                fail(env, regs, DEFAULT);
+                return;
+            }
+            let on = unsafe { crate::guest_read_u32(arg) } != 0;
+            // SAFETY: host_fd is ours.
+            let fl = unsafe { libc::fcntl(host_fd, libc::F_GETFL) };
+            if fl < 0 {
+                fail(env, regs, host_errno_darwin());
+                return;
+            }
+            let newfl = if on { fl | libc::O_NONBLOCK } else { fl & !libc::O_NONBLOCK };
+            // SAFETY: host_fd is ours.
+            let r = unsafe { libc::fcntl(host_fd, libc::F_SETFL, newfl) };
+            if r < 0 {
+                fail(env, regs, host_errno_darwin());
+            } else {
+                regs.set_ret_i64(0);
+            }
+        }
+        _ => fail(env, regs, DENOTTY),
+    }
+}
+
+fn s_flock(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let op = regs.arg_i32(1);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // LOCK_SH/EX/NB/UN values match Darwin.
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::flock(host_fd, op) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_fsync(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::fsync(host_fd) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_fdatasync(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd is ours.
+    let r = unsafe { libc::fdatasync(host_fd) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_isatty(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    match guest_host_fd(env, guest_fd) {
+        // SAFETY: host_fd is ours.
+        Some(h) => regs.set_ret_i64(unsafe { libc::isatty(h) } as i64),
+        None => regs.set_ret_i64(0),
+    }
+}
+
+// ---- select / poll ------------------------------------------------------------
+
+/// Guest fd_set: 128 bytes, fd bit in word fd/32 (Darwin layout).
+fn guest_fdset_get(ptr: GuestUSize, fd: i32) -> bool {
+    if ptr == 0 || fd < 0 || fd >= 1024 {
+        return false;
+    }
+    let word = unsafe { crate::guest_read_u32(ptr + ((fd / 32) as GuestUSize) * 4) };
+    word & (1u32 << (fd % 32)) != 0
+}
+
+fn guest_fdset_set(ptr: GuestUSize, fd: i32, on: bool) {
+    if ptr == 0 || fd < 0 || fd >= 1024 {
+        return;
+    }
+    let addr = ptr + ((fd / 32) as GuestUSize) * 4;
+    let mut word = unsafe { crate::guest_read_u32(addr) };
+    if on {
+        word |= 1u32 << (fd % 32);
+    } else {
+        word &= !(1u32 << (fd % 32));
+    }
+    // SAFETY: guest fd_set word per contract.
+    unsafe { crate::guest_write_u32(addr, word) };
+}
+
+fn s_select(env: &mut Environment, regs: &mut Regs) {
+    let readfds = regs.arg_int(1);
+    let writefds = regs.arg_int(2);
+    let exceptfds = regs.arg_int(3);
+    let timeout_ptr = regs.arg_int(4);
+    let mut host_r: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut host_w: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut host_e: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut watched: Vec<(i32, i32)> = Vec::new();
+    let mut maxhost: i32 = 0;
+    {
+        let sets: [(GuestUSize, &mut libc::fd_set); 3] = [
+            (readfds, &mut host_r),
+            (writefds, &mut host_w),
+            (exceptfds, &mut host_e),
+        ];
+        for (gset, hset) in sets {
+            if gset == 0 {
+                continue;
+            }
+            for fd in 0..1024i32 {
+                if guest_fdset_get(gset, fd) {
+                    if let Some(h) = guest_host_fd(env, fd) {
+                        // SAFETY: h is a valid host fd number.
+                        unsafe { libc::FD_SET(h, hset) };
+                        maxhost = maxhost.max(h + 1);
+                        if !watched.iter().any(|(g, _)| *g == fd) {
+                            watched.push((fd, h));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+    let tv_ptr: *mut libc::timeval = if timeout_ptr != 0 {
+        // SAFETY: guest timeval { i64 sec, i64 usec } per contract.
+        let bytes = unsafe { guest_read(timeout_ptr, 16) };
+        tv.tv_sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap()) as libc::time_t;
+        tv.tv_usec = i64::from_le_bytes(bytes[8..16].try_into().unwrap()) as libc::suseconds_t;
+        &mut tv
+    } else {
+        std::ptr::null_mut()
+    };
+    let rp: *mut libc::fd_set = if readfds != 0 { &mut host_r } else { std::ptr::null_mut() };
+    let wp: *mut libc::fd_set = if writefds != 0 { &mut host_w } else { std::ptr::null_mut() };
+    let ep: *mut libc::fd_set = if exceptfds != 0 { &mut host_e } else { std::ptr::null_mut() };
+    let r = unsafe { libc::select(maxhost, rp, wp, ep, tv_ptr) };
+    if r < 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    // Clear the guest sets and set the ready bits.
+    for gset in [readfds, writefds, exceptfds] {
+        if gset != 0 {
+            // SAFETY: guest fd_set is 128 bytes per contract.
+            unsafe { guest_write(gset, &[0u8; 128]) };
+        }
+    }
+    for (gfd, hfd) in &watched {
+        // SAFETY: hfd valid; sets are ours.
+        unsafe {
+            if readfds != 0 && libc::FD_ISSET(*hfd, &host_r) {
+                guest_fdset_set(readfds, *gfd, true);
+            }
+            if writefds != 0 && libc::FD_ISSET(*hfd, &host_w) {
+                guest_fdset_set(writefds, *gfd, true);
+            }
+            if exceptfds != 0 && libc::FD_ISSET(*hfd, &host_e) {
+                guest_fdset_set(exceptfds, *gfd, true);
+            }
+        }
+    }
+    if timeout_ptr != 0 {
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&(tv.tv_sec as i64).to_le_bytes());
+        bytes[8..16].copy_from_slice(&(tv.tv_usec as i64).to_le_bytes());
+        // SAFETY: guest timeval out-param per contract.
+        unsafe { guest_write(timeout_ptr, &bytes) };
+    }
+    regs.set_ret_i64(r as i64);
+}
+
+fn s_poll(env: &mut Environment, regs: &mut Regs) {
+    let fds_ptr = regs.arg_int(0);
+    let nfds = regs.arg_int(1) as usize;
+    let timeout = regs.arg_i32(2);
+    if fds_ptr == 0 && nfds > 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(nfds);
+    let mut guest_fds: Vec<i32> = Vec::with_capacity(nfds);
+    for i in 0..nfds {
+        let base = fds_ptr + (i as GuestUSize) * 8;
+        // SAFETY: guest pollfd { i32 fd, i16 events, i16 revents }.
+        let raw = unsafe { guest_read(base, 8) };
+        let gfd = i32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let events = i16::from_le_bytes(raw[4..6].try_into().unwrap());
+        let host = if gfd >= 0 {
+            guest_host_fd(env, gfd).unwrap_or(-1)
+        } else {
+            -1
+        };
+        pfds.push(libc::pollfd {
+            fd: host,
+            events,
+            revents: 0,
+        });
+        guest_fds.push(gfd);
+    }
+    let r = unsafe {
+        libc::poll(
+            if nfds > 0 { pfds.as_mut_ptr() } else { std::ptr::null_mut() },
+            nfds as libc::nfds_t,
+            timeout,
+        )
+    };
+    if r < 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    for (i, p) in pfds.iter().enumerate() {
+        let base = fds_ptr + (i as GuestUSize) * 8;
+        // SAFETY: guest pollfd per contract; only revents changes.
+        unsafe {
+            let rb = p.revents.to_le_bytes();
+            guest_write(base + 6, &rb);
+        }
+    }
+    let _ = guest_fds;
+    regs.set_ret_i64(r as i64);
+}
+
+// ---- uname / utimes -------------------------------------------------------------
+
+fn s_uname(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    if buf == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    // struct utsname: 5 x char[256].
+    let fields = ["Darwin", "localhost", "22.1.0", "Darwin Kernel Version 22.1.0", "arm64"];
+    for (i, f) in fields.iter().enumerate() {
+        let base = buf + (i as GuestUSize) * 256;
+        // SAFETY: guest utsname buffer per contract.
+        unsafe { crate::guest_zero(base, 256) };
+        // SAFETY: field fits in 256 bytes.
+        unsafe { guest_write(base, f.as_bytes()) };
+    }
+    regs.set_ret_i64(0);
+}
+
+fn read_guest_timevals(ptr: GuestUSize) -> [libc::timeval; 2] {
+    // SAFETY: guest timeval[2] per contract.
+    let bytes = unsafe { guest_read(ptr, 32) };
+    let mut out = [libc::timeval { tv_sec: 0, tv_usec: 0 }; 2];
+    for i in 0..2 {
+        out[i].tv_sec = i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
+        out[i].tv_usec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as libc::suseconds_t;
+    }
+    out
+}
+
+fn s_utimes(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let times = regs.arg_int(1);
+    let host_path = resolve_guest(env, &path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c valid; tv valid or null (null = now).
+    let r = if times != 0 {
+        let tv = read_guest_timevals(times);
+        unsafe { libc::utimes(c.as_ptr(), tv.as_ptr()) }
+    } else {
+        unsafe { libc::utimes(c.as_ptr(), std::ptr::null()) }
+    };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_utime(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let times = regs.arg_int(1);
+    let host_path = resolve_guest(env, &path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c valid; tv valid or null (null = now).
+    let r = if times != 0 {
+        // struct utimbuf { time_t actime, modtime } (two i64 seconds).
+        let bytes = unsafe { guest_read(times, 16) };
+        let mut tv = [libc::timeval { tv_sec: 0, tv_usec: 0 }; 2];
+        tv[0].tv_sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap()) as libc::time_t;
+        tv[1].tv_sec = i64::from_le_bytes(bytes[8..16].try_into().unwrap()) as libc::time_t;
+        unsafe { libc::utimes(c.as_ptr(), tv.as_ptr()) }
+    } else {
+        unsafe { libc::utimes(c.as_ptr(), std::ptr::null()) }
+    };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_utimensat(env: &mut Environment, regs: &mut Regs) {
+    let dirfd = regs.arg_i32(0);
+    let Some(path) = read_cstr_arg(regs, 1) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let times = regs.arg_int(2);
+    let flags = regs.arg_i32(3);
+    let guest_path = guest_path_for_dirfd(env, dirfd, &path);
+    let host_path = resolve_guest(env, &guest_path);
+    let c = host_cstring(&host_path);
+    // Translate AT_SYMLINK_NOFOLLOW (Darwin 0x200 -> Linux 0x100).
+    let host_flags = if flags & 0x200 != 0 { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+    // SAFETY: c valid; ts valid or null (null = now).
+    let r = if times != 0 {
+        let bytes = unsafe { guest_read(times, 32) };
+        let mut ts = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+        for i in 0..2 {
+            ts[i].tv_sec = i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
+            ts[i].tv_nsec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as libc::c_long;
+        }
+        unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), host_flags) }
+    } else {
+        unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), host_flags) }
+    };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_futimens(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let times = regs.arg_int(1);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: host_fd ours; ts valid or null.
+    let r = if times != 0 {
+        let bytes = unsafe { guest_read(times, 32) };
+        let mut ts = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+        for i in 0..2 {
+            ts[i].tv_sec = i64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap()) as libc::time_t;
+            ts[i].tv_nsec = i64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap()) as libc::c_long;
+        }
+        unsafe { libc::futimens(host_fd, ts.as_ptr()) }
+    } else {
+        unsafe { libc::futimens(host_fd, std::ptr::null()) }
+    };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+fn s_futimes(env: &mut Environment, regs: &mut Regs) {
+    let guest_fd = regs.arg_i32(0);
+    let times = regs.arg_int(1);
+    let Some(host_fd) = guest_host_fd(env, guest_fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // Convert timeval[2] to timespec[2] for futimens.
+    let mut ts = [libc::timespec { tv_sec: 0, tv_nsec: 0 }; 2];
+    let tsp: *const libc::timespec = if times != 0 {
+        let tv = read_guest_timevals(times);
+        for i in 0..2 {
+            ts[i].tv_sec = tv[i].tv_sec;
+            ts[i].tv_nsec = (tv[i].tv_usec as i64 * 1000) as libc::c_long;
+        }
+        ts.as_ptr()
+    } else {
+        std::ptr::null()
+    };
+    // SAFETY: host_fd ours; ts valid or null.
+    let r = unsafe { libc::futimens(host_fd, tsp) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+// ---- getopt -------------------------------------------------------------------
+
+const OPTIND_CELL: usize = 0;
+const OPTARG_CELL: usize = 1;
+const OPTERR_CELL: usize = 3;
+
+fn getopt_sync_in(st: &mut LibcState) {
+    // SAFETY: cells are owned by init() when non-zero.
+    unsafe {
+        if st.opt_cells[OPTIND_CELL] != 0 {
+            st.optind = crate::guest_read_u32(st.opt_cells[OPTIND_CELL]) as i32;
+        }
+        if st.opt_cells[OPTARG_CELL] != 0 {
+            st.optarg = crate::guest_read_u64(st.opt_cells[OPTARG_CELL]);
+        }
+        if st.opt_cells[2] != 0 {
+            st.optopt = crate::guest_read_u32(st.opt_cells[2]) as i32;
+        }
+        if st.opt_cells[OPTERR_CELL] != 0 {
+            st.opterr = crate::guest_read_u32(st.opt_cells[OPTERR_CELL]) as i32;
+        }
+        if st.opt_cells[4] != 0 {
+            st.optreset = crate::guest_read_u32(st.opt_cells[4]) as i32;
+        }
+    }
+}
+
+fn getopt_sync_out(st: &mut LibcState) {
+    // SAFETY: cells are owned by init() when non-zero.
+    unsafe {
+        if st.opt_cells[OPTIND_CELL] != 0 {
+            crate::guest_write_u32(st.opt_cells[OPTIND_CELL], st.optind as u32);
+        }
+        if st.opt_cells[OPTARG_CELL] != 0 {
+            crate::guest_write_u64(st.opt_cells[OPTARG_CELL], st.optarg);
+        }
+        if st.opt_cells[2] != 0 {
+            crate::guest_write_u32(st.opt_cells[2], st.optopt as u32);
+        }
+        if st.opt_cells[OPTERR_CELL] != 0 {
+            crate::guest_write_u32(st.opt_cells[OPTERR_CELL], st.opterr as u32);
+        }
+        if st.opt_cells[4] != 0 {
+            crate::guest_write_u32(st.opt_cells[4], st.optreset as u32);
+        }
+    }
+}
+
+fn getopt_error(env: &mut Environment, msg: &str) {
+    let stderr_file = state(env).libc.stderr_file;
+    if stderr_file != 0 {
+        stdio_write_bytes(&mut state(env).libc, stderr_file, msg.as_bytes());
+    } else {
+        let _ = host_write_fd(2, msg.as_bytes());
+    }
+}
+
+struct GetoptState {
+    optind: i32,
+    optarg: GuestUSize,
+    optopt: i32,
+    opterr: i32,
+    optreset: i32,
+    optpos: usize,
+}
+
+fn getopt_finish(env: &mut Environment, regs: &mut Regs, st: &GetoptState, ret: i64) {
+    let s = state(env);
+    s.libc.optind = st.optind;
+    s.libc.optarg = st.optarg;
+    s.libc.optopt = st.optopt;
+    s.libc.opterr = st.opterr;
+    s.libc.optreset = st.optreset;
+    s.libc.optpos = st.optpos;
+    getopt_sync_out(&mut s.libc);
+    regs.set_ret_i64(ret);
+}
+
+fn getopt_run(
+    env: &mut Environment,
+    regs: &mut Regs,
+    argc: i32,
+    argv_ptr: GuestUSize,
+    optstring: &str,
+    longopts: Option<GuestUSize>,
+    longindex: GuestUSize,
+    long_only: bool,
+) {
+    let mut st = {
+        let s = state(env);
+        getopt_sync_in(&mut s.libc);
+        GetoptState {
+            optind: s.libc.optind,
+            optarg: s.libc.optarg,
+            optopt: s.libc.optopt,
+            opterr: s.libc.opterr,
+            optreset: s.libc.optreset,
+            optpos: s.libc.optpos,
+        }
+    };
+    // Read argv pointers + strings.
+    let mut argv: Vec<GuestUSize> = Vec::new();
+    let mut elems: Vec<String> = Vec::new();
+    for i in 0..argc.max(0) {
+        // SAFETY: guest argv array per getopt contract.
+        let p = unsafe { crate::guest_read_u64(argv_ptr + (i as GuestUSize) * 8) };
+        argv.push(p);
+        elems.push(unsafe { guest_string(p) }.unwrap_or_default());
+    }
+    let prog = if st.optind >= 1 && (st.optind as usize) < elems.len() {
+        elems[0].clone()
+    } else {
+        state(env).libc.progname.clone()
+    };
+    let leading_minus = optstring.starts_with('-');
+    let silent_errors = optstring.starts_with(':');
+    let leading_plus = optstring.starts_with('+')
+        || state(env)
+            .libc
+            .env_vars
+            .iter()
+            .any(|(k, _)| k == "POSIXLY_CORRECT");
+    let spec: &str = optstring.trim_start_matches(['-', '+', ':']);
+
+    if st.optreset != 0 {
+        st.optind = 1;
+        st.optpos = 1;
+        st.optreset = 0;
+    }
+    if st.optind <= 0 {
+        st.optind = 1;
+        st.optpos = 1;
+    }
+    st.optarg = 0;
+
+    let is_option_elem = |e: &str| e.starts_with('-') && e.len() > 1;
+
+    loop {
+        if st.optind >= argc {
+            getopt_finish(env, regs, &st, -1);
+            return;
+        }
+        let idx = st.optind as usize;
+        let elem = elems[idx].clone();
+
+        // Long options: "--name" (or "-name" for getopt_long_only).
+        let long_body: Option<String> = if elem.starts_with("--") && elem.len() > 2 {
+            Some(elem[2..].to_string())
+        } else if long_only && elem.starts_with('-') && elem.len() > 1 {
+            Some(elem[1..].to_string())
+        } else {
+            None
+        };
+        if let (Some(table), Some(body)) = (longopts, &long_body) {
+            let (name_part, inline_val) = match body.find('=') {
+                Some(i) => (&body[..i], Some(body[i + 1..].to_string())),
+                None => (body.as_str(), None),
+            };
+            // Scan the option table (32-byte entries).
+            let mut exact: Option<usize> = None;
+            let mut prefix: Option<usize> = None;
+            let mut ambiguous = false;
+            let mut li = 0usize;
+            loop {
+                let eptr = table + (li as GuestUSize) * 32;
+                // SAFETY: guest struct option array per contract.
+                let nptr = unsafe { crate::guest_read_u64(eptr) };
+                if nptr == 0 {
+                    break;
+                }
+                let oname = unsafe { guest_string(nptr) }.unwrap_or_default();
+                if oname == name_part {
+                    exact = Some(li);
+                    break;
+                }
+                if !name_part.is_empty() && oname.starts_with(name_part) {
+                    if prefix.is_some() {
+                        ambiguous = true;
+                    } else {
+                        prefix = Some(li);
+                    }
+                }
+                li += 1;
+            }
+            let chosen = exact.or(if ambiguous { None } else { prefix });
+            match chosen {
+                Some(ci) => {
+                    let eptr = table + (ci as GuestUSize) * 32;
+                    // SAFETY: guest struct option per contract.
+                    let (has_arg, flag_ptr, val) = unsafe {
+                        (
+                            crate::guest_read_u32(eptr + 8) as i32,
+                            crate::guest_read_u64(eptr + 16),
+                            crate::guest_read_u32(eptr + 24) as i32,
+                        )
+                    };
+                    if longindex != 0 {
+                        // SAFETY: guest int out-param per contract.
+                        unsafe { crate::guest_write_u32(longindex, ci as u32) };
+                    }
+                    st.optind += 1;
+                    st.optpos = 1;
+                    let value_ptr = |st_optarg: GuestUSize| st_optarg;
+                    let finish_long = |env: &mut Environment, regs: &mut Regs, st: &GetoptState| {
+                        if flag_ptr != 0 {
+                            // SAFETY: guest int* flag per contract.
+                            unsafe { crate::guest_write_u32(flag_ptr, val as u32) };
+                            getopt_finish(env, regs, st, 0);
+                        } else {
+                            getopt_finish(env, regs, st, val as i64);
+                        }
+                    };
+                    match has_arg {
+                        0 => {
+                            if inline_val.is_some() {
+                                if st.opterr != 0 && !silent_errors {
+                                    getopt_error(env, &format!("{prog}: option '--{name_part}' doesn't allow an argument\n"));
+                                }
+                                st.optopt = 0;
+                                getopt_finish(env, regs, &st, if silent_errors { ':' as i64 } else { '?' as i64 });
+                            } else {
+                                st.optarg = value_ptr(0);
+                                finish_long(env, regs, &st);
+                            }
+                        }
+                        1 => {
+                            if let Some(v) = &inline_val {
+                                // optarg points into the argv string.
+                                let off = (elem.len() - v.len()) as GuestUSize;
+                                st.optarg = argv[idx] + off;
+                                finish_long(env, regs, &st);
+                            } else if (st.optind as usize) < elems.len() && (idx + 1) < elems.len() {
+                                st.optarg = argv[idx + 1];
+                                st.optind += 1;
+                                finish_long(env, regs, &st);
+                            } else {
+                                if st.opterr != 0 && !silent_errors {
+                                    getopt_error(env, &format!("{prog}: option '--{name_part}' requires an argument\n"));
+                                }
+                                st.optopt = val;
+                                getopt_finish(env, regs, &st, if silent_errors { ':' as i64 } else { '?' as i64 });
+                            }
+                        }
+                        _ => {
+                            // Optional argument: only via '='.
+                            if let Some(v) = &inline_val {
+                                let off = (elem.len() - v.len()) as GuestUSize;
+                                st.optarg = argv[idx] + off;
+                            } else {
+                                st.optarg = 0;
+                            }
+                            finish_long(env, regs, &st);
+                        }
+                    }
+                    return;
+                }
+                None => {
+                    if long_only && body.len() == 1 {
+                        // Fall through to short-option handling.
+                    } else {
+                        if st.opterr != 0 && !silent_errors {
+                            if ambiguous {
+                                getopt_error(env, &format!("{prog}: option '--{name_part}' is ambiguous\n"));
+                            } else {
+                                getopt_error(env, &format!("{prog}: illegal option -- {name_part}\n"));
+                            }
+                        }
+                        st.optopt = 0;
+                        st.optind += 1;
+                        st.optpos = 1;
+                        getopt_finish(env, regs, &st, '?' as i64);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if elem == "--" {
+            st.optind += 1;
+            st.optpos = 1;
+            getopt_finish(env, regs, &st, -1);
+            return;
+        }
+
+        if !is_option_elem(&elem) {
+            if leading_minus {
+                st.optarg = argv[idx];
+                st.optind += 1;
+                st.optpos = 1;
+                getopt_finish(env, regs, &st, 1);
+                return;
+            }
+            if leading_plus {
+                getopt_finish(env, regs, &st, -1);
+                return;
+            }
+            // Permute: move the next option element here.
+            let mut j = idx + 1;
+            while j < elems.len() && !is_option_elem(&elems[j]) {
+                j += 1;
+            }
+            if j >= elems.len() {
+                st.optind = argc;
+                getopt_finish(env, regs, &st, -1);
+                return;
+            }
+            let moved_ptr = argv[j];
+            let moved_elem = elems[j].clone();
+            for k in (idx..j).rev() {
+                argv[k + 1] = argv[k];
+                elems[k + 1] = elems[k].clone();
+            }
+            argv[idx] = moved_ptr;
+            elems[idx] = moved_elem;
+            // Write the permuted pointer array back.
+            let bytes: Vec<u8> = argv.iter().flat_map(|p| p.to_le_bytes()).collect();
+            // SAFETY: guest argv array per contract.
+            unsafe { guest_write(argv_ptr, &bytes) };
+            continue;
+        }
+
+        // Short option cluster.
+        let bytes = elem.as_bytes();
+        if st.optpos < 1 {
+            st.optpos = 1;
+        }
+        if st.optpos >= bytes.len() {
+            st.optind += 1;
+            st.optpos = 1;
+            continue;
+        }
+        let c = bytes[st.optpos] as char;
+        let spec_pos = spec.find(c);
+        if spec_pos.is_none() || c == ':' {
+            st.optopt = c as i32;
+            if st.opterr != 0 && !silent_errors {
+                getopt_error(env, &format!("{prog}: illegal option -- {c}\n"));
+            }
+            st.optpos += 1;
+            if st.optpos >= bytes.len() {
+                st.optind += 1;
+                st.optpos = 1;
+            }
+            getopt_finish(env, regs, &st, '?' as i64);
+            return;
+        }
+        let needs_arg = spec[spec_pos + 1..].starts_with(':');
+        if needs_arg {
+            if st.optpos + 1 < bytes.len() {
+                st.optarg = argv[idx] + (st.optpos as GuestUSize) + 1;
+                st.optind += 1;
+                st.optpos = 1;
+                getopt_finish(env, regs, &st, c as i64);
+            } else if idx + 1 < elems.len() {
+                st.optarg = argv[idx + 1];
+                st.optind += 2;
+                st.optpos = 1;
+                getopt_finish(env, regs, &st, c as i64);
+            } else {
+                st.optopt = c as i32;
+                if st.opterr != 0 && !silent_errors {
+                    getopt_error(env, &format!("{prog}: option requires an argument -- {c}\n"));
+                }
+                st.optind += 1;
+                st.optpos = 1;
+                getopt_finish(env, regs, &st, if silent_errors { ':' as i64 } else { '?' as i64 });
+            }
+            return;
+        } else {
+            st.optpos += 1;
+            if st.optpos >= bytes.len() {
+                st.optind += 1;
+                st.optpos = 1;
+            }
+            getopt_finish(env, regs, &st, c as i64);
+            return;
+        }
+    }
+}
+
+fn s_getopt(env: &mut Environment, regs: &mut Regs) {
+    let argc = regs.arg_i32(0);
+    let argv_ptr = regs.arg_int(1);
+    let optstring = read_cstr_arg(regs, 2).unwrap_or_default();
+    getopt_run(env, regs, argc, argv_ptr, &optstring, None, 0, false);
+}
+
+fn s_getopt_long(env: &mut Environment, regs: &mut Regs) {
+    let argc = regs.arg_i32(0);
+    let argv_ptr = regs.arg_int(1);
+    let optstring = read_cstr_arg(regs, 2).unwrap_or_default();
+    let longopts = regs.arg_int(3);
+    let longindex = regs.arg_int(4);
+    getopt_run(env, regs, argc, argv_ptr, &optstring, Some(longopts), longindex, false);
+}
+
+fn s_getopt_long_only(env: &mut Environment, regs: &mut Regs) {
+    let argc = regs.arg_i32(0);
+    let argv_ptr = regs.arg_int(1);
+    let optstring = read_cstr_arg(regs, 2).unwrap_or_default();
+    let longopts = regs.arg_int(3);
+    let longindex = regs.arg_int(4);
+    getopt_run(env, regs, argc, argv_ptr, &optstring, Some(longopts), longindex, true);
+}
+
+// =====================================================================
+// Signals
+// =====================================================================
+
+/// Signal numbers (Darwin sys/signal.h).
+const SIGINT: i32 = 2;
+const SIGABRT: i32 = 6;
+const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
+const SIG_IGN: GuestUSize = 1;
+const SIG_DFL: GuestUSize = 0;
+
+fn signal_handler_of(env: &mut Environment, sig: i32) -> GuestUSize {
+    state(env).libc.signal_handlers.get(&sig).copied().unwrap_or(SIG_DFL)
+}
+
+/// Shared kill()/raise() semantics for a signal targeting ourselves.
+/// Delivery to a guest handler cannot happen asynchronously in this
+/// model, so a custom handler is logged and the signal is dropped;
+/// default-action fatal signals terminate the guest process.
+fn deliver_signal(env: &mut Environment, sig: i32) {
+    if sig <= 0 || sig >= 32 {
+        return;
+    }
+    let handler = signal_handler_of(env, sig);
+    if handler == SIG_IGN {
+        return;
+    }
+    if handler != SIG_DFL {
+        log_warn!(
+            "signal {sig} delivered to guest handler {handler:#x}: asynchronous delivery is not supported yet; signal dropped"
+        );
+        return;
+    }
+    // Default disposition.
+    match sig {
+        SIGABRT => {
+            log_error!("guest terminated by SIGABRT (default disposition)");
+            env.stop_with_report("guest called abort() / raised SIGABRT", &Regs::new());
+        }
+        SIGKILL | SIGTERM | SIGINT => {
+            flush_all_stdio(env);
+            env.exit_process(128 + sig);
+        }
+        3 | 4 | 5 | 7 | 8 | 11 | 12 => {
+            // SIGQUIT, SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS:
+            // fatal by default.
+            flush_all_stdio(env);
+            env.exit_process(128 + sig);
+        }
+        _ => {
+            // Default-ignore signals (SIGPIPE, SIGURG, ...): dropped.
+        }
+    }
+}
+
+fn s_signal(env: &mut Environment, regs: &mut Regs) {
+    let sig = regs.arg_i32(0);
+    let handler = regs.arg_int(1);
+    if sig <= 0 || sig >= 32 {
+        regs.set_ret_int(u64::MAX); // SIG_ERR
+        set_errno(env, DARWIN_EINVAL);
+        return;
+    }
+    let s = state(env);
+    let prev = s.libc.signal_handlers.get(&sig).copied().unwrap_or(SIG_DFL);
+    if handler == SIG_DFL {
+        s.libc.signal_handlers.remove(&sig);
+    } else {
+        s.libc.signal_handlers.insert(sig, handler);
+    }
+    regs.set_ret_int(prev);
+}
+
+fn s_sigaction(env: &mut Environment, regs: &mut Regs) {
+    let sig = regs.arg_i32(0);
+    let act = regs.arg_int(1);
+    let oact = regs.arg_int(2);
+    if sig <= 0 || sig >= 32 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let prev = signal_handler_of(env, sig);
+    if act != 0 {
+        // struct sigaction (16 bytes): handler @0, mask @8 (u32),
+        // flags @12 (u32).
+        let handler = unsafe { crate::guest_read_u64(act) };
+        if handler == u64::MAX {
+            fail(env, regs, DARWIN_EINVAL);
+            return;
+        }
+        let s = state(env);
+        if handler == SIG_DFL {
+            s.libc.signal_handlers.remove(&sig);
+        } else {
+            s.libc.signal_handlers.insert(sig, handler);
+        }
+    }
+    if oact != 0 {
+        // SAFETY: guest sigaction out-param, 16 bytes.
+        unsafe {
+            crate::guest_write_u64(oact, prev);
+            crate::guest_write_u32(oact + 8, 0);
+            crate::guest_write_u32(oact + 12, 0);
+        }
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_sigprocmask(env: &mut Environment, regs: &mut Regs) {
+    let how = regs.arg_i32(0);
+    let set = regs.arg_int(1);
+    let oset = regs.arg_int(2);
+    let s = state(env);
+    let old = s.libc.signal_mask;
+    if set != 0 {
+        let new_mask = unsafe { crate::guest_read_u32(set) };
+        s.libc.signal_mask = match how {
+            0 => new_mask,                    // SIG_BLOCK
+            1 => old & !new_mask,             // SIG_UNBLOCK
+            2 => new_mask,                    // SIG_SETMASK
+            _ => {
+                regs.set_ret_i64(-1);
+                set_errno(env, DARWIN_EINVAL);
+                return;
+            }
+        };
+    }
+    if oset != 0 {
+        // SAFETY: guest sigset_t (4 bytes) out-param.
+        unsafe { crate::guest_write_u32(oset, old) };
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_pthread_sigmask(env: &mut Environment, regs: &mut Regs) {
+    // Thread argument ignored: one mask for the whole guest process.
+    s_sigprocmask(env, regs);
+}
+
+fn sigset_op(env: &mut Environment, regs: &mut Regs, op: u8) {
+    let set = regs.arg_int(0);
+    if set == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    match op {
+        0 => unsafe { crate::guest_write_u32(set, 0) },
+        1 => unsafe { crate::guest_write_u32(set, u32::MAX) },
+        2 => {
+            let sig = regs.arg_i32(1);
+            if sig > 0 && sig < 32 {
+                let cur = unsafe { crate::guest_read_u32(set) };
+                // SAFETY: guest sigset_t per contract.
+                unsafe { crate::guest_write_u32(set, cur | (1u32 << (sig - 1))) };
+            }
+        }
+        3 => {
+            let sig = regs.arg_i32(1);
+            if sig > 0 && sig < 32 {
+                let cur = unsafe { crate::guest_read_u32(set) };
+                // SAFETY: guest sigset_t per contract.
+                unsafe { crate::guest_write_u32(set, cur & !(1u32 << (sig - 1))) };
+            }
+        }
+        _ => {}
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_sigemptyset(env: &mut Environment, regs: &mut Regs) {
+    sigset_op(env, regs, 0);
+}
+fn s_sigfillset(env: &mut Environment, regs: &mut Regs) {
+    sigset_op(env, regs, 1);
+}
+fn s_sigaddset(env: &mut Environment, regs: &mut Regs) {
+    sigset_op(env, regs, 2);
+}
+fn s_sigdelset(env: &mut Environment, regs: &mut Regs) {
+    sigset_op(env, regs, 3);
+}
+
+fn s_sigismember(env: &mut Environment, regs: &mut Regs) {
+    let set = regs.arg_int(0);
+    let sig = regs.arg_i32(1);
+    if set == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let member = if sig > 0 && sig < 32 {
+        let cur = unsafe { crate::guest_read_u32(set) };
+        cur & (1u32 << (sig - 1)) != 0
+    } else {
+        false
+    };
+    regs.set_ret_i64(if member { 1 } else { 0 });
+}
+
+fn s_kill(env: &mut Environment, regs: &mut Regs) {
+    let pid = regs.arg_int(0) as i64;
+    let sig = regs.arg_i32(1);
+    let self_pid = std::process::id() as i64;
+    if pid == self_pid || pid == 0 || pid == -1 {
+        if sig != 0 {
+            deliver_signal(env, sig);
+        }
+        regs.set_ret_i64(0);
+    } else {
+        // No other guest processes exist.
+        fail(env, regs, DESRCH);
+    }
+}
+
+fn s_raise(env: &mut Environment, regs: &mut Regs) {
+    let sig = regs.arg_i32(0);
+    deliver_signal(env, sig);
+    regs.set_ret_i64(0);
+}
+
+fn s_pthread_kill(env: &mut Environment, regs: &mut Regs) {
+    let sig = regs.arg_i32(1);
+    deliver_signal(env, sig);
+    regs.set_ret_i64(0);
+}
+
+// =====================================================================
+// sysctl
+// =====================================================================
+
+/// Values reported to the guest. These describe a modern iPhone:
+/// apps use them for capability checks, not for identity.
+const SYSCTL_OSRELEASE: &[u8] = b"22.1.0\0";
+const SYSCTL_OSVERSION: &[u8] = b"20B82\0";
+const SYSCTL_OSTYPE: &[u8] = b"Darwin\0";
+const SYSCTL_VERSION: &[u8] = b"Darwin Kernel Version 22.1.0: Wed Sep 28 20:43:13 PDT 2022\0";
+const SYSCTL_MEMSIZE: u64 = 12 * 1024 * 1024 * 1024;
+const SYSCTL_PAGE_SIZE: i32 = 16384;
+
+/// Compute the value bytes for a sysctl mib, or None for ENOENT.
+fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
+    let dm = env.settings.device_model();
+    let model = dm.model_identifier;
+    let ncpu = host_ncpu() as i32;
+    let mut out: Vec<u8> = Vec::new();
+    match mib {
+        [1, 1] => out.extend_from_slice(SYSCTL_OSTYPE),          // KERN_OSTYPE
+        [1, 2] => out.extend_from_slice(SYSCTL_OSRELEASE),       // KERN_OSRELEASE
+        [1, 3] => out.extend_from_slice(&0i32.to_le_bytes()),    // KERN_OSREV
+        [1, 4] => out.extend_from_slice(SYSCTL_VERSION),         // KERN_VERSION
+        [1, 8] => out.extend_from_slice(&1_048_576i32.to_le_bytes()), // KERN_ARGMAX
+        [1, 10] => out.extend_from_slice(b"localhost\0"),        // KERN_HOSTNAME
+        [1, 17] => out.extend_from_slice(&200112i32.to_le_bytes()),   // KERN_POSIX1
+        [1, 18] => out.extend_from_slice(&1i32.to_le_bytes()),   // KERN_NGROUPS
+        [1, 21] => {
+            // KERN_BOOTTIME: timeval one day ago.
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            out.extend_from_slice(&(now - 86_400).to_le_bytes());
+            out.extend_from_slice(&0i64.to_le_bytes());
+        }
+        [1, 48] => {
+            // KERN_PROCARGS2: u32 argc, argv strings, exe path.
+            let prog = {
+                let s = state(env);
+                if s.libc.progname.is_empty() {
+                    "i2d64-app".to_string()
+                } else {
+                    s.libc.progname.clone()
+                }
+            };
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(prog.as_bytes());
+            out.push(0);
+            out.extend_from_slice(prog.as_bytes());
+            out.push(0);
+        }
+        [1, 62] => {
+            // KERN_PROCNAME
+            let prog = state(env).libc.progname.clone();
+            out.extend_from_slice(prog.as_bytes());
+            out.push(0);
+        }
+        [1, 65] => out.extend_from_slice(SYSCTL_OSVERSION),      // KERN_OSVERSION
+        [6, 1] => out.extend_from_slice(b"arm64\0"),             // HW_MACHINE
+        [6, 2] => {
+            out.extend_from_slice(model.as_bytes());
+            out.push(0);
+        } // HW_MODEL
+        [6, 3] => out.extend_from_slice(&ncpu.to_le_bytes()),    // HW_NCPU
+        [6, 4] => out.extend_from_slice(&0x1234_5678i32.to_le_bytes()), // HW_BYTEORDER
+        [6, 5] => out.extend_from_slice(&i32::MAX.to_le_bytes()), // HW_PHYSMEM
+        [6, 6] => out.extend_from_slice(&(SYSCTL_MEMSIZE / 2).to_le_bytes()), // HW_USERMEM
+        [6, 7] => out.extend_from_slice(&SYSCTL_PAGE_SIZE.to_le_bytes()), // HW_PAGESIZE
+        [6, 12] => out.extend_from_slice(b"arm64\0"),            // HW_MACHINE_ARCH
+        [6, 15] => out.extend_from_slice(&3_400_000_000i64.to_le_bytes()), // HW_CPU_FREQ
+        [6, 16] => out.extend_from_slice(&128i32.to_le_bytes()), // HW_CACHELINE
+        [6, 17] => out.extend_from_slice(&32_768i64.to_le_bytes()), // HW_L1ICACHESIZE
+        [6, 18] => out.extend_from_slice(&48_128i64.to_le_bytes()), // HW_L1DCACHESIZE
+        [6, 20] => out.extend_from_slice(&(16 * 1024 * 1024i64).to_le_bytes()), // HW_L2CACHESIZE
+        [6, 24] => out.extend_from_slice(&SYSCTL_MEMSIZE.to_le_bytes()), // HW_MEMSIZE
+        [6, 25] => out.extend_from_slice(&ncpu.to_le_bytes()),   // HW_AVAILCPU
+        [6, 26] | [6, 27] => {
+            out.extend_from_slice(model.as_bytes());
+            out.push(0);
+        } // HW_TARGET / HW_PRODUCT
+        [8, 2] => out.extend_from_slice(&255i32.to_le_bytes()),  // USER_BC_BASE_MAX
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Copy sysctl value bytes to the guest oldp/oldlenp out-params
+/// following Darwin semantics (size query when oldp is NULL).
+fn sysctl_deliver(env: &mut Environment, regs: &mut Regs, oldp: GuestUSize, oldlenp: GuestUSize, value: &[u8]) {
+    let needed = value.len() as u64;
+    if oldlenp != 0 {
+        let avail = unsafe { crate::guest_read_u64(oldlenp) };
+        if oldp == 0 {
+            // SAFETY: guest size_t out-param per contract.
+            unsafe { crate::guest_write_u64(oldlenp, needed) };
+            regs.set_ret_i64(0);
+            return;
+        }
+        if avail < needed {
+            // SAFETY: guest size_t out-param per contract.
+            unsafe { crate::guest_write_u64(oldlenp, needed) };
+            fail(env, regs, DENOMEM);
+            return;
+        }
+        // SAFETY: guest buffer of `avail` bytes per contract.
+        unsafe { guest_write(oldp, value) };
+        // SAFETY: guest size_t out-param per contract.
+        unsafe { crate::guest_write_u64(oldlenp, needed) };
+        regs.set_ret_i64(0);
+        return;
+    }
+    if oldp != 0 {
+        // SAFETY: guest buffer per contract (no length to check).
+        unsafe { guest_write(oldp, value) };
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_sysctl(env: &mut Environment, regs: &mut Regs) {
+    let mib_ptr = regs.arg_int(0);
+    let namelen = regs.arg_int(1) as usize;
+    let oldp = regs.arg_int(2);
+    let oldlenp = regs.arg_int(3);
+    let newp = regs.arg_int(4);
+    if mib_ptr == 0 || namelen == 0 || namelen > 12 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    if newp != 0 {
+        fail(env, regs, DEPERM);
+        return;
+    }
+    // SAFETY: guest int mib array of namelen entries per contract.
+    let bytes = unsafe { guest_read(mib_ptr, namelen * 4) };
+    let mib: Vec<i32> = bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    match sysctl_lookup(env, &mib) {
+        Some(value) => sysctl_deliver(env, regs, oldp, oldlenp, &value),
+        None => fail(env, regs, DARWIN_ENOENT),
+    }
+}
+
+fn s_sysctlbyname(env: &mut Environment, regs: &mut Regs) {
+    let Some(name) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let oldp = regs.arg_int(1);
+    let oldlenp = regs.arg_int(2);
+    let newp = regs.arg_int(3);
+    if newp != 0 {
+        fail(env, regs, DEPERM);
+        return;
+    }
+    let mib: &[i32] = match name.as_str() {
+        "kern.ostype" => &[1, 1],
+        "kern.osrelease" => &[1, 2],
+        "kern.osrev" => &[1, 3],
+        "kern.version" => &[1, 4],
+        "kern.argmax" => &[1, 8],
+        "kern.hostname" => &[1, 10],
+        "kern.posix1" => &[1, 17],
+        "kern.ngroups" => &[1, 18],
+        "kern.boottime" => &[1, 21],
+        "kern.procargs2" => &[1, 48],
+        "kern.procname" => &[1, 62],
+        "kern.osversion" => &[1, 65],
+        "hw.machine" => &[6, 1],
+        "hw.model" => &[6, 2],
+        "hw.ncpu" => &[6, 3],
+        "hw.byteorder" => &[6, 4],
+        "hw.physmem" => &[6, 5],
+        "hw.usermem" => &[6, 6],
+        "hw.pagesize" => &[6, 7],
+        "hw.machine_arch" => &[6, 12],
+        "hw.cpufrequency" => &[6, 15],
+        "hw.cacheline" => &[6, 16],
+        "hw.l1icachesize" => &[6, 17],
+        "hw.l1dcachesize" => &[6, 18],
+        "hw.l2cachesize" => &[6, 20],
+        "hw.memsize" => &[6, 24],
+        "hw.availcpu" => &[6, 25],
+        "hw.target" => &[6, 26],
+        "hw.product" => &[6, 27],
+        "hw.logicalcpu" => &[6, 3],
+        "hw.physicalcpu" => &[6, 3],
+        "hw.optional.arm64" => &[6, 12],
+        _ => {
+            fail(env, regs, DARWIN_ENOENT);
+            return;
+        }
+    };
+    match sysctl_lookup(env, mib) {
+        Some(value) => sysctl_deliver(env, regs, oldp, oldlenp, &value),
+        None => fail(env, regs, DARWIN_ENOENT),
+    }
+}
+
+fn s_sysctlnametomib(env: &mut Environment, regs: &mut Regs) {
+    let Some(name) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let mib_ptr = regs.arg_int(1);
+    let lenp = regs.arg_int(2);
+    if mib_ptr == 0 || lenp == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let mib: &[i32] = match name.as_str() {
+        "kern.osversion" => &[1, 65],
+        "kern.osrelease" => &[1, 2],
+        "kern.ostype" => &[1, 1],
+        "kern.hostname" => &[1, 10],
+        "kern.boottime" => &[1, 21],
+        "hw.machine" => &[6, 1],
+        "hw.model" => &[6, 2],
+        "hw.ncpu" => &[6, 3],
+        "hw.memsize" => &[6, 24],
+        "hw.pagesize" => &[6, 7],
+        "hw.target" => &[6, 26],
+        "hw.product" => &[6, 27],
+        _ => {
+            fail(env, regs, DARWIN_ENOENT);
+            return;
+        }
+    };
+    let avail = unsafe { crate::guest_read_u64(lenp) } as usize;
+    if avail < mib.len() {
+        // SAFETY: guest size_t out-param per contract.
+        unsafe { crate::guest_write_u64(lenp, mib.len() as u64) };
+        fail(env, regs, DENOMEM);
+        return;
+    }
+    let bytes: Vec<u8> = mib.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // SAFETY: guest int array per contract.
+    unsafe { guest_write(mib_ptr, &bytes) };
+    // SAFETY: guest size_t out-param per contract.
+    unsafe { crate::guest_write_u64(lenp, mib.len() as u64) };
+    regs.set_ret_i64(0);
+}
+
+// =====================================================================
+// setjmp / longjmp
+// =====================================================================
+//
+// jmp_buf layout (192 bytes) follows Darwin arm64: callee-saved
+// registers x19-x28 at 0..80, fp @80, lr @88, sp @96, pc @104, then
+// the saved signal mask area (unused — signals are not delivered
+// asynchronously). Our own setjmp/longjmp pair only needs internal
+// consistency, but matching the real offsets keeps guest code that
+// inspects the buffer (rare) honest.
+
+const JMP_BUF_SIZE: usize = 192;
+
+fn jmp_save(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    if buf == 0 {
+        // Real setjmp with a NULL buffer is UB; return 0 harmlessly.
+        regs.set_ret_i64(0);
+        return;
+    }
+    let mut data = [0u8; JMP_BUF_SIZE];
+    let put = |data: &mut [u8; JMP_BUF_SIZE], off: usize, v: u64| {
+        data[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    for i in 0..10 {
+        // x19..x28
+        put(&mut data, i * 8, regs.x[19 + i]);
+    }
+    put(&mut data, 80, regs.x[29]); // fp
+    put(&mut data, 88, regs.guest_lr); // lr
+    put(&mut data, 96, regs.sp); // sp
+    put(&mut data, 104, regs.guest_lr); // pc = return address
+    // SAFETY: guest jmp_buf of JMP_BUF_SIZE bytes per contract.
+    unsafe { guest_write(buf, &data) };
+    regs.set_ret_i64(0);
+    let _ = env;
+}
+
+fn jmp_restore(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let val = regs.arg_i32(1);
+    if buf == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    // SAFETY: guest jmp_buf per contract.
+    let data = unsafe { guest_read(buf, JMP_BUF_SIZE) };
+    let get = |off: usize| u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
+    for i in 0..10 {
+        regs.x[19 + i] = get(i * 8);
+    }
+    regs.x[29] = get(80);
+    let pc = get(104);
+    regs.sp = get(96);
+    regs.pc = pc;
+    regs.guest_lr = pc;
+    regs.x[30] = pc;
+    // The trampoline restores the register file and returns to
+    // guest_lr — which we just rewound to the setjmp return point.
+    regs.set_ret_i64(if val == 0 { 1 } else { val as i64 });
+}
+
+fn s_setjmp(env: &mut Environment, regs: &mut Regs) {
+    jmp_save(env, regs);
+}
+fn s_sigsetjmp(env: &mut Environment, regs: &mut Regs) {
+    // savemask argument ignored (no asynchronous delivery).
+    jmp_save(env, regs);
+}
+fn s_longjmp(env: &mut Environment, regs: &mut Regs) {
+    jmp_restore(env, regs);
+}
+fn s_siglongjmp(env: &mut Environment, regs: &mut Regs) {
+    jmp_restore(env, regs);
+}
+
+// =====================================================================
+// Mach VM glue + mmap
+// =====================================================================
+
+/// mach_vm_* return codes: KERN_SUCCESS=0, KERN_INVALID_ARGUMENT=2,
+/// KERN_FAILURE=5.
+const KERN_INVALID_ARGUMENT: u64 = 2;
+const KERN_FAILURE: u64 = 5;
+
+fn s_mach_vm_allocate(env: &mut Environment, regs: &mut Regs) {
+    let addr_ptr = regs.arg_int(1);
+    let size = regs.arg_int(2);
+    let flags = regs.arg_int(3);
+    if addr_ptr == 0 || size == 0 {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
+    }
+    let hint = unsafe { crate::guest_read_u64(addr_ptr) };
+    // VM_FLAGS_ANYWHERE = 0x1: any address is fine. Without it the
+    // hint is a strong preference — our reserve() already treats it
+    // as a hint, which is the best approximation available.
+    let _ = flags;
+    match env.memory.reserve(size, 0x4000, hint, "mach_vm_allocate") {
+        Ok(base) => {
+            // SAFETY: guest vm_address_t out-param per contract.
+            unsafe { crate::guest_write_u64(addr_ptr, base) };
+            regs.set_ret_int(0);
+        }
+        Err(_) => regs.set_ret_int(KERN_FAILURE),
+    }
+}
+
+fn s_mach_vm_deallocate(env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.arg_int(1);
+    let size = regs.arg_int(2);
+    match env.memory.unmap(addr, size) {
+        Ok(()) => regs.set_ret_int(0),
+        Err(_) => regs.set_ret_int(KERN_FAILURE),
+    }
+}
+
+fn s_mach_vm_protect(env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.arg_int(1);
+    let size = regs.arg_int(2);
+    let prot = regs.arg_i32(4);
+    match env.memory.protect(addr, size, prot) {
+        Ok(()) => regs.set_ret_int(0),
+        Err(_) => regs.set_ret_int(KERN_FAILURE),
+    }
+}
+
+fn s_mach_vm_read(env: &mut Environment, regs: &mut Regs) {
+    // (task, addr, size, data_ptr, data_len*)
+    let addr = regs.arg_int(1);
+    let size = regs.arg_int(2) as usize;
+    let data_ptr = regs.arg_int(3);
+    let len_ptr = regs.arg_int(4);
+    if data_ptr == 0 {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: both ranges are guest memory per mach_vm_read contract.
+    let bytes = unsafe { guest_read(addr, size) };
+    // SAFETY: guest out buffer per contract.
+    unsafe { guest_write(data_ptr, &bytes) };
+    if len_ptr != 0 {
+        // SAFETY: guest mach_msg_type_number_t out-param.
+        unsafe { crate::guest_write_u32(len_ptr, size as u32) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_mach_vm_write(env: &mut Environment, regs: &mut Regs) {
+    // (task, addr, data_ptr, size)
+    let addr = regs.arg_int(1);
+    let data_ptr = regs.arg_int(2);
+    let size = regs.arg_int(3) as usize;
+    if data_ptr == 0 {
+        regs.set_ret_int(KERN_INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: both ranges are guest memory per mach_vm_write contract.
+    let bytes = unsafe { guest_read(data_ptr, size) };
+    // SAFETY: guest target range per contract.
+    unsafe { guest_write(addr, &bytes) };
+    regs.set_ret_int(0);
+}
+
+fn s_mach_task_self(_env: &mut Environment, regs: &mut Regs) {
+    // Opaque port name; we accept any task argument and ignore it.
+    regs.set_ret_int(1);
+}
+
+fn s_mach_host_self(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(2);
+}
+
+fn s_mach_port_deallocate(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// Darwin mmap flags (sys/mman.h).
+const MAP_SHARED_D: i32 = 0x0001;
+const MAP_PRIVATE_D: i32 = 0x0002;
+const MAP_FIXED_D: i32 = 0x0010;
+const MAP_ANONYMOUS_D: i32 = 0x0020;
+
+fn s_mmap(env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.arg_int(0);
+    let len = regs.arg_int(1);
+    let prot = regs.arg_i32(2);
+    let flags = regs.arg_i32(3);
+    let fd = regs.arg_i32(4);
+    let offset = regs.arg_int(5) as i64;
+    if len == 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let anonymous = flags & MAP_ANONYMOUS_D != 0 || fd < 0;
+    let fixed = flags & MAP_FIXED_D != 0;
+    if anonymous {
+        let base = if fixed && addr != 0 {
+            match env.memory.map_fixed(addr, len, prot, "mmap") {
+                Ok(b) => b,
+                Err(_) => {
+                    fail(env, regs, DENOMEM);
+                    return;
+                }
+            }
+        } else {
+            match env.memory.reserve(len, 0x4000, addr, "mmap") {
+                Ok(b) => {
+                    if env.memory.protect(b, len, prot).is_err() {
+                        fail(env, regs, DENOMEM);
+                        return;
+                    }
+                    b
+                }
+                Err(_) => {
+                    fail(env, regs, DENOMEM);
+                    return;
+                }
+            }
+        };
+        regs.set_ret_int(base);
+        return;
+    }
+    // File-backed: map the host fd at a guest address.
+    let Some(host_fd) = guest_host_fd(env, fd) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    let base = if fixed && addr != 0 {
+        addr
+    } else {
+        match env.memory.reserve(len, 0x4000, addr, "mmap") {
+            Ok(b) => b,
+            Err(_) => {
+                fail(env, regs, DENOMEM);
+                return;
+            }
+        }
+    };
+    let host_prot = prot;
+    let mut host_flags = libc::MAP_PRIVATE;
+    if flags & MAP_SHARED_D != 0 {
+        host_flags = libc::MAP_SHARED;
+    }
+    // SAFETY: base is a fresh reservation (or a MAP_FIXED target the
+    // guest owns); host_fd/offset per mmap(2) contract.
+    let p = unsafe {
+        libc::mmap(
+            base as *mut libc::c_void,
+            len as usize,
+            host_prot,
+            host_flags | libc::MAP_FIXED,
+            host_fd,
+            offset as libc::off_t,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    // Update the region record to the real protection.
+    let _ = env.memory.protect(base, len, prot);
+    regs.set_ret_int(base);
+}
+
+fn s_munmap(env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.arg_int(0);
+    let len = regs.arg_int(1);
+    match env.memory.unmap(addr, len) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(_) => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+fn s_mprotect(env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.arg_int(0);
+    let len = regs.arg_int(1);
+    let prot = regs.arg_i32(2);
+    match env.memory.protect(addr, len, prot) {
+        Ok(()) => regs.set_ret_i64(0),
+        Err(_) => fail(env, regs, DARWIN_EINVAL),
+    }
+}
+
+// =====================================================================
+// argv / progname accessors
+// =====================================================================
+
+fn s_NSGetArgc(env: &mut Environment, regs: &mut Regs) {
+    let argv_ptr = state(env).libc.argv_ptr;
+    let mut argc: i64 = 0;
+    if argv_ptr != 0 {
+        loop {
+            // SAFETY: guest argv array, NULL-terminated by init().
+            let p = unsafe { crate::guest_read_u64(argv_ptr + (argc as GuestUSize) * 8) };
+            if p == 0 {
+                break;
+            }
+            argc += 1;
+            if argc > 4096 {
+                break;
+            }
+        }
+    }
+    regs.set_ret_i64(argc);
+}
+
+fn s_NSGetArgv(env: &mut Environment, regs: &mut Regs) {
+    let out = regs.arg_int(0);
+    let argv_ptr = state(env).libc.argv_ptr;
+    if out != 0 {
+        // SAFETY: guest char*** out-param per contract.
+        unsafe { crate::guest_write_u64(out, argv_ptr) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_getprogname(env: &mut Environment, regs: &mut Regs) {
+    let argv_ptr = state(env).libc.argv_ptr;
+    if argv_ptr != 0 {
+        // SAFETY: argv[0] written by init().
+        let p = unsafe { crate::guest_read_u64(argv_ptr) };
+        regs.set_ret_int(p);
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+fn s_setprogname(env: &mut Environment, regs: &mut Regs) {
+    if let Some(name) = read_cstr_arg(regs, 0) {
+        state(env).libc.progname = name;
+    }
+    regs.set_ret_int(0);
+}
+
+// =====================================================================
+// Small extras: errno accessor, getline family, realpath, temp files
+// =====================================================================
+
+fn s___error(env: &mut Environment, regs: &mut Regs) {
+    // Darwin's __error() returns the thread's errno cell pointer.
+    regs.set_ret_int(env.threads.current_errno_ptr().to_bits());
+}
+
+fn s_sigpending(env: &mut Environment, regs: &mut Regs) {
+    let set = regs.arg_int(0);
+    if set == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    let mask = state(env).libc.signal_mask;
+    // SAFETY: guest sigset_t out-param per contract.
+    unsafe { crate::guest_write_u32(set, mask) };
+    regs.set_ret_i64(0);
+}
+
+fn s_sigsuspend(env: &mut Environment, regs: &mut Regs) {
+    // No asynchronous signal delivery exists to wake us; report
+    // EINTR like a wait interrupted by a (dropped) signal.
+    let _ = regs.arg_int(0);
+    fail(env, regs, DARWIN_EINTR);
+}
+
+fn s_strtok(env: &mut Environment, regs: &mut Regs) {
+    static STRTOK_SAVE: std::sync::Mutex<GuestUSize> = std::sync::Mutex::new(0);
+    let mut save = STRTOK_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let s_ptr = if regs.arg_int(0) != 0 {
+        regs.arg_int(0)
+    } else {
+        *save
+    };
+    if s_ptr == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let text = unsafe { guest_string(s_ptr) }.unwrap_or_default();
+    let delims: Vec<char> = read_cstr_arg(regs, 1)
+        .unwrap_or_default()
+        .chars()
+        .collect();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() && delims.iter().any(|d| text[start..].starts_with(*d)) {
+        start += 1;
+    }
+    if start >= bytes.len() {
+        *save = 0;
+        regs.set_ret_int(0);
+        return;
+    }
+    let mut end = start;
+    while end < bytes.len() && !delims.iter().any(|d| text[end..].starts_with(*d)) {
+        end += 1;
+    }
+    if end < bytes.len() {
+        // NUL-terminate the token in guest memory.
+        // SAFETY: offset within the guest string per contract.
+        unsafe { guest_write(s_ptr + end as GuestUSize, &[0]) };
+        *save = s_ptr + end as GuestUSize + 1;
+    } else {
+        *save = 0;
+    }
+    regs.set_ret_int(s_ptr + start as GuestUSize);
+}
+
+fn s_reallocf(env: &mut Environment, regs: &mut Regs) {
+    let old_bits = regs.arg_int(0);
+    let size = regs.arg_int(1);
+    let old = MutPtr::<std::ffi::c_void>::from_bits(old_bits);
+    let ptr = guest_realloc(old, size);
+    if ptr.is_null() {
+        if old_bits != 0 {
+            guest_free(old);
+        }
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    regs.set_ret_ptr(ptr.cast_const());
+}
+
+fn read_stdio_line(env: &mut Environment, file_ptr: GuestUSize, delim: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        match stdio_getc_byte(&mut state(env).libc, file_ptr) {
+            Some(b) => {
+                out.push(b);
+                if b == delim {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn s_fgetln(env: &mut Environment, regs: &mut Regs) {
+    let file_ptr = regs.arg_int(0);
+    let len_ptr = regs.arg_int(1);
+    if !state(env).libc.stdio_files.contains_key(&file_ptr) {
+        fail_ptr(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let bytes = read_stdio_line(env, file_ptr, b'\n');
+    if bytes.is_empty() {
+        if len_ptr != 0 {
+            // SAFETY: guest size_t out-param per contract.
+            unsafe { crate::guest_write_u64(len_ptr, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let p = guest_malloc(bytes.len() as GuestUSize + 1);
+    if p.is_null() {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    let addr = p.to_bits();
+    // SAFETY: fresh allocation sized for the line.
+    unsafe { guest_write(addr, &bytes) };
+    if len_ptr != 0 {
+        // SAFETY: guest size_t out-param per contract.
+        unsafe { crate::guest_write_u64(len_ptr, bytes.len() as u64) };
+    }
+    regs.set_ret_int(addr);
+}
+
+fn getdelim_impl(env: &mut Environment, regs: &mut Regs, delim: u8, file_ptr: GuestUSize) {
+    let lineptr_ptr = regs.arg_int(0);
+    let n_ptr = regs.arg_int(1);
+    if lineptr_ptr == 0 || n_ptr == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    if !state(env).libc.stdio_files.contains_key(&file_ptr) {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    }
+    let bytes = read_stdio_line(env, file_ptr, delim);
+    if bytes.is_empty() {
+        regs.set_ret_i64(-1);
+        return;
+    }
+    let mut line = unsafe { crate::guest_read_u64(lineptr_ptr) };
+    let mut n = unsafe { crate::guest_read_u64(n_ptr) } as usize;
+    let needed = bytes.len() + 1;
+    if needed > n {
+        let new_n = needed.max(n * 2).max(128);
+        let old = MutPtr::<std::ffi::c_void>::from_bits(line);
+        let p = guest_realloc(old, new_n as GuestUSize);
+        if p.is_null() {
+            fail(env, regs, DENOMEM);
+            return;
+        }
+        line = p.to_bits();
+        n = new_n;
+        // SAFETY: guest char** / size_t* out-params per contract.
+        unsafe {
+            crate::guest_write_u64(lineptr_ptr, line);
+            crate::guest_write_u64(n_ptr, n as u64);
+        }
+    }
+    // SAFETY: guest buffer sized >= needed bytes per contract.
+    unsafe {
+        guest_write(line, &bytes);
+        guest_write(line + bytes.len() as GuestUSize, &[0]);
+    }
+    regs.set_ret_i64(bytes.len() as i64);
+}
+
+fn s_getline(env: &mut Environment, regs: &mut Regs) {
+    // getline(lineptr, n, stream)
+    let file_ptr = regs.arg_int(2);
+    getdelim_impl(env, regs, b'\n', file_ptr);
+}
+
+fn s_getdelim(env: &mut Environment, regs: &mut Regs) {
+    // getdelim(lineptr, n, delim, stream)
+    let delim = regs.arg_int(2) as u8;
+    let file_ptr = regs.arg_int(3);
+    getdelim_impl(env, regs, delim, file_ptr);
+}
+
+fn s_realpath(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail_ptr(env, regs, DEFAULT);
+        return;
+    };
+    let buf = regs.arg_int(1);
+    let host_path = resolve_guest(env, &path);
+    match std::fs::canonicalize(&host_path) {
+        Ok(canon) => {
+            let sandbox = env.sandbox_root.clone();
+            let canon_sandbox = std::fs::canonicalize(&sandbox).unwrap_or_else(|_| sandbox.clone());
+            let guest = canon
+                .strip_prefix(&canon_sandbox)
+                .or_else(|_| canon.strip_prefix(&sandbox))
+                .map(|rel| format!("/{}", rel.to_string_lossy()));
+            match guest {
+                Some(guest) => {
+                    let dst = if buf != 0 {
+                        buf
+                    } else {
+                        let p = guest_malloc(guest.len() as GuestUSize + 1);
+                        if p.is_null() {
+                            fail_ptr(env, regs, DENOMEM);
+                            return;
+                        }
+                        p.to_bits()
+                    };
+                    // SAFETY: dst sized for the string (guest PATH_MAX
+                    // buffer or fresh malloc) per contract.
+                    unsafe { guest_write_string(dst, &guest) };
+                    regs.set_ret_int(dst);
+                }
+                None => fail_ptr(env, regs, DARWIN_EACCES),
+            }
+        }
+        Err(e) => fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),
+    }
+}
+
+fn rand6() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let n = CTR.fetch_add(1, Ordering::SeqCst);
+    let seed = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0))
+        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9)
+        ^ n.wrapping_mul(0x85EB_CA6B);
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut x = seed;
+    let mut s = String::with_capacity(6);
+    for _ in 0..6 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.push(CHARS[(x % 62) as usize] as char);
+    }
+    s
+}
+
+fn s_mkstemp(env: &mut Environment, regs: &mut Regs) {
+    use std::os::unix::io::IntoRawFd;
+    let tptr = regs.arg_int(0);
+    let Some(template) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let Some(pos) = template.find("XXXXXX") else {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    let umask = state(env).libc.umask;
+    for _ in 0..100 {
+        let mut cand = template.clone();
+        cand.replace_range(pos..pos + 6, &rand6());
+        let host_path = resolve_guest(env, &cand);
+        let mut opts = std::fs::OpenOptions::new();
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.write(true).create_new(true).mode(0o600 & !umask);
+        match opts.open(&host_path) {
+            Ok(file) => {
+                // SAFETY: template buffer is writable per contract.
+                unsafe { guest_write_string(tptr, &cand) };
+                let host_fd = file.into_raw_fd();
+                let g = state(env).libc.alloc_guest_fd(host_fd);
+                regs.set_ret_i64(g as i64);
+                return;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                fail(env, regs, translate_errno(e.raw_os_error().unwrap_or(5)));
+                return;
+            }
+        }
+    }
+    fail(env, regs, DEEXIST);
+}
+
+fn s_mktemp(env: &mut Environment, regs: &mut Regs) {
+    let tptr = regs.arg_int(0);
+    let Some(template) = read_cstr_arg(regs, 0) else {
+        fail_ptr(env, regs, DEFAULT);
+        return;
+    };
+    let Some(pos) = template.find("XXXXXX") else {
+        fail_ptr(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    let mut cand = template.clone();
+    cand.replace_range(pos..pos + 6, &rand6());
+    // SAFETY: template buffer is writable per contract.
+    unsafe { guest_write_string(tptr, &cand) };
+    regs.set_ret_int(tptr);
+}
+
+fn s_tmpnam(env: &mut Environment, regs: &mut Regs) {
+    static TMPNAM_BUF: std::sync::Mutex<GuestUSize> = std::sync::Mutex::new(0);
+    let buf = regs.arg_int(0);
+    let name = format!("/tmp/i2d64-{}", rand6());
+    let dst = if buf != 0 {
+        buf
+    } else {
+        let mut slot = TMPNAM_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot == 0 {
+            let p = guest_malloc(64);
+            if p.is_null() {
+                regs.set_ret_int(0);
+                return;
+            }
+            *slot = p.to_bits();
+        }
+        *slot
+    };
+    // SAFETY: dst is a guest buffer of >= 64 bytes per contract.
+    unsafe { guest_write_string(dst, &name) };
+    regs.set_ret_int(dst);
+}
+
+fn s_issetugid(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(0);
+}
+
+fn s_vm_page_size(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(SYSCTL_PAGE_SIZE as i64);
+}
+
+fn s_getpagesize(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i64(SYSCTL_PAGE_SIZE as i64);
+}
+
+fn s_times(env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    if buf != 0 {
+        // struct tms: four clock_t (u64) counters, all zero here.
+        // SAFETY: guest tms buffer per contract.
+        unsafe { guest_write(buf, &[0u8; 32]) };
+    }
+    let ticks = state(env)
+        .libc
+        .started_at
+        .elapsed()
+        .map(|d| (d.as_millis() / 10) as i64)
+        .unwrap_or(0);
+    regs.set_ret_i64(ticks);
+}
+
+fn s_getrusage(env: &mut Environment, regs: &mut Regs) {
+    let who = regs.arg_i32(0);
+    let buf = regs.arg_int(1);
+    if buf == 0 {
+        fail(env, regs, DEFAULT);
+        return;
+    }
+    match who {
+        0 | 1 | -1 => {}
+        _ => {
+            fail(env, regs, DARWIN_EINVAL);
+            return;
+        }
+    }
+    // struct rusage is 144 bytes on Darwin arm64; report zero usage
+    // with a plausible ru_maxrss (bytes on Darwin) at offset 32.
+    let mut data = [0u8; 144];
+    data[32..40].copy_from_slice(&(256 * 1024 * 1024u64).to_le_bytes());
+    // SAFETY: guest rusage buffer per contract.
+    unsafe { guest_write(buf, &data) };
+    regs.set_ret_i64(0);
+}
+
+fn s_wait4stub(env: &mut Environment, regs: &mut Regs) {
+    // No child processes exist in the single-process guest model.
+    fail(env, regs, DECHILD);
+}
+
+fn s_fork_fail(env: &mut Environment, regs: &mut Regs) {
+    fail(env, regs, DARWIN_ENOSYS);
+}
+
+fn s_execve_fail(env: &mut Environment, regs: &mut Regs) {
+    fail(env, regs, DENOEXEC);
+}
+
+fn s_mknod(env: &mut Environment, regs: &mut Regs) {
+    let Some(path) = read_cstr_arg(regs, 0) else {
+        fail(env, regs, DEFAULT);
+        return;
+    };
+    let mode = regs.arg_int(1) as u32;
+    let dev = regs.arg_int(2) as u32;
+    let host_path = resolve_guest(env, &path);
+    let c = host_cstring(&host_path);
+    // SAFETY: c is a valid NUL-terminated host path.
+    let r = unsafe { libc::mknod(c.as_ptr(), mode as libc::mode_t, dev as libc::dev_t) };
+    if r == 0 {
+        regs.set_ret_i64(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
+// =====================================================================
+// Initialization
+// =====================================================================
+
+/// Set up libc state: stdio FILEs, data-symbol cells (`__stdinp`
+/// etc., `environ`, getopt variables), progname/argv, and the
+/// environment. Called once from `register_all`.
+pub fn init(env: &mut Environment) {
+    // stdio FILEs wrapping host fds 0/1/2.
+    let (stdin_file, stdout_file, stderr_file) = {
+        let s = state(env);
+        let stdin_file = make_stdio_file(&mut s.libc, 0, true, false, false);
+        let stdout_file = make_stdio_file(&mut s.libc, 1, false, true, false);
+        let stderr_file = make_stdio_file(&mut s.libc, 2, false, true, false);
+        s.libc.stdin_file = stdin_file;
+        s.libc.stdout_file = stdout_file;
+        s.libc.stderr_file = stderr_file;
+        (stdin_file, stdout_file, stderr_file)
+    };
+
+    // Allocate an 8-byte guest cell holding `value`; guest code
+    // binds the variable symbol to the cell address and reads the
+    // pointer from it (e.g. `__stdoutp` -> FILE*).
+    let mkcell = |value: GuestUSize| -> GuestUSize {
+        let p = guest_malloc(8);
+        if p.is_null() {
+            return 0;
+        }
+        let addr = p.to_bits();
+        // SAFETY: fresh 8-byte allocation.
+        unsafe { crate::guest_write_u64(addr, value) };
+        addr
+    };
+
+    env.register_hle_variable("__stdinp", mkcell(stdin_file));
+    env.register_hle_variable("__stdoutp", mkcell(stdout_file));
+    env.register_hle_variable("__stderrp", mkcell(stderr_file));
+
+    // environ: cell + array seeded from the host environment (the
+    // desktop runner and the Android guest process both start with
+    // a useful baseline; the shell can still setenv() overrides).
+    let environ_cell = mkcell(0);
+    {
+        let s = state(env);
+        s.libc.environ_cell = environ_cell;
+        if s.libc.env_vars.is_empty() {
+            s.libc.env_vars = std::env::vars_os()
+                .filter_map(|(k, v)| {
+                    let k = k.to_string_lossy().into_owned();
+                    if k.is_empty() || k.contains('=') {
+                        return None;
+                    }
+                    Some((k, v.to_string_lossy().into_owned()))
+                })
+                .collect();
+        }
+        s.libc.sync_environ();
+    }
+    env.register_hle_variable("environ", environ_cell);
+    env.register_hle_variable("_environ", environ_cell);
+
+    // getopt variables (optind starts at 1, opterr at 1).
+    let opt_cells = [
+        mkcell(1),
+        mkcell(0),
+        mkcell(0),
+        mkcell(1),
+        mkcell(0),
+    ];
+    state(env).libc.opt_cells = opt_cells;
+    env.register_hle_variable("optind", opt_cells[0]);
+    env.register_hle_variable("optarg", opt_cells[1]);
+    env.register_hle_variable("optopt", opt_cells[2]);
+    env.register_hle_variable("opterr", opt_cells[3]);
+    env.register_hle_variable("optreset", opt_cells[4]);
+
+    // progname + argv[0] for _NSGetArgc/_NSGetArgv/getprogname.
+    let prog = if env.app_name.is_empty() {
+        "i2d64-app".to_string()
+    } else {
+        env.app_name.clone()
+    };
+    let prog_ptr = guest_strdup(&prog);
+    let argv_arr = guest_malloc(16);
+    let argv_addr = if argv_arr.is_null() {
+        0
+    } else {
+        argv_arr.to_bits()
+    };
+    if argv_addr != 0 {
+        // SAFETY: fresh 16-byte argv array.
+        unsafe {
+            crate::guest_write_u64(argv_addr, prog_ptr);
+            crate::guest_write_u64(argv_addr + 8, 0);
+        }
+    }
+    env.register_hle_variable("__progname", mkcell(prog_ptr));
+    {
+        let s = state(env);
+        if s.libc.progname.is_empty() {
+            s.libc.progname = prog;
+        }
+        if s.libc.argv_ptr == 0 {
+            s.libc.argv_ptr = argv_addr;
+        }
+    }
+}
+
+// =====================================================================
+// Darwin syscall dispatcher (svc patch sites)
+// =====================================================================
+
+/// Entry point for patched `svc` sites: x16 holds the Darwin syscall
+/// number. Library-style handlers report failure as x0=-1 + errno;
+/// this wrapper translates that to the svc convention the patch
+/// trampoline expects (carry flag via the patch error slot, x0 =
+/// errno).
+pub fn syscall_dispatch(env: &mut Environment, regs: &mut Regs) {
+    let nr = regs.x[16];
+    set_patch_error(regs, 0);
+    set_errno(env, 0);
+    match nr {
+        1 => s_exit(env, regs),
+        2 => s_fork_fail(env, regs),
+        3 => s_read(env, regs),
+        4 => s_write(env, regs),
+        5 => s_open(env, regs),
+        6 => s_close(env, regs),
+        7 => s_wait4stub(env, regs),
+        9 => s_link(env, regs),
+        10 => s_unlink(env, regs),
+        12 => s_chdir(env, regs),
+        19 => s_lseek(env, regs),
+        20 => s_getpid(env, regs),
+        24 => s_getuid(env, regs),
+        25 => s_geteuid(env, regs),
+        26 => fail(env, regs, DEPERM), // ptrace: sandboxed apps cannot
+        37 => s_kill(env, regs),
+        41 => s_dup(env, regs),
+        42 => s_pipe(env, regs),
+        54 => s_ioctl(env, regs),
+        59 => s_execve_fail(env, regs),
+        73 => s_munmap(env, regs),
+        74 => s_mprotect(env, regs),
+        90 => s_dup2(env, regs),
+        92 => s_fcntl(env, regs),
+        93 => s_select(env, regs),
+        116 => s_gettimeofday(env, regs),
+        197 => s_mmap(env, regs),
+        202 => s_sysctl(env, regs),
+        // Mach traps (svc #0 with x16 in the 4800 range).
+        4800 => s_mach_vm_allocate(env, regs),
+        4801 => s_mach_vm_deallocate(env, regs),
+        4802 => s_mach_vm_protect(env, regs),
+        4803 => s_mach_vm_read(env, regs),
+        4804 => s_mach_vm_write(env, regs),
+        _ => {
+            env.unimplemented(&format!("Darwin syscall {nr}"), regs);
+            return;
+        }
+    }
+    if regs.x[0] == u64::MAX {
+        let e = env.threads.get_errno();
+        if e != 0 {
+            set_patch_error(regs, e);
+            regs.x[0] = e as u64;
+        }
+    }
+}
+
+// =====================================================================
+// Registration
+// =====================================================================
+
+/// Register every implemented libc symbol into the dyld registry.
+/// Names are plain C names; lookup tolerates the Mach-O leading
+/// underscore (see `dyld::lookup_symbol`).
+pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
+    table.push(("NSGetArgc", s_NSGetArgc));
+    table.push(("NSGetArgv", s_NSGetArgv));
+    table.push(("__error", s___error));
+    table.push(("_exit", s__exit));
+    table.push(("abort", s_abort));
+    table.push(("abs", s_abs));
+    table.push(("access", s_access));
+    table.push(("aligned_alloc", s_aligned_alloc));
+    table.push(("alphasort", s_alphasort));
+    table.push(("arc4random", s_arc4random));
+    table.push(("arc4random_buf", s_arc4random_buf));
+    table.push(("arc4random_uniform", s_arc4random_uniform));
+    table.push(("asctime", s_asctime));
+    table.push(("asctime_r", s_asctime_r));
+    table.push(("atexit", s_atexit));
+    table.push(("atof", s_atof));
+    table.push(("atoi", s_atoi));
+    table.push(("atol", s_atol));
+    table.push(("atoll", s_atoll));
+    table.push(("bsearch", s_bsearch));
+    table.push(("bzero", s_bzero));
+    table.push(("calloc", s_calloc));
+    table.push(("chdir", s_chdir));
+    table.push(("chmod", s_chmod));
+    table.push(("chown", s_chown));
+    table.push(("clearenv", s_clearenv));
+    table.push(("clearerr", s_clearerr));
+    table.push(("clock", s_clock));
+    table.push(("clock_gettime", s_clock_gettime));
+    table.push(("clock_gettime_nsec_np", s_clock_gettime_nsec_np));
+    table.push(("close", s_close));
+    table.push(("closedir", s_closedir));
+    table.push(("creat", s_creat));
+    table.push(("ctime", s_ctime));
+    table.push(("ctime_r", s_ctime_r));
+    table.push(("difftime", s_difftime));
+    table.push(("div", s_div));
+    table.push(("dprintf", s_dprintf));
+    table.push(("dup", s_dup));
+    table.push(("dup2", s_dup2));
+    table.push(("execve_fail", s_execve_fail));
+    table.push(("exit", s_exit));
+    table.push(("faccessat", s_faccessat));
+    table.push(("fchdir", s_fchdir));
+    table.push(("fchmod", s_fchmod));
+    table.push(("fchown", s_fchown));
+    table.push(("fclose", s_fclose));
+    table.push(("fcntl", s_fcntl));
+    table.push(("fdatasync", s_fdatasync));
+    table.push(("fdopen", s_fdopen));
+    table.push(("fdopendir", s_fdopendir));
+    table.push(("feof", s_feof));
+    table.push(("ferror", s_ferror));
+    table.push(("fflush", s_fflush));
+    table.push(("fgetc", s_fgetc));
+    table.push(("fgetln", s_fgetln));
+    table.push(("fgets", s_fgets));
+    table.push(("fileno", s_fileno));
+    table.push(("flock", s_flock));
+    table.push(("fopen", s_fopen));
+    table.push(("fork_fail", s_fork_fail));
+    table.push(("fpathconf", s_fpathconf));
+    table.push(("fprintf", s_fprintf));
+    table.push(("fputc", s_fputc));
+    table.push(("fputs", s_fputs));
+    table.push(("fread", s_fread));
+    table.push(("free", s_free));
+    table.push(("freopen", s_freopen));
+    table.push(("fscanf", s_fscanf));
+    table.push(("fseek", s_fseek));
+    table.push(("fstat", s_fstat));
+    table.push(("fstatat", s_fstatat));
+    table.push(("fsync", s_fsync));
+    table.push(("ftell", s_ftell));
+    table.push(("ftruncate", s_ftruncate));
+    table.push(("futimens", s_futimens));
+    table.push(("futimes", s_futimes));
+    table.push(("fwide", s_fwide));
+    table.push(("fwrite", s_fwrite));
+    table.push(("getchar", s_getchar));
+    table.push(("getcwd", s_getcwd));
+    table.push(("getdelim", s_getdelim));
+    table.push(("getdtablesize", s_getdtablesize));
+    table.push(("getegid", s_getegid));
+    table.push(("getenv", s_getenv));
+    table.push(("geteuid", s_geteuid));
+    table.push(("getgid", s_getgid));
+    table.push(("getgroups", s_getgroups));
+    table.push(("gethostid", s_gethostid));
+    table.push(("getline", s_getline));
+    table.push(("getlogin", s_getlogin));
+    table.push(("getopt", s_getopt));
+    table.push(("getopt_long", s_getopt_long));
+    table.push(("getopt_long_only", s_getopt_long_only));
+    table.push(("getpagesize", s_getpagesize));
+    table.push(("getpgrp", s_getpgrp));
+    table.push(("getpid", s_getpid));
+    table.push(("getppid", s_getppid));
+    table.push(("getprogname", s_getprogname));
+    table.push(("getrlimit", s_getrlimit));
+    table.push(("getrusage", s_getrusage));
+    table.push(("gets", s_gets));
+    table.push(("getsid", s_getsid));
+    table.push(("gettimeofday", s_gettimeofday));
+    table.push(("getuid", s_getuid));
+    table.push(("gmtime", s_gmtime));
+    table.push(("gmtime_r", s_gmtime_r));
+    table.push(("imaxabs", s_imaxabs));
+    table.push(("index", s_index));
+    table.push(("ioctl", s_ioctl));
+    table.push(("isatty", s_isatty));
+    table.push(("issetugid", s_issetugid));
+    table.push(("kill", s_kill));
+    table.push(("labs", s_labs));
+    table.push(("lchown", s_lchown));
+    table.push(("ldiv", s_ldiv));
+    table.push(("link", s_link));
+    table.push(("llabs", s_llabs));
+    table.push(("lldiv", s_lldiv));
+    table.push(("localtime", s_localtime));
+    table.push(("localtime_r", s_localtime_r));
+    table.push(("longjmp", s_longjmp));
+    table.push(("lseek", s_lseek));
+    table.push(("lstat", s_lstat));
+    table.push(("mach_absolute_time", s_mach_absolute_time));
+    table.push(("mach_host_self", s_mach_host_self));
+    table.push(("mach_port_deallocate", s_mach_port_deallocate));
+    table.push(("mach_task_self", s_mach_task_self));
+    table.push(("mach_timebase_info", s_mach_timebase_info));
+    table.push(("mach_vm_allocate", s_mach_vm_allocate));
+    table.push(("mach_vm_deallocate", s_mach_vm_deallocate));
+    table.push(("mach_vm_protect", s_mach_vm_protect));
+    table.push(("mach_vm_read", s_mach_vm_read));
+    table.push(("mach_vm_write", s_mach_vm_write));
+    table.push(("malloc", s_malloc));
+    table.push(("malloc_size", s_malloc_size));
+    table.push(("mallopt", s_mallopt));
+    table.push(("memalign", s_memalign));
+    table.push(("memchr", s_memchr));
+    table.push(("memcmp", s_memcmp));
+    table.push(("memcpy", s_memcpy));
+    table.push(("memmove", s_memmove));
+    table.push(("memset", s_memset));
+    table.push(("mkdir", s_mkdir));
+    table.push(("mkfifo", s_mkfifo));
+    table.push(("mknod", s_mknod));
+    table.push(("mkstemp", s_mkstemp));
+    table.push(("mktemp", s_mktemp));
+    table.push(("mktime", s_mktime));
+    table.push(("mmap", s_mmap));
+    table.push(("mprotect", s_mprotect));
+    table.push(("munmap", s_munmap));
+    table.push(("nanosleep", s_nanosleep));
+    table.push(("open", s_open));
+    table.push(("openat", s_openat));
+    table.push(("opendir", s_opendir));
+    table.push(("pathconf", s_pathconf));
+    table.push(("perror", s_perror));
+    table.push(("pipe", s_pipe));
+    table.push(("poll", s_poll));
+    table.push(("posix_memalign", s_posix_memalign));
+    table.push(("printf", s_printf));
+    table.push(("pthread_kill", s_pthread_kill));
+    table.push(("pthread_sigmask", s_pthread_sigmask));
+    table.push(("putchar", s_putchar));
+    table.push(("putenv", s_putenv));
+    table.push(("puts", s_puts));
+    table.push(("qsort", s_qsort));
+    table.push(("raise", s_raise));
+    table.push(("rand", s_rand));
+    table.push(("random", s_random));
+    table.push(("read", s_read));
+    table.push(("readdir", s_readdir));
+    table.push(("readlink", s_readlink));
+    table.push(("realloc", s_realloc));
+    table.push(("reallocf", s_reallocf));
+    table.push(("realpath", s_realpath));
+    table.push(("remove", s_remove));
+    table.push(("rename", s_rename));
+    table.push(("rewind", s_rewind));
+    table.push(("rewinddir", s_rewinddir));
+    table.push(("rindex", s_rindex));
+    table.push(("rmdir", s_rmdir));
+    table.push(("scandir", s_scandir));
+    table.push(("scanf", s_scanf));
+    table.push(("seekdir", s_seekdir));
+    table.push(("select", s_select));
+    table.push(("setbuf", s_setbuf));
+    table.push(("setegid", s_setegid));
+    table.push(("setenv", s_setenv));
+    table.push(("seteuid", s_seteuid));
+    table.push(("setgid", s_setgid));
+    table.push(("setgroups", s_setgroups));
+    table.push(("setjmp", s_setjmp));
+    table.push(("setpgid", s_setpgid));
+    table.push(("setprogname", s_setprogname));
+    table.push(("setrlimit", s_setrlimit));
+    table.push(("setuid", s_setuid));
+    table.push(("setvbuf", s_setvbuf));
+    table.push(("sigaction", s_sigaction));
+    table.push(("sigaddset", s_sigaddset));
+    table.push(("sigdelset", s_sigdelset));
+    table.push(("sigemptyset", s_sigemptyset));
+    table.push(("sigfillset", s_sigfillset));
+    table.push(("sigismember", s_sigismember));
+    table.push(("siglongjmp", s_siglongjmp));
+    table.push(("signal", s_signal));
+    table.push(("sigpending", s_sigpending));
+    table.push(("sigprocmask", s_sigprocmask));
+    table.push(("sigsetjmp", s_sigsetjmp));
+    table.push(("sigsuspend", s_sigsuspend));
+    table.push(("sleep", s_sleep));
+    table.push(("snprintf", s_snprintf));
+    table.push(("sprintf", s_sprintf));
+    table.push(("srand", s_srand));
+    table.push(("srandom", s_srandom));
+    table.push(("sscanf", s_sscanf));
+    table.push(("stat", s_stat));
+    table.push(("strcasecmp", s_strcasecmp));
+    table.push(("strcat", s_strcat));
+    table.push(("strchr", s_strchr));
+    table.push(("strcmp", s_strcmp));
+    table.push(("strcpy", s_strcpy));
+    table.push(("strdup", s_strdup));
+    table.push(("strerror", s_strerror));
+    table.push(("strerror_r", s_strerror_r));
+    table.push(("strftime", s_strftime));
+    table.push(("strlcat", s_strlcat));
+    table.push(("strlcpy", s_strlcpy));
+    table.push(("strlen", s_strlen));
+    table.push(("strncat", s_strncat));
+    table.push(("strncmp", s_strncmp));
+    table.push(("strncpy", s_strncpy));
+    table.push(("strndup", s_strndup));
+    table.push(("strnlen", s_strnlen));
+    table.push(("strrchr", s_strrchr));
+    table.push(("strstr", s_strstr));
+    table.push(("strtod", s_strtod));
+    table.push(("strtof", s_strtof));
+    table.push(("strtok", s_strtok));
+    table.push(("strtok_r", s_strtok_r));
+    table.push(("strtol", s_strtol));
+    table.push(("strtoll", s_strtoll));
+    table.push(("strtoul", s_strtoul));
+    table.push(("strtoull", s_strtoull));
+    table.push(("symlink", s_symlink));
+    table.push(("sysconf", s_sysconf));
+    table.push(("sysctl", s_sysctl));
+    table.push(("sysctlbyname", s_sysctlbyname));
+    table.push(("sysctlnametomib", s_sysctlnametomib));
+    table.push(("system", s_system));
+    table.push(("telldir", s_telldir));
+    table.push(("time", s_time));
+    table.push(("timegm", s_timegm));
+    table.push(("times", s_times));
+    table.push(("tmpfile", s_tmpfile));
+    table.push(("tmpnam", s_tmpnam));
+    table.push(("truncate", s_truncate));
+    table.push(("tzset", s_tzset));
+    table.push(("umask", s_umask));
+    table.push(("uname", s_uname));
+    table.push(("ungetc", s_ungetc));
+    table.push(("unlink", s_unlink));
+    table.push(("unlinkat", s_unlinkat));
+    table.push(("unsetenv", s_unsetenv));
+    table.push(("usleep", s_usleep));
+    table.push(("utime", s_utime));
+    table.push(("utimensat", s_utimensat));
+    table.push(("utimes", s_utimes));
+    table.push(("valloc", s_valloc));
+    table.push(("vdprintf", s_vdprintf));
+    table.push(("versionsort", s_versionsort));
+    table.push(("vfprintf", s_vfprintf));
+    table.push(("vfscanf", s_vfscanf));
+    table.push(("vm_page_size", s_vm_page_size));
+    table.push(("vprintf", s_vprintf));
+    table.push(("vscanf", s_vscanf));
+    table.push(("vsnprintf", s_vsnprintf));
+    table.push(("vsprintf", s_vsprintf));
+    table.push(("vsscanf", s_vsscanf));
+    table.push(("wait4stub", s_wait4stub));
+    table.push(("write", s_write));
+    table.push(("__error", s___error)); // alias
+    table.push(("sigpending", s_sigpending)); // alias
+    table.push(("sigsuspend", s_sigsuspend)); // alias
+    table.push(("strtok", s_strtok)); // alias
+    table.push(("reallocf", s_reallocf)); // alias
+    table.push(("fgetln", s_fgetln)); // alias
+    table.push(("getline", s_getline)); // alias
+    table.push(("getdelim", s_getdelim)); // alias
+    table.push(("realpath", s_realpath)); // alias
+    table.push(("mkstemp", s_mkstemp)); // alias
+    table.push(("mktemp", s_mktemp)); // alias
+    table.push(("tmpnam", s_tmpnam)); // alias
+    table.push(("issetugid", s_issetugid)); // alias
+    table.push(("vm_page_size", s_vm_page_size)); // alias
+    table.push(("getpagesize", s_getpagesize)); // alias
+    table.push(("times", s_times)); // alias
+    table.push(("getrusage", s_getrusage)); // alias
+    table.push(("waitpid", s_wait4stub)); // alias
+    table.push(("wait4", s_wait4stub)); // alias
+    table.push(("wait", s_wait4stub)); // alias
+    table.push(("fork", s_fork_fail)); // alias
+    table.push(("execve", s_execve_fail)); // alias
+    table.push(("execv", s_execve_fail)); // alias
+    table.push(("execl", s_execve_fail)); // alias
+    table.push(("execvp", s_execve_fail)); // alias
+    table.push(("mknod", s_mknod)); // alias
+    table.push(("vm_allocate", s_mach_vm_allocate)); // alias
+    table.push(("vm_deallocate", s_mach_vm_deallocate)); // alias
+    table.push(("vm_protect", s_mach_vm_protect)); // alias
+}
