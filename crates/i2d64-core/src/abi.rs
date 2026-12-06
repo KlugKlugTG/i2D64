@@ -767,7 +767,7 @@ i2d64_host_entry_call:
     str x9, [sp, #384]
     str x30, [sp, #392]
     str x30, [sp, #400]
-    adrp x9, :pg_hi21:I2D64_CURRENT_ENV
+    adrp x9, I2D64_CURRENT_ENV
     add x9, x9, :lo12:I2D64_CURRENT_ENV
     ldr x0, [x9]
     mov x1, x16
@@ -831,7 +831,7 @@ i2d64_host_entry_patch:
     str x30, [sp, #392]
     ldr x9, [sp, #432]
     str x9, [sp, #400]
-    adrp x9, :pg_hi21:I2D64_CURRENT_ENV
+    adrp x9, I2D64_CURRENT_ENV
     add x9, x9, :lo12:I2D64_CURRENT_ENV
     ldr x0, [x9]
     mov x1, x16
