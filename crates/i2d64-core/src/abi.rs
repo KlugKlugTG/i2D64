@@ -36,8 +36,11 @@ use std::ffi::c_void;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Regs {
-    /// x0..x30 (x29 = fp, x30 = lr as seen by the guest).
-    pub x: [u64; 31],
+    /// x0..x30 (x29 = fp, x30 = lr as seen by the guest). Slot 31 is
+    /// padding: it keeps `v` at a 16-byte-aligned offset so the
+    /// assembly save/restore sequences can use `stp`/`ldp` on q
+    /// registers (which require 16-byte-aligned offsets).
+    pub x: [u64; 32],
     /// v0..v7 as (low, high) 64-bit halves.
     pub v: [[u64; 2]; 8],
     /// Guest stack pointer at call entry.
@@ -50,7 +53,7 @@ pub struct Regs {
 }
 
 pub const REGS_X_OFFSET: usize = 0;
-pub const REGS_V_OFFSET: usize = 31 * 8;
+pub const REGS_V_OFFSET: usize = 32 * 8;
 pub const REGS_SP_OFFSET: usize = REGS_V_OFFSET + 8 * 16;
 pub const REGS_PC_OFFSET: usize = REGS_SP_OFFSET + 8;
 pub const REGS_GUEST_LR_OFFSET: usize = REGS_PC_OFFSET + 8;
@@ -62,7 +65,7 @@ pub const REGS_FRAME_SIZE: usize = 416;
 /// it to the Darwin errno on failure, and the trampoline tail
 /// turns it into the carry flag (`subs` semantics) that Darwin
 /// `svc` wrappers test.
-pub const PATCH_ERROR_FLAG_OFFSET: usize = 400;
+pub const PATCH_ERROR_FLAG_OFFSET: usize = 408;
 
 /// Set the patch-entry carry flag outcome: `errno == 0` clears the
 /// carry (success), nonzero sets it (failure; the handler should
@@ -70,7 +73,7 @@ pub const PATCH_ERROR_FLAG_OFFSET: usize = 400;
 /// patch sites.
 pub fn set_patch_error(regs: &mut Regs, errno: i32) {
     // SAFETY: regs points at the patch trampoline's 416-byte frame;
-    // offset 400 is inside it (see PATCH_ERROR_FLAG_OFFSET). For
+    // offset 408 is inside it (see PATCH_ERROR_FLAG_OFFSET). For
     // call-entry frames this writes padding that is never read.
     unsafe {
         let slot = (regs as *mut Regs as *mut u8).add(PATCH_ERROR_FLAG_OFFSET) as *mut u64;
@@ -551,7 +554,7 @@ unsafe extern "C" {
 }
 
 // The save/restore sequences below must match the Regs layout offsets
-// at the top of this file. The frame is 416 bytes: Regs (400) rounded
+// at the top of this file. The frame is 416 bytes: Regs (408) rounded
 // up to a 16-byte multiple so the stack stays 16-byte aligned for the
 // Rust call (the guest sp is 16-byte aligned at a call, and each
 // stub push is 16 bytes, so alignment is preserved throughout).
@@ -582,24 +585,24 @@ i2d64_host_entry_call:
     stp x27, x28, [sp, #216]
     str x29, [sp, #232]
     str x30, [sp, #240]
-    stp q0, q1, [sp, #248]
-    stp q2, q3, [sp, #264]
-    stp q4, q5, [sp, #280]
-    stp q6, q7, [sp, #296]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
     add x9, sp, #416
-    str x9, [sp, #376]
-    str x30, [sp, #384]
+    str x9, [sp, #384]
     str x30, [sp, #392]
+    str x30, [sp, #400]
     adrp x9, I2D64_CURRENT_ENV@PAGE
     add x9, x9, I2D64_CURRENT_ENV@PAGEOFF
     ldr x0, [x9]
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
-    ldp q6, q7, [sp, #296]
-    ldp q4, q5, [sp, #280]
-    ldp q2, q3, [sp, #264]
-    ldp q0, q1, [sp, #248]
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
     ldr x30, [sp, #240]
     ldr x29, [sp, #232]
     ldp x27, x28, [sp, #216]
@@ -617,7 +620,7 @@ i2d64_host_entry_call:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    ldr x17, [sp, #376]
+    ldr x17, [sp, #384]
     mov sp, x17
     ret
 
@@ -625,7 +628,7 @@ i2d64_host_entry_call:
     .type i2d64_host_entry_patch, %function
 i2d64_host_entry_patch:
     sub sp, sp, #416
-    str xzr, [sp, #400]
+    str xzr, [sp, #408]
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
     stp x4, x5, [sp, #32]
@@ -643,27 +646,27 @@ i2d64_host_entry_patch:
     stp x27, x28, [sp, #216]
     str x29, [sp, #232]
     str x30, [sp, #240]
-    stp q0, q1, [sp, #248]
-    stp q2, q3, [sp, #264]
-    stp q4, q5, [sp, #280]
-    stp q6, q7, [sp, #296]
+    stp q0, q1, [sp, #256]
+    stp q2, q3, [sp, #272]
+    stp q4, q5, [sp, #288]
+    stp q6, q7, [sp, #304]
     ldr x9, [sp, #416]
     str x9, [sp, #128]
     add x9, sp, #448
-    str x9, [sp, #376]
-    str x30, [sp, #384]
+    str x9, [sp, #384]
+    str x30, [sp, #392]
     ldr x9, [sp, #432]
-    str x9, [sp, #392]
+    str x9, [sp, #400]
     adrp x9, I2D64_CURRENT_ENV@PAGE
     add x9, x9, I2D64_CURRENT_ENV@PAGEOFF
     ldr x0, [x9]
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
-    ldp q6, q7, [sp, #296]
-    ldp q4, q5, [sp, #280]
-    ldp q2, q3, [sp, #264]
-    ldp q0, q1, [sp, #248]
+    ldp q6, q7, [sp, #304]
+    ldp q4, q5, [sp, #288]
+    ldp q2, q3, [sp, #272]
+    ldp q0, q1, [sp, #256]
     ldr x29, [sp, #232]
     ldp x27, x28, [sp, #216]
     ldp x25, x26, [sp, #200]
@@ -680,10 +683,10 @@ i2d64_host_entry_patch:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    ldr x17, [sp, #384]
-    ldr x30, [sp, #392]
-    ldr x15, [sp, #376]
-    ldr x16, [sp, #400]
+    ldr x17, [sp, #392]
+    ldr x30, [sp, #400]
+    ldr x15, [sp, #384]
+    ldr x16, [sp, #408]
     subs x16, x16, #1
     mov sp, x15
     br x17
@@ -706,16 +709,16 @@ i2d64_call_guest_asm:
     ldp x4, x5, [x19, #32]
     ldp x6, x7, [x19, #48]
     ldr x8, [x19, #64]
-    ldp q0, q1, [x19, #248]
-    ldp q2, q3, [x19, #264]
-    ldp q4, q5, [x19, #280]
-    ldp q6, q7, [x19, #296]
+    ldp q0, q1, [x19, #256]
+    ldp q2, q3, [x19, #272]
+    ldp q4, q5, [x19, #288]
+    ldp q6, q7, [x19, #304]
     mov sp, x21
     adr x30, i2d64_guest_return
     br x20
 i2d64_guest_return:
     stp x0, x1, [x19, #0]
-    stp q0, q1, [x19, #248]
+    stp q0, q1, [x19, #256]
     mov sp, x22
     ldp x19, x20, [sp], #16
     ldp x21, x22, [sp], #16
