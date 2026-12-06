@@ -23,6 +23,7 @@ use crate::dyld::DyldRegistry;
 use crate::loader::LoadedImage;
 use crate::macho::MachO;
 use crate::memory::MemoryManager;
+use crate::mem::GuestUSize;
 use crate::patcher::{PatchKind, PatchSite, TrampolinePool, PATCH_INDEX_TAG};
 use crate::settings::{Settings, UnimplementedBehavior};
 use crate::thread::ThreadManager;
