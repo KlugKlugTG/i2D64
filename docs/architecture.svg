@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="360" viewBox="0 0 920 360" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#F74C00"/>
+    </marker>
+  </defs>
+
+  <!-- Android shell -->
+  <rect x="20" y="60" width="190" height="240" rx="14" fill="#1E1E1E" stroke="#F74C00" stroke-width="2"/>
+  <text x="115" y="92" text-anchor="middle" font-size="17" font-weight="bold" fill="#FFFFFF">Android shell</text>
+  <text x="115" y="112" text-anchor="middle" font-size="12" fill="#B0B0B0">Java UI (android/)</text>
+  <text x="115" y="142" text-anchor="middle" font-size="13" fill="#E8E8E8">Library</text>
+  <text x="115" y="166" text-anchor="middle" font-size="13" fill="#E8E8E8">App details</text>
+  <text x="115" y="190" text-anchor="middle" font-size="13" fill="#E8E8E8">Settings</text>
+  <text x="115" y="214" text-anchor="middle" font-size="13" fill="#E8E8E8">Logs · About</text>
+  <text x="115" y="272" text-anchor="middle" font-size="11" fill="#808080">SAF pickers · SharedPreferences</text>
+
+  <!-- JNI bridge -->
+  <rect x="260" y="130" width="170" height="100" rx="14" fill="#1E1E1E" stroke="#F74C00" stroke-width="2"/>
+  <text x="345" y="168" text-anchor="middle" font-size="16" font-weight="bold" fill="#FFFFFF">JNI bridge</text>
+  <text x="345" y="190" text-anchor="middle" font-size="12" fill="#B0B0B0">i2d64-android</text>
+  <text x="345" y="210" text-anchor="middle" font-size="11" fill="#808080">scan · inspect · settings · logs</text>
+
+  <!-- Core -->
+  <rect x="480" y="40" width="200" height="130" rx="14" fill="#1E1E1E" stroke="#F74C00" stroke-width="2"/>
+  <text x="580" y="72" text-anchor="middle" font-size="17" font-weight="bold" fill="#FFFFFF">i2d64-core</text>
+  <text x="580" y="98" text-anchor="middle" font-size="13" fill="#E8E8E8">Mach-O loader · dyld fixups</text>
+  <text x="580" y="120" text-anchor="middle" font-size="13" fill="#E8E8E8">guest memory · ABI</text>
+  <text x="580" y="142" text-anchor="middle" font-size="13" fill="#E8E8E8">device models · settings</text>
+
+  <!-- HLE -->
+  <rect x="480" y="195" width="200" height="125" rx="14" fill="#1E1E1E" stroke="#F74C00" stroke-width="2"/>
+  <text x="580" y="227" text-anchor="middle" font-size="17" font-weight="bold" fill="#FFFFFF">i2d64-hle</text>
+  <text x="580" y="253" text-anchor="middle" font-size="13" fill="#E8E8E8">HLE libc (282 functions)</text>
+  <text x="580" y="275" text-anchor="middle" font-size="13" fill="#E8E8E8">xnu syscalls · errno mapping</text>
+  <text x="580" y="297" text-anchor="middle" font-size="13" fill="#E8E8E8">auto-stub (opt-in)</text>
+
+  <!-- IPA + log -->
+  <rect x="720" y="40" width="180" height="130" rx="14" fill="#1E1E1E" stroke="#F74C00" stroke-width="2"/>
+  <text x="810" y="72" text-anchor="middle" font-size="17" font-weight="bold" fill="#FFFFFF">i2d64-ipa</text>
+  <text x="810" y="98" text-anchor="middle" font-size="13" fill="#E8E8E8">ZIP · plist · PNG/JPEG</text>
+  <text x="810" y="120" text-anchor="middle" font-size="13" fill="#E8E8E8">.ipa / .app scanner</text>
+  <text x="810" y="142" text-anchor="middle" font-size="13" fill="#E8E8E8">icons · arch badges</text>
+
+  <rect x="720" y="195" width="180" height="125" rx="14" fill="#1E1E1E" stroke="#F74C00" stroke-width="2"/>
+  <text x="810" y="227" text-anchor="middle" font-size="17" font-weight="bold" fill="#FFFFFF">i2d64-log</text>
+  <text x="810" y="253" text-anchor="middle" font-size="13" fill="#E8E8E8">logging · call tracing</text>
+  <text x="810" y="275" text-anchor="middle" font-size="13" fill="#E8E8E8">crash reports</text>
+  <text x="810" y="297" text-anchor="middle" font-size="13" fill="#E8E8E8">ring buffers for UI</text>
+
+  <!-- Arrows -->
+  <line x1="210" y1="180" x2="256" y2="180" stroke="#F74C00" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <line x1="430" y1="155" x2="476" y2="115" stroke="#F74C00" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <line x1="430" y1="205" x2="476" y2="245" stroke="#F74C00" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <line x1="680" y1="105" x2="716" y2="105" stroke="#F74C00" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <line x1="680" y1="255" x2="716" y2="255" stroke="#F74C00" stroke-width="2.5" marker-end="url(#arrow)"/>
+
+  <text x="460" y="342" text-anchor="middle" font-size="12" fill="#808080">Guest iOS code runs natively on ARM64 — i2D64 supplies loading, relocation and library behaviour.</text>
+</svg>

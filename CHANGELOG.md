@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to i2D64 are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Android shell UI: Library (folder scan + `.ipa` picker via SAF), app details
+  with Mach-O inspection and launch-readiness check, Settings (device model,
+  auto-stub, HLE call tracing, log level) persisted to the native core,
+  a live Logs tab, and an About tab with native-core info.
+- Rust-gear launcher icon (adaptive icon + legacy densities).
+- JNI bridge (`NativeBridge`) exposing scan/inspect/settings/logs to the UI.
+
+### Changed
+
+- CI now publishes the debug APK as a direct download on the rolling
+  `dev-latest` prerelease instead of a zip-wrapped workflow artifact.
+
+## [0.1.0] - 2026-12-06
+
+### Added
+
+- Workspace scaffold: `i2d64-core` (Mach-O parser, classic + chained dyld
+  fixups, loader, guest memory, ABI), `i2d64-hle` (282-function HLE libc with
+  xnu syscall dispatch), `i2d64-ipa` (std-only IPA/.app scanner),
+  `i2d64-log`, `i2d64-android` JNI shell, and the `i2d64-inspect` CLI.
+- Opt-in auto-stub mode for unimplemented HLE symbols (logged, counted,
+  reported; off by default).
+- GitHub Actions workflow building the arm64 Android APK.
