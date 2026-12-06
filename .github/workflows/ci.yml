@@ -34,10 +34,10 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK + NDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.11711415"
+      - name: Install Android SDK packages + NDK (r26d)
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          bash .github/scripts/cargo-annotated.sh sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;26.3.11579264"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4

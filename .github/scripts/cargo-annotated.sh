@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run a cargo command; on failure, re-emit key output lines as
-# GitHub workflow annotations so they are visible through the
-# check-runs API (full logs may not be reachable everywhere).
+# Run a command (usually cargo); on failure, re-emit key output
+# lines as GitHub workflow annotations so they are visible through
+# the check-runs API (full logs may not be reachable everywhere).
 set -uo pipefail
 log="$(mktemp)"
 "$@" 2>&1 | tee "$log"
@@ -10,11 +10,11 @@ if [ "$status" -ne 0 ]; then
   sed -i 's/\x1b\[[0-9;]*m//g' "$log" 2>/dev/null || true
   esc() { printf '%s' "$1" | sed 's/%/%25/g; s/\r/%0D/g'; }
   {
-    grep -E "^error(\[|:)" "$log" | head -n 15
-    grep -E "^[[:space:]]*-->" "$log" | head -n 15
-    grep -E "FAILED|failures:$|panicked at" "$log" | head -n 8
-    grep -E "^(FAILURE|What went wrong|Could not|Execution failed|> Task .*FAILED)" "$log" | head -n 12
-    head -n 5 "$log"
+    grep -E "^(error(\[|:)|Error)" "$log" | head -n 12
+    grep -E "^[[:space:]]*-->" "$log" | head -n 12
+    grep -E "FAILED|failures:$|panicked at" "$log" | head -n 6
+    grep -E "^(FAILURE|What went wrong|Could not|Execution failed|> Task .*FAILED)" "$log" | head -n 10
+    tail -n 12 "$log"
   } | while IFS= read -r line; do
     echo "::error title=log::$(esc "$line")"
   done
