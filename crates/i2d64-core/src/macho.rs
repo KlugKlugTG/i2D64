@@ -20,7 +20,7 @@ pub const MH_MAGIC_64: u32 = 0xfeed_facf;
 /// `FAT_MAGIC` read as a little-endian `u32` from a fat header.
 pub const FAT_MAGIC: u32 = 0xbeba_feca;
 /// `FAT_MAGIC_64` read as a little-endian `u32`.
-pub const FAT_MAGIC_64: u32 = 0xbeba_fecaf;
+pub const FAT_MAGIC_64: u32 = 0xbfba_feca;
 
 pub const CPU_TYPE_ARM: u32 = 12;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
