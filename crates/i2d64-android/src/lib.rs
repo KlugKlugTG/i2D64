@@ -74,7 +74,7 @@ fn ensure_logger() {
 
 fn from_jstring(env: &mut JNIEnv, input: &JString) -> String {
     match env.get_string(input) {
-        Ok(s) => s.to_string(),
+        Ok(s) => s.into(),
         Err(_) => String::new(),
     }
 }
