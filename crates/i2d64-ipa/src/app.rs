@@ -160,8 +160,9 @@ fn fill_from_info(info: &AppInfo, plist: &PlistValue) -> AppInfo {
 fn analyze_executable(data: &[u8]) -> Result<(ArchReport, bool, bool), AppError> {
     // Handles fat containers: badge from all slices, details from the
     // preferred (arm64) slice.
-    let report =
+    let slices =
         parse_fat_slices(data).map_err(|e| AppError::BadExecutable(e.to_string()))?;
+    let report = ArchReport { slices };
     let slice = report
         .preferred_slice()
         .or_else(|| report.slices.first().copied())

@@ -150,7 +150,9 @@ fn load_app_info(path: &Path) -> Result<i2d64_ipa::AppInfo, String> {
     } else {
         // Bare Mach-O binary.
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        let report = i2d64_core::macho::parse_fat_slices(&data).map_err(|e| e.to_string())?;
+        let report = i2d64_core::macho::ArchReport {
+            slices: i2d64_core::macho::parse_fat_slices(&data).map_err(|e| e.to_string())?,
+        };
         let encrypted = report
             .preferred_slice()
             .and_then(|s| slice_bytes(&data, &s))
@@ -220,8 +222,9 @@ fn load_executable_bytes(path: &Path, info: &i2d64_ipa::AppInfo) -> Result<Vec<u
 /// Parse the preferred (arm64) slice of an executable, falling back
 /// to the first slice. Returns the arch report and the parsed Mach-O.
 fn parse_main_macho(data: &[u8]) -> Result<(i2d64_core::macho::ArchReport, MachO), String> {
-    let report =
-        i2d64_core::macho::parse_fat_slices(data).map_err(|e| e.to_string())?;
+    let report = i2d64_core::macho::ArchReport {
+        slices: i2d64_core::macho::parse_fat_slices(data).map_err(|e| e.to_string())?,
+    };
     let slice = report
         .preferred_slice()
         .or_else(|| report.slices.first().copied())

@@ -639,7 +639,7 @@ impl<'a> BinaryParser<'a> {
                     .get(start..start + len)
                     .ok_or_else(|| self.err("string truncated"))?;
                 Ok(Value::String(
-                    String::from_utf8_lossy(bytes).into_owned(),
+                    String::from_utf8_lossy(bytes).to_string(),
                 ))
             }
             0x6 => {
@@ -654,7 +654,7 @@ impl<'a> BinaryParser<'a> {
                     units.push(u16::from_be_bytes([pair[0], pair[1]]));
                 }
                 Ok(Value::String(
-                    String::from_utf16_lossy(&units).into_owned(),
+                    String::from_utf16_lossy(&units).to_string(),
                 ))
             }
             0xA => {
