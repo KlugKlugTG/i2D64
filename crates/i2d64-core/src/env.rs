@@ -621,7 +621,7 @@ impl Environment {
     pub fn exit_process(&mut self, code: i32) -> ! {
         self.request_exit(code);
         if self.panic_on_stop {
-            panic!(GuestStop {
+            std::panic::panic_any(GuestStop {
                 reason: format!("guest exited with code {code}"),
                 exit_code: Some(code),
             });
@@ -656,7 +656,7 @@ impl Environment {
             }
         }
         if self.panic_on_stop {
-            panic!(GuestStop {
+            std::panic::panic_any(GuestStop {
                 reason: reason.to_string(),
                 exit_code: None,
             });
