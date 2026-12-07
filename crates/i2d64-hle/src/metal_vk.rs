@@ -427,6 +427,76 @@ pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestText
     }
 
     let mut splashes: Vec<GuestTexture> = Vec::new();
+static LAST_SPLASH_TEXTURE: OnceLock<Mutex<Option<GuestTexture>>> = OnceLock::new();
+
+fn last_splash_texture() -> &'static Mutex<Option<GuestTexture>> {
+    LAST_SPLASH_TEXTURE.get_or_init(|| Mutex::new(None))
+}
+
+/// Blit a splash texture onto `fb`, rotating 90 degrees or aspect-fitting
+/// when the splash image orientation differs from the current framebuffer orientation.
+pub fn blit_splash_to_fb(fb: &mut DisplayBuffer, splash: &GuestTexture) {
+    let fw = fb.width as i32;
+    let fh = fb.height as i32;
+    fb.clear(0, 0, 0, 255);
+    if splash.width == 0 || splash.height == 0 || fw <= 0 || fh <= 0 {
+        return;
+    }
+    // Icon-only launch screen (pixel_format == 71): center the square icon on the canvas.
+    if splash.pixel_format == 71 {
+        let icon_size = (fw.min(fh) / 3).clamp(96, 180);
+        let dx = (fw - icon_size) / 2;
+        let dy = (fh - icon_size) / 2;
+        fb.blit_rgba(
+            &splash.rgba,
+            splash.width,
+            splash.height,
+            dx,
+            dy,
+            icon_size,
+            icon_size,
+        );
+        return;
+    }
+    let fb_landscape = fw > fh;
+    let splash_landscape = splash.width > splash.height;
+    if fb_landscape == splash_landscape {
+        fb.blit_rgba(&splash.rgba, splash.width, splash.height, 0, 0, fw, fh);
+    } else {
+        // Aspect-fit centered on the rotated screen so the splash rotates cleanly with the user's device.
+        let scale_x = fw as f32 / splash.width as f32;
+        let scale_y = fh as f32 / splash.height as f32;
+        let scale = scale_x.min(scale_y);
+        let dw = ((splash.width as f32 * scale).round() as i32).max(1);
+        let dh = ((splash.height as f32 * scale).round() as i32).max(1);
+        let dx = (fw - dw) / 2;
+        let dy = (fh - dh) / 2;
+        fb.blit_rgba(&splash.rgba, splash.width, splash.height, dx, dy, dw, dh);
+    }
+}
+
+/// Synchronize the shared `DisplayBuffer` orientation with the host surface
+/// (`host_w x host_h`), and re-blit the splashscreen if it is currently displayed.
+pub fn sync_host_orientation(host_w: u32, host_h: u32) {
+    if host_w == 0 || host_h == 0 {
+        return;
+    }
+    let host_landscape = host_w > host_h;
+    if let Ok(mut fb) = display_buffer().lock() {
+        let fb_landscape = fb.width > fb.height;
+        if host_landscape != fb_landscape {
+            let (new_w, new_h) = (fb.height, fb.width);
+            fb.resize(new_w, new_h);
+            if let Ok(guard) = last_splash_texture().lock() {
+                if let Some(ref splash) = *guard {
+                    blit_splash_to_fb(&mut fb, splash);
+                }
+            }
+            fb.frame_number = fb.frame_number.wrapping_add(1).max(1);
+        }
+    }
+}
+
     let mut seen_signatures: Vec<(u32, u32, u8, u8)> = Vec::new();
 
     for path in splash_candidates {
@@ -463,8 +533,9 @@ pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestText
         }
     }
 
-    // If the bundle had no explicit Default/LaunchImage/Splash files, compose a
-    // clean iOS launch screen with the app's icon centered on a black canvas.
+    // If the bundle had no explicit Default/LaunchImage/Splash files, store the raw
+    // app icon texture (pixel_format = 71) so `blit_splash_to_fb` centers it cleanly
+    // in both portrait and landscape orientations.
     if splashes.is_empty() {
         for path in icon_candidates {
             let Ok(bytes) = std::fs::read(&path) else {
@@ -474,17 +545,11 @@ pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestText
                 i2d64_ipa::jpeg::decode(&bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng)
             });
             if let Ok(icon) = decoded {
-                let mut canvas = DisplayBuffer::new(393, 852);
-                canvas.clear(0, 0, 0, 255);
-                let icon_size = 128i32;
-                let dx = (393 - icon_size) / 2;
-                let dy = (852 - icon_size) / 2;
-                canvas.blit_rgba(&icon.rgba, icon.width, icon.height, dx, dy, icon_size, icon_size);
                 splashes.push(GuestTexture {
-                    width: canvas.width,
-                    height: canvas.height,
-                    pixel_format: 70,
-                    rgba: canvas.rgba,
+                    width: icon.width,
+                    height: icon.height,
+                    pixel_format: 71,
+                    rgba: icon.rgba,
                 });
                 break;
             }
@@ -492,12 +557,12 @@ pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestText
     }
 
     if let Some(first) = splashes.first() {
+        if let Ok(mut guard) = last_splash_texture().lock() {
+            *guard = Some(first.clone());
+        }
         if let Ok(mut fb) = display_buffer().lock() {
-            let fw = fb.width as i32;
-            let fh = fb.height as i32;
-            fb.clear(0, 0, 0, 255);
-            fb.blit_rgba(&first.rgba, first.width, first.height, 0, 0, fw, fh);
-            fb.frame_number = 1;
+            blit_splash_to_fb(&mut fb, first);
+            fb.frame_number = fb.frame_number.wrapping_add(1).max(1);
         }
     }
 
@@ -1276,12 +1341,59 @@ fn hm_cadisplaylink_create(env: &mut Environment, regs: &mut Regs, _recv: GuestU
     regs.set_ret_int(dl);
 }
 
-fn hm_cadisplaylink_duration(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    regs.set_ret_f64(1.0 / 60.0);
+fn hm_cadisplaylink_duration(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let hz = env.settings.target_refresh_rate.clamp(30, 240) as f64;
+    regs.set_ret_f64(1.0 / hz);
 }
 
 fn hm_cadisplaylink_timestamp(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     s_CACurrentMediaTime(env, regs);
+}
+
+fn hm_uiscreen_max_fps(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let hz = env.settings.target_refresh_rate.clamp(30, 240) as u64;
+    regs.set_ret_int(hz);
+}
+
+fn hm_unity_framework_instance(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let uf = crate::state(env).objc.alloc_object("UnityFramework");
+    regs.set_ret_int(uf);
+}
+
+fn hm_unity_framework_run(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let argc = regs.x[2];
+    let argv = regs.x[3];
+    let delegate_ns = crate::state(env).objc.alloc_nsstring("UnityAppController");
+    regs.x[0] = argc;
+    regs.x[1] = argv;
+    regs.x[2] = 0;
+    regs.x[3] = delegate_ns;
+    s_UIApplicationMain(env, regs);
+}
+
+fn hm_unity_framework_app_controller(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let del = crate::state(env).graphics.app_delegate;
+    if del != 0 {
+        regs.set_ret_int(del);
+    } else {
+        let ac = crate::state(env).objc.alloc_object("UnityAppController");
+        regs.set_ret_int(ac);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,11 +1407,23 @@ fn hm_uiscreen_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _
 
 fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let model = env.settings.device_model();
+    let fb_landscape = display_buffer()
+        .lock()
+        .map(|fb| fb.width > fb.height)
+        .unwrap_or(false);
+    let (w, h) = if fb_landscape {
+        (
+            model.screen_points.0.max(model.screen_points.1) as f64,
+            model.screen_points.0.min(model.screen_points.1) as f64,
+        )
+    } else {
+        (model.screen_points.0 as f64, model.screen_points.1 as f64)
+    };
     // CGRect { CGFloat x, y, w, h } in d0..d3
     regs.v[0] = [0.0f64.to_bits(), 0];
     regs.v[1] = [0.0f64.to_bits(), 0];
-    regs.v[2] = [(model.screen_points.0 as f64).to_bits(), 0];
-    regs.v[3] = [(model.screen_points.1 as f64).to_bits(), 0];
+    regs.v[2] = [w.to_bits(), 0];
+    regs.v[3] = [h.to_bits(), 0];
 }
 
 fn hm_uiscreen_scale(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -1896,8 +2020,14 @@ pub fn run_interactive_loop(env: &mut Environment) {
         }
 
         let spent = frame_start.elapsed();
-        if spent < Duration::from_millis(16) {
-            std::thread::sleep(Duration::from_millis(16) - spent);
+        if env.settings.vsync {
+            let hz = env.settings.target_refresh_rate.clamp(30, 240) as u64;
+            let frame_budget = Duration::from_nanos(1_000_000_000 / hz);
+            if spent < frame_budget {
+                std::thread::sleep(frame_budget - spent);
+            }
+        } else if spent < Duration::from_micros(500) {
+            std::thread::sleep(Duration::from_micros(500) - spent);
         }
     }
 }
@@ -1974,11 +2104,14 @@ pub fn composite_frame(env: &mut Environment) {
     if let Ok(mut fb) = display_buffer().lock() {
         fb.frame_number += 1;
         if let Some(splash) = active_splash {
-            let fw = fb.width as i32;
-            let fh = fb.height as i32;
-            fb.clear(0, 0, 0, 255);
-            fb.blit_rgba(&splash.rgba, splash.width, splash.height, 0, 0, fw, fh);
+            if let Ok(mut guard) = last_splash_texture().lock() {
+                *guard = Some(splash.clone());
+            }
+            blit_splash_to_fb(&mut fb, &splash);
             return;
+        }
+        if let Ok(mut guard) = last_splash_texture().lock() {
+            *guard = None;
         }
         if has_clear && draw_calls == 0 {
             fb.clear(clear_col[0], clear_col[1], clear_col[2], clear_col[3]);
@@ -2907,8 +3040,47 @@ pub fn init(env: &mut Environment) {
     );
     objc.add_instance_method(
         "CADisplayLink",
+        "targetTimestamp",
+        MethodImp::Host(hm_cadisplaylink_timestamp),
+    );
+    objc.add_instance_method(
+        "CADisplayLink",
         "timestamp",
         MethodImp::Host(hm_cadisplaylink_timestamp),
+    );
+    objc.add_instance_method(
+        "CADisplayLink",
+        "preferredFramesPerSecond",
+        MethodImp::Host(hm_uiscreen_max_fps),
+    );
+
+    // UnityFramework fallback class & methods (overwritten if real UnityFramework dylib defines them)
+    let _ = objc.ensure_class("UnityFramework", Some("NSObject"));
+    let _ = objc.ensure_class("UnityAppController", Some("NSObject"));
+    objc.add_class_method(
+        "UnityFramework",
+        "getInstance",
+        MethodImp::Host(hm_unity_framework_instance),
+    );
+    objc.add_class_method(
+        "UnityFramework",
+        "loadUnity",
+        MethodImp::Host(hm_unity_framework_instance),
+    );
+    objc.add_instance_method(
+        "UnityFramework",
+        "runUIApplicationMainWithArgc:argv:",
+        MethodImp::Host(hm_unity_framework_run),
+    );
+    objc.add_instance_method(
+        "UnityFramework",
+        "runEmbeddedWithArgc:argv:appLaunchOpts:",
+        MethodImp::Host(hm_unity_framework_run),
+    );
+    objc.add_instance_method(
+        "UnityFramework",
+        "appController",
+        MethodImp::Host(hm_unity_framework_app_controller),
     );
 
     // UIKit classes
@@ -2929,6 +3101,11 @@ pub fn init(env: &mut Environment) {
         "UIScreen",
         "nativeScale",
         MethodImp::Host(hm_uiscreen_scale),
+    );
+    objc.add_instance_method(
+        "UIScreen",
+        "maximumFramesPerSecond",
+        MethodImp::Host(hm_uiscreen_max_fps),
     );
     objc.add_class_method(
         "UIDevice",

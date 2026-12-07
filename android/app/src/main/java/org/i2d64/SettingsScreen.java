@@ -41,8 +41,15 @@ public final class SettingsScreen {
         boolean autoStub = prefs.getBoolean("auto_stub", false);
         boolean traceHle = prefs.getBoolean("trace_hle", true);
         boolean verboseLog = prefs.getBoolean("verbose_log", false);
+        boolean vsync = prefs.getBoolean("vsync", true);
+        int refreshHz = prefs.getInt("refresh_rate_hz", 120);
         String logLevel = verboseLog ? "debug" : prefs.getString("log_level", "info");
         NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel);
+        NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
+    }
+
+    public static boolean isVsyncEnabled(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("vsync", true);
     }
 
     public static View create(final Activity a) {
@@ -150,7 +157,18 @@ public final class SettingsScreen {
                 verboseSwitch));
         root.addView(logCard);
 
-        // 3. Execution Policy
+        // 3. Display & Frame Pacing (VSync & 120Hz+)
+        root.addView(Ui.sectionHeader(a, "DISPLAY & FRAME PACING"));
+        LinearLayout dispCard = Ui.card(a);
+        final Switch vsyncSwitch = new Switch(a);
+        vsyncSwitch.setChecked(prefs.getBoolean("vsync", true));
+        dispCard.addView(switchRow(a,
+                "VSync & ProMotion (120Hz+)",
+                "Synchronize CADisplayLink & swap interval to the host display's native refresh rate (up to 120Hz/144Hz). Disable for uncapped FPS.",
+                vsyncSwitch));
+        root.addView(dispCard);
+
+        // 4. Execution Policy
         root.addView(Ui.sectionHeader(a, "EXECUTION POLICY"));
         LinearLayout execCard = Ui.card(a);
 
@@ -170,6 +188,7 @@ public final class SettingsScreen {
                 boolean autoStub = autoStubSwitch.isChecked();
                 boolean traceHle = traceHleSwitch.isChecked();
                 boolean verbose = verboseSwitch.isChecked();
+                boolean vsync = vsyncSwitch.isChecked();
                 String level = verbose ? "debug" : "info";
 
                 prefs.edit()
@@ -177,10 +196,12 @@ public final class SettingsScreen {
                         .putBoolean("auto_stub", autoStub)
                         .putBoolean("trace_hle", traceHle)
                         .putBoolean("verbose_log", verbose)
+                        .putBoolean("vsync", vsync)
                         .putString("log_level", level)
                         .apply();
 
                 NativeBridge.applySettings(devId, autoStub, traceHle, level);
+                NativeBridge.setDisplayRefreshRate(vsync, prefs.getInt("refresh_rate_hz", 120));
             }
         };
 
@@ -208,6 +229,7 @@ public final class SettingsScreen {
         };
         traceHleSwitch.setOnCheckedChangeListener(toggleListener);
         verboseSwitch.setOnCheckedChangeListener(toggleListener);
+        vsyncSwitch.setOnCheckedChangeListener(toggleListener);
         autoStubSwitch.setOnCheckedChangeListener(toggleListener);
 
         // Save button

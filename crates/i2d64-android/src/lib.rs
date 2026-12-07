@@ -461,6 +461,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlRenderFrame(
     view_w: jint,
     view_h: jint,
 ) {
+    i2d64_hle::metal_vk::sync_host_orientation(view_w.max(1) as u32, view_h.max(1) as u32);
     let b = gl_blitter().lock().unwrap_or_else(|e| e.into_inner());
     if !b.loaded {
         return;
@@ -949,8 +950,9 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     let settings = current_settings();
     let model = settings.device_model();
 
-    // Clear any previous crash report and stop any previous session first.
+    // Clear any previous crash report, log buffers, and stop any previous session first.
     *last_crash_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    i2d64_log::clear_buffers();
     SESSION_RUNNING.store(false, Ordering::SeqCst);
     SESSION_PAUSED.store(false, Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -1034,7 +1036,17 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
     let _ = std::fs::create_dir_all(sandbox_home.join("Documents"));
     let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Preferences"));
     let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Caches"));
+    let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Application Support"));
     let _ = std::fs::create_dir_all(sandbox_home.join("tmp"));
+    let sys_ver_dir = sandbox_home.join("System").join("Library").join("CoreServices");
+    let _ = std::fs::create_dir_all(&sys_ver_dir);
+    let sys_ver_plist = sys_ver_dir.join("SystemVersion.plist");
+    if !sys_ver_plist.exists() {
+        let _ = std::fs::write(
+            &sys_ver_plist,
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>ProductBuildVersion</key>\n\t<string>21A329</string>\n\t<key>ProductName</key>\n\t<string>iPhone OS</string>\n\t<key>ProductVersion</key>\n\t<string>17.0</string>\n</dict>\n</plist>\n",
+        );
+    }
 
     let exec_path = app_dir.join(&info.executable_name);
     let exec_bytes = match std::fs::read(&exec_path) {
@@ -1295,8 +1307,24 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCurrentSettings(
     out.push_str(&format!("auto_stub={}\n", s.auto_stub as u8));
     out.push_str(&format!("trace_hle={}\n", s.trace_hle_calls as u8));
     out.push_str(&format!("verbose_log={}\n", s.verbose_log as u8));
+    out.push_str(&format!("vsync={}\n", s.vsync as u8));
+    out.push_str(&format!("refresh_rate={}\n", s.target_refresh_rate));
     out.push_str(&format!("log_level={}\n", sanitize(&s.log_level)));
     to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeSetDisplayRefreshRate(
+    _env: JNIEnv,
+    _class: JClass,
+    vsync: jboolean,
+    refresh_rate_hz: jint,
+) {
+    let mut guard = settings_lock().lock().unwrap_or_else(|e| e.into_inner());
+    guard.vsync = vsync != 0;
+    if refresh_rate_hz >= 30 {
+        guard.target_refresh_rate = (refresh_rate_hz as u32).clamp(30, 240);
+    }
 }
 
 #[no_mangle]

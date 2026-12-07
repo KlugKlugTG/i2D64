@@ -450,12 +450,23 @@ pub fn call_guest_function(
         if !env.memory.is_mapped(addr, 4) {
             return Err(GuestCallError::BadAddress(addr));
         }
+        let resolved_stack_top = if stack_top != 0 {
+            stack_top
+        } else {
+            let cur = env.threads.current_stack_top();
+            if cur != 0 {
+                cur
+            } else {
+                let _ = env.threads.register_current(&mut env.memory, true, addr, 0);
+                env.threads.current_stack_top()
+            }
+        };
         let local_marker: u64 = 0;
         let host_sp = (&local_marker as *const u64) as usize as GuestUSize;
-        let effective_top = if host_sp < stack_top && host_sp + 0x80_0000 >= stack_top {
+        let effective_top = if host_sp < resolved_stack_top && host_sp + 0x80_0000 >= resolved_stack_top {
             crate::mem::align_down(host_sp.saturating_sub(4096), 16)
         } else {
-            stack_top
+            resolved_stack_top
         };
         let sp = crate::mem::align_down(
             effective_top.saturating_sub(stack_args.len() as GuestUSize),
@@ -473,6 +484,9 @@ pub fn call_guest_function(
             }
         }
         regs.sp = sp;
+        if unsafe { CURRENT_ENV == 0 } {
+            set_current_env(env);
+        }
         ensure_signal_handlers_installed();
         clear_pending_signal_crash();
         // SAFETY: i2d64_call_guest_asm preserves host callee-saved

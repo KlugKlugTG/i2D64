@@ -123,6 +123,13 @@ public final class NativeBridge {
         }
     }
 
+    public static void setDisplayRefreshRate(boolean vsync, int refreshRateHz) {
+        if (!LOADED) return;
+        try {
+            nativeSetDisplayRefreshRate(vsync, refreshRateHz);
+        } catch (Throwable ignored) {}
+    }
+
     public static String startGame(String path, String extractRoot) {
         if (!LOADED) return "";
         try {
@@ -212,6 +219,8 @@ public final class NativeBridge {
 
     public static native String nativeApplySettings(
             String deviceId, boolean autoStub, boolean traceHle, String logLevel);
+
+    public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
 
     public static native String nativeStartGame(String path, String extractRoot);
 

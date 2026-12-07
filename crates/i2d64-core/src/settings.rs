@@ -222,6 +222,10 @@ pub struct Settings {
     /// substitute for implementing the symbol.
     pub auto_stub: bool,
     pub crash_reports_enabled: bool,
+    /// Synchronize guest frame pacing to the display refresh rate (`true` by default).
+    pub vsync: bool,
+    /// Host display refresh rate in Hz (e.g. 60, 90, 120, 144).
+    pub target_refresh_rate: u32,
     /// Reported iOS version (`UIDevice.systemVersion`).
     pub ios_version: String,
 }
@@ -244,6 +248,8 @@ impl Default for Settings {
             unimplemented_behavior: UnimplementedBehavior::StopWithReport,
             auto_stub: false,
             crash_reports_enabled: true,
+            vsync: true,
+            target_refresh_rate: 120,
             ios_version: "17.0".to_string(),
         }
     }
