@@ -13,6 +13,10 @@
 [![Rust 1.85](https://img.shields.io/badge/rust-1.85%2B-dea584.svg)](https://www.rust-lang.org)
 [![Platform](https://img.shields.io/badge/platform-Android%20arm64-green.svg)](#download)
 
+<br>
+
+[![Download APK](https://img.shields.io/badge/Download_APK-i2d64--debug.apk_(Direct_Download)-F74C00?style=for-the-badge&logo=android&logoColor=white)](https://github.com/RadekParek/i2D64/releases/download/dev-latest/i2d64-debug.apk)
+
 </div>
 
 ---
@@ -51,7 +55,7 @@ full guest execution with on-screen rendering (UIKit) is the current frontier �
 Grab the current dev build — a single APK, no zip:
 
 ➡️ **[`i2d64-debug.apk`](https://github.com/RadekParek/i2D64/releases/download/dev-latest/i2d64-debug.apk)**
-(from the rolling [`dev-latest`](https://github.com/RadekParek/i2D64/releases/tag/dev-latest) prerelease)
+(from the [`dev-latest`](https://github.com/RadekParek/i2D64/releases/tag/dev-latest) latest release)
 
 1. Install the APK on an **ARM64** Android device (allow installs from your browser/files app).
 2. Open i2D64 → **Library** → **Open .ipa…** and pick an `.ipa`, or copy `.ipa` files into

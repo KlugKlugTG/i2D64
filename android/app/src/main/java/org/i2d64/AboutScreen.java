@@ -70,7 +70,7 @@ final class AboutScreen extends LinearLayout {
         LinearLayout aboutCard = Ui.card(activity);
         aboutCard.addView(Ui.sectionTitle(activity, "ABOUT"));
         TextView about = Ui.text(activity,
-                "i2D64 is a high-level emulator in the spirit of HyperHLE: "
+                "i2D64 is an iOS high-level emulator written in Rust: "
                         + "instead of emulating the CPU, it loads iOS Mach-O binaries "
                         + "natively on ARM64 Android and re-implements the system "
                         + "libraries they call — Mach-O loading, dyld fixups (classic "
