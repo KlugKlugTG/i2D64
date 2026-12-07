@@ -14,6 +14,8 @@ crate-type = ["cdylib", "rlib"]
 i2d64-core = { path = "../i2d64-core" }
 i2d64-log = { path = "../i2d64-log" }
 i2d64-ipa = { path = "../i2d64-ipa" }
+i2d64-hle = { path = "../i2d64-hle" }
+libc = "0.2"
 jni = "0.21"
 
 [lints]

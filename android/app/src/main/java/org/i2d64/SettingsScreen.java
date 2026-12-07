@@ -3,27 +3,24 @@ package org.i2d64;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.os.Handler;
-import android.os.Looper;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Settings tab: emulated device model, debugging switches and log
- * level. Values persist in SharedPreferences and are pushed into
- * the Rust core via {@code NativeBridge.nativeApplySettings} —
- * the same call {@link #applyFromPrefs} makes at app start, so
- * the native side always matches what the UI shows.
+ * Emulator configuration screen: target iOS device hardware profile,
+ * HLE auto-stub and call tracing switches, and log verbosity.
  */
 final class SettingsScreen extends LinearLayout {
 
@@ -33,18 +30,35 @@ final class SettingsScreen extends LinearLayout {
     private static final String KEY_TRACE_HLE = "trace_hle";
     private static final String KEY_LOG_LEVEL = "log_level";
 
+    private static final String DEFAULT_DEVICE = "iphone15promax";
+    private static final String DEFAULT_LOG_LEVEL = "info";
     private static final String[] LOG_LEVELS = {"error", "warn", "info", "debug", "trace"};
 
-    private final Activity activity;
-    private final Handler main = new Handler(Looper.getMainLooper());
+    static final class DeviceOption {
+        final String id;
+        final String name;
+        final String machine;
+        final String points;
+        final String pixels;
 
-    private final List<String[]> devices = new ArrayList<>(); // id, name, machine, pts, scale, native
+        DeviceOption(String id, String name, String machine, String points, String pixels) {
+            this.id = id;
+            this.name = name;
+            this.machine = machine;
+            this.points = points;
+            this.pixels = pixels;
+        }
+    }
+
+    private final Activity activity;
+    private final List<DeviceOption> devices = new ArrayList<>();
+
     private Spinner deviceSpinner;
-    private TextView deviceInfo;
+    private TextView deviceSummary;
     private Switch autoStubSwitch;
-    private Switch traceSwitch;
-    private Spinner logSpinner;
-    private TextView statusText;
+    private Switch traceHleSwitch;
+    private Spinner logLevelSpinner;
+    private TextView statusBanner;
 
     SettingsScreen(Activity activity) {
         super(activity);
@@ -52,196 +66,249 @@ final class SettingsScreen extends LinearLayout {
         setOrientation(VERTICAL);
         setBackgroundColor(Ui.BG);
 
+        loadDeviceOptions();
+
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
         addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
         LinearLayout body = new LinearLayout(activity);
         body.setOrientation(VERTICAL);
-        int pad = Ui.dp(activity, 16);
-        body.setPadding(pad, pad, pad, pad);
+        int pad = Ui.dp(activity, 14);
+        body.setPadding(pad, Ui.dp(activity, 10), pad, pad);
         scroll.addView(body, new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
-        body.addView(Ui.title(activity, "Settings"));
-
-        // Device card.
+        body.addView(Ui.sectionHeader(activity, "Emulated iOS Hardware Profile"));
         LinearLayout deviceCard = Ui.card(activity);
-        deviceCard.addView(Ui.sectionTitle(activity, "EMULATED DEVICE"));
-        deviceSpinner = new Spinner(activity);
-        deviceSpinner.setBackground(Ui.rounded(activity, 0xFF2A2A2A, Ui.CARD_STROKE, 10));
-        deviceCard.addView(deviceSpinner, Ui.withTopMargin(activity, 10));
-        deviceInfo = Ui.text(activity, "", 12, Ui.TEXT_DIM);
-        deviceCard.addView(deviceInfo, Ui.withTopMargin(activity, 8));
-        body.addView(deviceCard, Ui.withTopMargin(activity, 14));
+        deviceCard.addView(Ui.title(activity, "Target Device Model", 15));
+        TextView devDesc = Ui.body(activity,
+                "Configures UIScreen bounds, retina scale factor, and sysctl hw.machine.");
+        devDesc.setPadding(0, Ui.dp(activity, 4), 0, Ui.dp(activity, 10));
+        deviceCard.addView(devDesc);
 
-        // Debugging card.
-        LinearLayout debugCard = Ui.card(activity);
-        debugCard.addView(Ui.sectionTitle(activity, "DEBUGGING"));
-
-        autoStubSwitch = new Switch(activity);
-        autoStubSwitch.setText("Auto-stub missing symbols");
-        autoStubSwitch.setTextColor(Ui.TEXT);
-        autoStubSwitch.setTextSize(15);
-        debugCard.addView(autoStubSwitch, Ui.withTopMargin(activity, 10));
-        debugCard.addView(Ui.text(activity,
-                "When a game calls a not-yet-implemented function, fake a return of 0 and keep running. Every faked call is logged. Debugging aid — off by default.",
-                12, Ui.TEXT_DIM), Ui.withTopMargin(activity, 4));
-
-        traceSwitch = new Switch(activity);
-        traceSwitch.setText("Trace HLE calls");
-        traceSwitch.setTextColor(Ui.TEXT);
-        traceSwitch.setTextSize(15);
-        debugCard.addView(traceSwitch, Ui.withTopMargin(activity, 14));
-        debugCard.addView(Ui.text(activity,
-                "Record every guest→host call in the Logs tab.",
-                12, Ui.TEXT_DIM), Ui.withTopMargin(activity, 4));
-
-        TextView logLabel = Ui.text(activity, "Log level", 15, Ui.TEXT);
-        debugCard.addView(logLabel, Ui.withTopMargin(activity, 14));
-        logSpinner = new Spinner(activity);
-        logSpinner.setBackground(Ui.rounded(activity, 0xFF2A2A2A, Ui.CARD_STROKE, 10));
-        debugCard.addView(logSpinner, Ui.withTopMargin(activity, 6));
-        body.addView(debugCard, Ui.withTopMargin(activity, 12));
-
-        Button save = Ui.primaryButton(activity, "Apply settings");
-        save.setOnClickListener(v -> applyAndSave());
-        body.addView(save, Ui.withTopMargin(activity, 16));
-
-        statusText = Ui.text(activity, "", 13, Ui.TEXT_DIM);
-        body.addView(statusText, Ui.withTopMargin(activity, 10));
-
-        loadDevicesAndPrefs();
-    }
-
-    private void loadDevicesAndPrefs() {
-        SharedPreferences prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        String savedDevice = prefs.getString(KEY_DEVICE, "");
-        boolean savedAutoStub = prefs.getBoolean(KEY_AUTO_STUB, false);
-        boolean savedTrace = prefs.getBoolean(KEY_TRACE_HLE, false);
-        String savedLevel = prefs.getString(KEY_LOG_LEVEL, "info");
-
-        new Thread(() -> {
-            List<String[]> parsed = new ArrayList<>();
-            try {
-                String raw = NativeBridge.nativeDeviceModels();
-                if (raw != null) {
-                    for (String line : raw.split("\n")) {
-                        String[] f = line.split("\t", -1);
-                        if (f.length >= 8) {
-                            parsed.add(f);
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
-            }
-            if (parsed.isEmpty()) {
-                parsed.add(new String[]{"iphone15promax", "iPhone 15 Pro Max", "iPhone16,2",
-                        "393", "852", "3", "1179", "2556"});
-            }
-            List<String[]> devicesCopy = parsed;
-            main.post(() -> {
-                devices.clear();
-                devices.addAll(devicesCopy);
-                List<String> names = new ArrayList<>();
-                int selected = 0;
-                for (int i = 0; i < devices.size(); i++) {
-                    names.add(devices.get(i)[1]);
-                    if (devices.get(i)[0].equals(savedDevice)) {
-                        selected = i;
-                    }
-                }
-                ArrayAdapter<String> adapter = new ArrayAdapter<>(
-                        activity, android.R.layout.simple_spinner_item, names);
-                adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-                deviceSpinner.setAdapter(adapter);
-                deviceSpinner.setSelection(selected);
-                deviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                    @Override
-                    public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                        updateDeviceInfo(pos);
-                    }
-
-                    @Override
-                    public void onNothingSelected(AdapterView<?> parent) {
-                    }
-                });
-                updateDeviceInfo(selected);
-
-                ArrayAdapter<String> logAdapter = new ArrayAdapter<>(
-                        activity, android.R.layout.simple_spinner_item, LOG_LEVELS);
-                logAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-                logSpinner.setAdapter(logAdapter);
-                for (int i = 0; i < LOG_LEVELS.length; i++) {
-                    if (LOG_LEVELS[i].equals(savedLevel)) {
-                        logSpinner.setSelection(i);
-                        break;
-                    }
-                }
-
-                autoStubSwitch.setChecked(savedAutoStub);
-                traceSwitch.setChecked(savedTrace);
-            });
-        }).start();
-    }
-
-    private void updateDeviceInfo(int pos) {
-        if (pos < 0 || pos >= devices.size()) {
-            deviceInfo.setText("");
-            return;
+        String[] names = new String[devices.size()];
+        for (int i = 0; i < devices.size(); i++) {
+            names[i] = devices.get(i).name + "  (" + devices.get(i).pixels + ")";
         }
-        String[] d = devices.get(pos);
-        deviceInfo.setText(d[2] + "  ·  " + d[3] + "×" + d[4] + " pts @"
-                + d[5] + "x  ·  native " + d[6] + "×" + d[7] + " px");
+        deviceSpinner = styledSpinner(names);
+        deviceCard.addView(deviceSpinner, new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+
+        deviceSummary = Ui.mono(activity, "", 12);
+        deviceSummary.setTextColor(Ui.TEXT_SUB);
+        deviceSummary.setPadding(0, Ui.dp(activity, 8), 0, 0);
+        deviceCard.addView(deviceSummary);
+
+        deviceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
+                if (pos >= 0 && pos < devices.size()) {
+                    DeviceOption d = devices.get(pos);
+                    deviceSummary.setText(d.machine + "  |  " + d.points + " pts  |  " + d.pixels + " px");
+                }
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        body.addView(deviceCard);
+
+        // HLE & Compatibility
+        body.addView(Ui.sectionHeader(activity, "HLE Execution & Compatibility"));
+        LinearLayout hleCard = Ui.card(activity);
+
+        autoStubSwitch = addSwitchRow(hleCard,
+                "Auto-stub Unimplemented Symbols",
+                "Recommended for 64-bit games: returns 0 for unimplemented optional symbols and logs each hit instead of halting.");
+        hleCard.addView(Ui.divider(activity));
+        traceHleSwitch = addSwitchRow(hleCard,
+                "Trace Guest HLE Calls",
+                "Records every guest-to-host HLE function call into the ring buffer in the Logs tab.");
+        body.addView(hleCard);
+
+        // Logging
+        body.addView(Ui.sectionHeader(activity, "Diagnostics Verbosity"));
+        LinearLayout logCard = Ui.card(activity);
+        logCard.addView(Ui.title(activity, "Minimum Log Level", 15));
+        TextView logDesc = Ui.body(activity, "Controls detail written to the runtime log buffer.");
+        logDesc.setPadding(0, Ui.dp(activity, 4), 0, Ui.dp(activity, 10));
+        logCard.addView(logDesc);
+        logLevelSpinner = styledSpinner(LOG_LEVELS);
+        logCard.addView(logLevelSpinner, new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        body.addView(logCard);
+
+        // Save / Reset buttons
+        LinearLayout btnRow = new LinearLayout(activity);
+        btnRow.setOrientation(HORIZONTAL);
+        LayoutParams brLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        brLp.topMargin = Ui.dp(activity, 14);
+        btnRow.setLayoutParams(brLp);
+
+        TextView saveBtn = Ui.primaryButton(activity, "SAVE & APPLY");
+        saveBtn.setOnClickListener(v -> saveAndApply());
+        LayoutParams s1 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.2f);
+        s1.rightMargin = Ui.dp(activity, 6);
+        btnRow.addView(saveBtn, s1);
+
+        TextView resetBtn = Ui.secondaryButton(activity, "RESET DEFAULTS");
+        resetBtn.setOnClickListener(v -> resetDefaults());
+        LayoutParams s2 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 0.8f);
+        s2.leftMargin = Ui.dp(activity, 6);
+        btnRow.addView(resetBtn, s2);
+        body.addView(btnRow);
+
+        statusBanner = Ui.mono(activity, "", 11);
+        statusBanner.setTextColor(Ui.OK);
+        statusBanner.setPadding(Ui.dp(activity, 2), Ui.dp(activity, 10), Ui.dp(activity, 2), 0);
+        body.addView(statusBanner);
+
+        loadControlsFromPrefs();
     }
 
-    private void applyAndSave() {
-        int pos = deviceSpinner.getSelectedItemPosition();
-        String deviceId = (pos >= 0 && pos < devices.size()) ? devices.get(pos)[0] : "";
-        String deviceName = (pos >= 0 && pos < devices.size()) ? devices.get(pos)[1] : "";
-        boolean autoStub = autoStubSwitch.isChecked();
-        boolean trace = traceSwitch.isChecked();
-        int lvlPos = logSpinner.getSelectedItemPosition();
-        String level = (lvlPos >= 0 && lvlPos < LOG_LEVELS.length) ? LOG_LEVELS[lvlPos] : "info";
+    private Switch addSwitchRow(LinearLayout parent, String title, String subtitle) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
 
-        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_DEVICE, deviceId)
+        LinearLayout textCol = new LinearLayout(activity);
+        textCol.setOrientation(VERTICAL);
+        textCol.setLayoutParams(new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        textCol.addView(Ui.title(activity, title, 14));
+        TextView sub = Ui.body(activity, subtitle);
+        sub.setPadding(0, Ui.dp(activity, 3), Ui.dp(activity, 8), 0);
+        textCol.addView(sub);
+        row.addView(textCol);
+
+        Switch sw = new Switch(activity);
+        row.addView(sw);
+        parent.addView(row);
+        return sw;
+    }
+
+    private Spinner styledSpinner(String[] items) {
+        Spinner s = new Spinner(activity);
+        s.setBackground(Ui.roundedBox(activity, Ui.CARD_ALT, Ui.BORDER, 10));
+        int p = Ui.dp(activity, 10);
+        s.setPadding(p, p, p, p);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(
+                activity, android.R.layout.simple_spinner_item, items) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                if (v instanceof TextView) {
+                    ((TextView) v).setTextColor(Ui.TEXT);
+                    ((TextView) v).setTextSize(14);
+                }
+                return v;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                View v = super.getDropDownView(position, convertView, parent);
+                v.setBackgroundColor(Ui.CARD_ALT);
+                if (v instanceof TextView) {
+                    TextView tv = (TextView) v;
+                    tv.setTextColor(Ui.TEXT);
+                    int dp = Ui.dp(activity, 12);
+                    tv.setPadding(dp, dp, dp, dp);
+                }
+                return v;
+            }
+        };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        s.setAdapter(adapter);
+        return s;
+    }
+
+    private void loadDeviceOptions() {
+        devices.clear();
+        String raw = NativeBridge.nativeDeviceModels();
+        if (raw != null) {
+            for (String line : raw.split("\n")) {
+                if (line.isEmpty()) {
+                    continue;
+                }
+                String[] f = line.split("\t", -1);
+                if (f.length >= 8) {
+                    devices.add(new DeviceOption(
+                            f[0], f[1], f[2],
+                            f[3] + "x" + f[4] + " @" + f[5] + "x",
+                            f[6] + "x" + f[7]));
+                }
+            }
+        }
+        if (devices.isEmpty()) {
+            devices.add(new DeviceOption(DEFAULT_DEVICE, "iPhone 15 Pro Max",
+                    "iPhone16,2", "430x932 @3x", "1290x2796"));
+        }
+    }
+
+    private void loadControlsFromPrefs() {
+        SharedPreferences sp = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String devId = sp.getString(KEY_DEVICE, DEFAULT_DEVICE);
+        boolean autoStub = sp.getBoolean(KEY_AUTO_STUB, true);
+        boolean traceHle = sp.getBoolean(KEY_TRACE_HLE, false);
+        String level = sp.getString(KEY_LOG_LEVEL, DEFAULT_LOG_LEVEL);
+
+        int devIdx = 0;
+        for (int i = 0; i < devices.size(); i++) {
+            if (devices.get(i).id.equals(devId)) {
+                devIdx = i;
+                break;
+            }
+        }
+        deviceSpinner.setSelection(devIdx);
+        autoStubSwitch.setChecked(autoStub);
+        traceHleSwitch.setChecked(traceHle);
+
+        int lvlIdx = 2;
+        for (int i = 0; i < LOG_LEVELS.length; i++) {
+            if (LOG_LEVELS[i].equalsIgnoreCase(level)) {
+                lvlIdx = i;
+                break;
+            }
+        }
+        logLevelSpinner.setSelection(lvlIdx);
+    }
+
+    private void saveAndApply() {
+        int devIdx = deviceSpinner.getSelectedItemPosition();
+        String devId = (devIdx >= 0 && devIdx < devices.size())
+                ? devices.get(devIdx).id : DEFAULT_DEVICE;
+        boolean autoStub = autoStubSwitch.isChecked();
+        boolean traceHle = traceHleSwitch.isChecked();
+        int lvlIdx = logLevelSpinner.getSelectedItemPosition();
+        String level = (lvlIdx >= 0 && lvlIdx < LOG_LEVELS.length)
+                ? LOG_LEVELS[lvlIdx] : DEFAULT_LOG_LEVEL;
+
+        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DEVICE, devId)
                 .putBoolean(KEY_AUTO_STUB, autoStub)
-                .putBoolean(KEY_TRACE_HLE, trace)
+                .putBoolean(KEY_TRACE_HLE, traceHle)
                 .putString(KEY_LOG_LEVEL, level)
                 .apply();
 
-        statusText.setText("Applying…");
-        new Thread(() -> {
-            String result;
-            try {
-                result = NativeBridge.nativeApplySettings(deviceId, autoStub, trace, level);
-            } catch (Throwable t) {
-                result = null;
-            }
-            String msg = result != null && result.startsWith("OK")
-                    ? "Applied: " + deviceName + " (log level " + level + ")"
-                    : "Saved — native core did not confirm";
-            main.post(() -> statusText.setText(msg));
-        }).start();
+        String res = NativeBridge.nativeApplySettings(devId, autoStub, traceHle, level);
+        statusBanner.setText("Applied: " + (res != null ? res.replace('\t', ' ') : devId));
+        Toast.makeText(activity, "Settings applied", Toast.LENGTH_SHORT).show();
     }
 
-    /**
-     * Push persisted settings into the native core. Called from
-     * {@code MainActivity.onCreate} so the core matches the UI
-     * from the first frame.
-     */
+    private void resetDefaults() {
+        activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().clear().apply();
+        loadControlsFromPrefs();
+        saveAndApply();
+    }
+
     static void applyFromPrefs(Context ctx) {
-        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        try {
-            NativeBridge.nativeApplySettings(
-                    prefs.getString(KEY_DEVICE, ""),
-                    prefs.getBoolean(KEY_AUTO_STUB, false),
-                    prefs.getBoolean(KEY_TRACE_HLE, false),
-                    prefs.getString(KEY_LOG_LEVEL, "info"));
-        } catch (Throwable ignored) {
-            // Native lib unavailable (e.g. preview builds) — the
-            // shell still renders; About explains the state.
-        }
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String devId = sp.getString(KEY_DEVICE, DEFAULT_DEVICE);
+        boolean autoStub = sp.getBoolean(KEY_AUTO_STUB, true);
+        boolean traceHle = sp.getBoolean(KEY_TRACE_HLE, false);
+        String level = sp.getString(KEY_LOG_LEVEL, DEFAULT_LOG_LEVEL);
+        NativeBridge.nativeApplySettings(devId, autoStub, traceHle, level);
     }
 }

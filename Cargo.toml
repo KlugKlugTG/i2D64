@@ -27,4 +27,7 @@ unused = "warn"
 all = "warn"
 
 [profile.release]
-opt-level = 3
+opt-level = 2
+codegen-units = 16
+debug = false
+strip = "symbols"

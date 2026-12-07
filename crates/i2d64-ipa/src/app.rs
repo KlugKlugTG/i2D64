@@ -82,54 +82,185 @@ fn decode_icon(data: &[u8]) -> Option<Image> {
     Some(image.scaled(256))
 }
 
-/// Pick the best icon file name from Info.plist + directory listing.
-fn icon_candidates(info: &PlistValue, available: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let push = |out: &mut Vec<String>, name: &str| {
-        if !name.is_empty() && !out.iter().any(|n| n == name) {
-            out.push(name.to_string());
+/// Extract embedded PNG/CgBI or JPEG icon from a compiled Xcode `Assets.car`
+/// (BOM / CoreTheme archive) when an app stores its `AppIcon` inside `Assets.car`.
+fn extract_icon_from_assets_car(car: &[u8]) -> Option<Image> {
+    let mut best: Option<Image> = None;
+    let png_sig = b"\x89PNG\r\n\x1a\n";
+    let mut i = 0usize;
+    while i + 32 < car.len() {
+        if &car[i..i + 8] == png_sig {
+            // Walk PNG chunks from `i` to find the end of IEND.
+            let mut pos = i + 8;
+            let mut end_pos = None;
+            while pos + 12 <= car.len() {
+                let len = u32::from_be_bytes([car[pos], car[pos + 1], car[pos + 2], car[pos + 3]]) as usize;
+                let ctype = &car[pos + 4..pos + 8];
+                let next = pos.saturating_add(12).saturating_add(len);
+                if next > car.len() || len > 16 * 1024 * 1024 {
+                    break;
+                }
+                if ctype == b"IEND" {
+                    end_pos = Some(next);
+                    break;
+                }
+                pos = next;
+            }
+            if let Some(end) = end_pos {
+                if let Ok(img) = png::decode(&car[i..end]) {
+                    let is_square = img.width.abs_diff(img.height) <= 4;
+                    if is_square && img.width >= 29 && img.width <= 1024 {
+                        let replace = match &best {
+                            None => true,
+                            Some(cur) => img.width > cur.width,
+                        };
+                        if replace {
+                            best = Some(img);
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
         }
-    };
-    // CFBundleIcons -> CFBundlePrimaryIcon -> CFBundleIconFiles.
-    if let Some(icons) = info.get("CFBundleIcons") {
-        if let Some(primary) = icons.get("CFBundlePrimaryIcon") {
-            if let Some(files) = primary.get("CFBundleIconFiles").and_then(|v| v.as_array()) {
-                for f in files.iter().rev() {
-                    if let Some(s) = f.as_str() {
-                        push(&mut out, s);
+        // Also check Apple CoreTheme "CELM" ("MLEC" LE) raw/zlib BGRA renditions.
+        if i + 36 <= car.len() && &car[i..i + 4] == b"MLEC" {
+            // CSI header precedes CELM in BOM renditions; check common icon dims.
+            let comp_type = u32::from_le_bytes([car[i + 8], car[i + 9], car[i + 10], car[i + 11]]);
+            let payload_len = u32::from_le_bytes([car[i + 12], car[i + 13], car[i + 14], car[i + 15]]) as usize;
+            let payload_start = i + 16;
+            if payload_len > 0 && payload_len <= 4 * 1024 * 1024 && payload_start + payload_len <= car.len() {
+                let payload = &car[payload_start..payload_start + payload_len];
+                let decoded_raw = if comp_type == 0 {
+                    Some(payload.to_vec())
+                } else {
+                    crate::inflate::zlib_decompress(payload, 1024 * 1024 * 4)
+                        .or_else(|_| crate::inflate::inflate(payload, 1024 * 1024 * 4))
+                        .ok()
+                };
+                if let Some(raw) = decoded_raw {
+                    for &dim in &[180u32, 167, 152, 120, 114, 87, 80, 76, 60, 58, 57, 40] {
+                        let expected = (dim * dim * 4) as usize;
+                        // Row stride in CoreTheme is aligned to 64 bytes or tightly packed.
+                        let aligned_row = ((dim * 4 + 63) & !63) as usize;
+                        let expected_aligned = aligned_row * dim as usize;
+                        if raw.len() == expected || raw.len() == expected_aligned {
+                            let stride = if raw.len() == expected_aligned { aligned_row } else { (dim * 4) as usize };
+                            let mut rgba = vec![0u8; expected];
+                            for y in 0..dim as usize {
+                                for x in 0..dim as usize {
+                                    let s = y * stride + x * 4;
+                                    let d = (y * dim as usize + x) * 4;
+                                    let (b, g, r, a) = (raw[s], raw[s + 1], raw[s + 2], raw[s + 3]);
+                                    rgba[d] = r;
+                                    rgba[d + 1] = g;
+                                    rgba[d + 2] = b;
+                                    rgba[d + 3] = a;
+                                }
+                            }
+                            let img = Image { width: dim, height: dim, rgba };
+                            let replace = match &best {
+                                None => true,
+                                Some(cur) => img.width > cur.width,
+                            };
+                            if replace {
+                                best = Some(img);
+                            }
+                            break;
+                        }
                     }
                 }
             }
         }
+        i += 1;
     }
-    if let Some(files) = info.get("CFBundleIconFiles").and_then(|v| v.as_array()) {
-        for f in files.iter().rev() {
-            if let Some(s) = f.as_str() {
+    best.map(|img| img.scaled(256))
+}
+
+/// Pick the best icon file name from Info.plist + directory listing.
+fn icon_candidates(info: &PlistValue, available: &[String]) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let push = |list: &mut Vec<String>, name: &str| {
+        if !name.is_empty() && !list.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            list.push(name.to_string());
+        }
+    };
+    for key in ["CFBundleIcons", "CFBundleIcons~ipad", "CFBundleIcons~iphone"] {
+        if let Some(icons) = info.get(key) {
+            if let Some(primary) = icons.get("CFBundlePrimaryIcon") {
+                if let Some(files) = primary.get("CFBundleIconFiles").and_then(|v| v.as_array()) {
+                    for f in files.iter().rev() {
+                        if let Some(s) = f.as_str() {
+                            push(&mut out, s);
+                            push(&mut prefixes, s);
+                        }
+                    }
+                }
+                if let Some(icon_name) = primary.get("CFBundleIconName").and_then(|v| v.as_str()) {
+                    push(&mut out, icon_name);
+                    push(&mut prefixes, icon_name);
+                }
+            } else if let Some(s) = icons.as_str() {
                 push(&mut out, s);
+                push(&mut prefixes, s);
             }
         }
     }
-    if let Some(s) = info.get("CFBundleIconFile").and_then(|v| v.as_str()) {
-        push(&mut out, s);
+    for key in ["CFBundleIconFiles", "CFBundleIconFiles~ipad", "CFBundleIconFiles~iphone"] {
+        if let Some(files) = info.get(key).and_then(|v| v.as_array()) {
+            for f in files.iter().rev() {
+                if let Some(s) = f.as_str() {
+                    push(&mut out, s);
+                    push(&mut prefixes, s);
+                }
+            }
+        }
     }
-    // Filename patterns, preferring larger (@3x/@2x) variants.
+    for key in ["CFBundleIconFile", "CFBundleIconName"] {
+        if let Some(s) = info.get(key).and_then(|v| v.as_str()) {
+            push(&mut out, s);
+            push(&mut prefixes, s);
+        }
+    }
+    push(&mut prefixes, "AppIcon");
+    push(&mut prefixes, "Icon");
+    push(&mut prefixes, "iTunesArtwork");
+
+    // Match any available file in the bundle against candidate prefixes
+    // or icon/artwork keywords, preferring @3x -> @2x -> 60x60/76x76 -> rest.
     let mut patterned: Vec<&String> = available
         .iter()
         .filter(|n| {
-            let lower = n.to_ascii_lowercase();
-            (lower.starts_with("appicon") || lower.starts_with("icon"))
-                && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg"))
+            let base = n.rsplit('/').next().unwrap_or(n);
+            let lower = base.to_ascii_lowercase();
+            let is_img = lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.starts_with("itunesartwork");
+            if !is_img {
+                return false;
+            }
+            prefixes
+                .iter()
+                .any(|p| lower.starts_with(&p.to_ascii_lowercase()))
+                || lower.contains("appicon")
+                || lower.contains("icon")
+                || lower.contains("artwork")
         })
         .collect();
     patterned.sort_by_key(|n| {
         let lower = n.to_ascii_lowercase();
-        if lower.contains("@3x") {
+        let scale_rank = if lower.contains("@3x") || lower.contains("180") || lower.contains("120") {
             0
-        } else if lower.contains("@2x") {
+        } else if lower.contains("@2x") || lower.contains("152") || lower.contains("114") {
             1
-        } else {
+        } else if lower.contains("60x60") || lower.contains("76x76") {
             2
-        }
+        } else {
+            3
+        };
+        (scale_rank, std::cmp::Reverse(n.len()))
     });
     for n in patterned {
         push(&mut out, n);
@@ -220,6 +351,11 @@ pub fn scan_app_dir(app_dir: &Path) -> Result<AppInfo, AppError> {
             break;
         }
     }
+    if icon.is_none() {
+        if let Ok(car_bytes) = std::fs::read(app_dir.join("Assets.car")) {
+            icon = extract_icon_from_assets_car(&car_bytes);
+        }
+    }
 
     let mut info = AppInfo {
         title: executable_name.clone(),
@@ -249,8 +385,29 @@ fn icon_name_variants(candidate: &str) -> Vec<String> {
         !ext.contains('/') && ext.len() <= 5 && !candidate.ends_with('/')
     });
     if !has_ext {
-        for ext in [".png", "@2x.png", "@3x.png", ".jpg", "@2x.jpg", "@3x.jpg"] {
-            out.push(format!("{candidate}{ext}"));
+        for suffix in [
+            "@3x.png",
+            "@2x.png",
+            ".png",
+            "@3x~iphone.png",
+            "@2x~iphone.png",
+            "~iphone.png",
+            "@2x~ipad.png",
+            "~ipad.png",
+            "60x60@3x.png",
+            "60x60@2x.png",
+            "76x76@2x~ipad.png",
+            "76x76@2x.png",
+            "40x40@3x.png",
+            "40x40@2x.png",
+            "-60@3x.png",
+            "-60@2x.png",
+            "-76@2x.png",
+            "@3x.jpg",
+            "@2x.jpg",
+            ".jpg",
+        ] {
+            out.push(format!("{candidate}{suffix}"));
         }
     }
     out
@@ -305,11 +462,12 @@ pub fn scan_ipa_bytes(data: &[u8], source_path: PathBuf) -> Result<AppInfo, AppE
         .map_err(|e| AppError::BadZip(e.to_string()))?;
     let (report, encrypted, swift) = analyze_executable(&exec_data)?;
 
+    let prefix_slash = format!("{app_prefix}/");
     let available: Vec<String> = archive
         .entry_names()
         .filter_map(|n| {
-            n.strip_prefix(&format!("{app_prefix}/"))
-                .and_then(|rest| rest.split('/').next())
+            n.strip_prefix(&prefix_slash)
+                .filter(|rest| !rest.is_empty() && !rest.ends_with('/'))
                 .map(|s| s.to_string())
         })
         .collect();
@@ -326,6 +484,41 @@ pub fn scan_ipa_bytes(data: &[u8], source_path: PathBuf) -> Result<AppInfo, AppE
         }
         if icon.is_some() {
             break;
+        }
+    }
+    // Check root iTunesArtwork@2x / iTunesArtwork in the IPA archive.
+    if icon.is_none() {
+        for art in ["iTunesArtwork@2x", "iTunesArtwork", "iTunesArtwork.png", "iTunesArtwork.jpg"] {
+            if let Ok(bytes) = archive.read_entry(art, MAX_ICON_BYTES) {
+                if let Some(img) = decode_icon(&bytes) {
+                    icon = Some(img);
+                    break;
+                }
+            }
+        }
+    }
+    // Check compiled Assets.car inside the .app bundle.
+    if icon.is_none() {
+        let car_path = format!("{app_prefix}/Assets.car");
+        if let Ok(car_bytes) = archive.read_entry(&car_path, MAX_ICON_BYTES) {
+            icon = extract_icon_from_assets_car(&car_bytes);
+        }
+    }
+    // Final fallback: scan any square-ish PNG/JPEG inside the .app bundle.
+    if icon.is_none() {
+        for rel in &available {
+            let lower = rel.to_ascii_lowercase();
+            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                let path = format!("{app_prefix}/{rel}");
+                if let Ok(bytes) = archive.read_entry(&path, 4 * 1024 * 1024) {
+                    if let Some(img) = decode_icon(&bytes) {
+                        if img.width.abs_diff(img.height) <= 8 && img.width >= 32 {
+                            icon = Some(img);
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -388,6 +581,73 @@ pub fn scan_directory(dir: &Path) -> (Vec<AppInfo>, Vec<(PathBuf, AppError)>) {
     }
     apps.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
     (apps, errors)
+}
+
+/// Extract `Payload/<Name>.app` from an `.ipa` archive into `dest_root`
+/// so the loader and guest filesystem APIs (`open`, `fopen`, `NSBundle`)
+/// can access the executable, bundled `Frameworks/`, and game assets
+/// directly on disk. If already extracted and up-to-date, returns the
+/// existing `.app` directory immediately.
+pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf, AppError> {
+    if ipa_path.is_dir() {
+        return Ok(ipa_path.to_path_buf());
+    }
+    let data = std::fs::read(ipa_path).map_err(|e| AppError::Io(e.to_string()))?;
+    let archive = ZipArchive::new(&data).map_err(|e| AppError::BadZip(e.to_string()))?;
+    let mut app_prefix: Option<String> = None;
+    for name in archive.entry_names() {
+        if let Some(rest) = name.strip_prefix("Payload/") {
+            if let Some(app) = rest.strip_suffix("/Info.plist") {
+                if app.ends_with(".app") && !app.contains('/') {
+                    app_prefix = Some(format!("Payload/{app}"));
+                    break;
+                }
+            }
+        }
+    }
+    let prefix = app_prefix.ok_or(AppError::NoAppBundle)?;
+    let app_folder_name = prefix.strip_prefix("Payload/").unwrap_or("App.app");
+    let stem = ipa_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "game".to_string());
+    let container_dir = dest_root.join(format!("{stem}_container"));
+    let target_app_dir = container_dir.join(app_folder_name);
+    let stamp_file = container_dir.join(".extracted_ok");
+
+    // Also create standard iOS sandbox directories next to the bundle.
+    for sub in ["Documents", "Library", "Library/Caches", "Library/Preferences", "tmp"] {
+        let _ = std::fs::create_dir_all(container_dir.join(sub));
+    }
+
+    if stamp_file.is_file() && target_app_dir.join("Info.plist").is_file() {
+        return Ok(target_app_dir);
+    }
+
+    let _ = std::fs::create_dir_all(&target_app_dir);
+    let prefix_slash = format!("{prefix}/");
+    let names: Vec<String> = archive.entry_names().map(|s| s.to_string()).collect();
+    for entry_name in names {
+        let Some(rel) = entry_name.strip_prefix(&prefix_slash) else {
+            continue;
+        };
+        if rel.is_empty() || rel.contains("..") {
+            continue;
+        }
+        let out_path = target_app_dir.join(rel);
+        if entry_name.ends_with('/') {
+            let _ = std::fs::create_dir_all(&out_path);
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = archive.read_entry(&entry_name, MAX_ENTRY_BYTES) {
+            let _ = std::fs::write(&out_path, &bytes);
+        }
+    }
+    let _ = std::fs::write(&stamp_file, b"ok");
+    Ok(target_app_dir)
 }
 
 #[cfg(test)]

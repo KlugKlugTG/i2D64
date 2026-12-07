@@ -1,90 +1,77 @@
 package org.i2d64;
 
 import android.app.Activity;
-import android.os.Handler;
-import android.os.Looper;
-import android.widget.Button;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
- * Logs tab: the native core's buffered log lines plus the traced
- * guest→host calls, fetched live from {@code i2d64-log} through
- * {@code NativeBridge.nativeGetLogs}.
+ * Live runtime log and traced HLE call ring buffer viewer.
  */
 final class LogsScreen extends LinearLayout {
 
     private final Activity activity;
-    private final Handler main = new Handler(Looper.getMainLooper());
-
-    private TextView logText;
-    private ScrollView scrollView;
+    private final TextView logText;
 
     LogsScreen(Activity activity) {
         super(activity);
         this.activity = activity;
         setOrientation(VERTICAL);
         setBackgroundColor(Ui.BG);
-        int pad = Ui.dp(activity, 16);
-        setPadding(pad, pad, pad, pad);
+        int pad = Ui.dp(activity, 14);
+        setPadding(pad, Ui.dp(activity, 10), pad, pad);
 
-        LinearLayout header = new LinearLayout(activity);
-        header.setOrientation(HORIZONTAL);
-        header.addView(Ui.title(activity, "Logs"),
-                new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout toolbar = new LinearLayout(activity);
+        toolbar.setOrientation(HORIZONTAL);
+        LayoutParams tbLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        tbLp.bottomMargin = Ui.dp(activity, 10);
+        toolbar.setLayoutParams(tbLp);
 
-        Button refresh = Ui.ghostButton(activity, "Refresh");
-        refresh.setOnClickListener(v -> refresh());
-        header.addView(refresh);
+        TextView refreshBtn = Ui.primaryButton(activity, "REFRESH");
+        refreshBtn.setOnClickListener(v -> refresh());
+        LayoutParams b1 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+        b1.rightMargin = Ui.dp(activity, 6);
+        toolbar.addView(refreshBtn, b1);
 
-        Button clear = Ui.ghostButton(activity, "Clear");
-        LayoutParams clearLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        clearLp.leftMargin = Ui.dp(activity, 8);
-        clear.setLayoutParams(clearLp);
-        clear.setOnClickListener(v -> {
-            new Thread(() -> {
-                try {
-                    NativeBridge.nativeClearLogs();
-                } catch (Throwable ignored) {
-                }
-                main.post(this::refresh);
-            }).start();
+        TextView copyBtn = Ui.secondaryButton(activity, "COPY");
+        copyBtn.setOnClickListener(v -> copyToClipboard());
+        LayoutParams b2 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+        b2.rightMargin = Ui.dp(activity, 6);
+        toolbar.addView(copyBtn, b2);
+
+        TextView clearBtn = Ui.secondaryButton(activity, "CLEAR");
+        clearBtn.setOnClickListener(v -> {
+            NativeBridge.nativeClearLogs();
+            refresh();
         });
-        header.addView(clear);
-        addView(header, Ui.matchWidth(activity));
+        LayoutParams b3 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
+        toolbar.addView(clearBtn, b3);
+        addView(toolbar);
 
-        scrollView = new ScrollView(activity);
-        scrollView.setBackground(Ui.roundCard(activity));
-        logText = Ui.mono(activity, "Loading…", 11);
-        logText.setLineSpacing(Ui.dp(activity, 2), 1f);
-        int innerPad = Ui.dp(activity, 12);
-        logText.setPadding(innerPad, innerPad, innerPad, innerPad);
-        scrollView.addView(logText, new LayoutParams(
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setFillViewport(true);
+        LinearLayout card = Ui.card(activity);
+        logText = Ui.mono(activity, "", 11);
+        card.addView(logText);
+        scroll.addView(card, new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        LayoutParams scrollLp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
-        scrollLp.topMargin = Ui.dp(activity, 12);
-        addView(scrollView, scrollLp);
-    }
-
-    /** Called by the host every time this tab becomes visible. */
-    void onShow() {
-        refresh();
+        addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
     }
 
     void refresh() {
-        new Thread(() -> {
-            String text;
-            try {
-                text = NativeBridge.nativeGetLogs();
-            } catch (Throwable t) {
-                text = null;
-            }
-            String result = text == null ? "(native core unavailable)" : text;
-            main.post(() -> {
-                logText.setText(result);
-                scrollView.post(() -> scrollView.fullScroll(ScrollView.FOCUS_DOWN));
-            });
-        }).start();
+        String raw = NativeBridge.nativeGetLogs();
+        logText.setText(raw != null ? raw : "");
+    }
+
+    private void copyToClipboard() {
+        ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("i2D64 Logs", logText.getText()));
+            Toast.makeText(activity, "Logs copied to clipboard", Toast.LENGTH_SHORT).show();
+        }
     }
 }
