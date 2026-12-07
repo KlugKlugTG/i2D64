@@ -1926,7 +1926,7 @@ pub fn s_imp_implementationWithBlock(env: &mut Environment, regs: &mut Regs) {
         .imp_blocks
         .insert(sym.clone(), block_ptr);
     let idx = env.dyld.register(&sym, s_imp_block_trampoline);
-    let imp_addr = env.alloc_host_stub(idx).unwrap_or(0);
+    let imp_addr = env.host_stub_for_index(idx).unwrap_or(0);
     if imp_addr != 0 {
         crate::state(env)
             .objc
