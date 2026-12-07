@@ -55,7 +55,7 @@ fn current_settings() -> Settings {
 
 fn apply_logger(settings: &Settings) {
     let level = if settings.verbose_log {
-        i2d64_log::Level::Debug
+        Some(i2d64_log::Level::Debug)
     } else {
         i2d64_log::Level::from_name(&settings.log_level)
     };
