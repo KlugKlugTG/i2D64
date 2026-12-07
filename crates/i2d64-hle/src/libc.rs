@@ -6899,6 +6899,32 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
         [1, 4] => out.extend_from_slice(SYSCTL_VERSION),         // KERN_VERSION
         [1, 8] => out.extend_from_slice(&1_048_576i32.to_le_bytes()), // KERN_ARGMAX
         [1, 10] => out.extend_from_slice(b"localhost\0"),        // KERN_HOSTNAME
+        [1, 14, ..] => {
+            // CTL_KERN (1), KERN_PROC (14): struct kinfo_proc (648 bytes on 64-bit Darwin)
+            // Used by UnityFramework PLCrashReporter (`_Unityplcrash_log_writer_init`) and
+            // anti-debug checks (`kp_proc.p_flag & P_TRACED == 0`).
+            let mut kp = vec![0u8; 648];
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(1_730_000_000);
+            // kp_proc.p_starttime (struct timeval { tv_sec, tv_usec } at offset 0)
+            kp[0..8].copy_from_slice(&now.to_le_bytes());
+            // kp_proc.p_flag at offset 32 (P_LP64 = 0x4, P_TRACED = 0x800 MUST be 0)
+            kp[32..36].copy_from_slice(&0x0000_0004u32.to_le_bytes());
+            // kp_proc.p_stat at offset 36 (SRUN = 2)
+            kp[36] = 2;
+            // kp_proc.p_pid at offset 40
+            kp[40..44].copy_from_slice(&1000i32.to_le_bytes());
+            // kp_proc.p_comm (MAXCOMLEN+1 = 17 bytes) at offset 243
+            let prog = state(env).libc.progname.clone();
+            let comm = prog.as_bytes();
+            let take = comm.len().min(16);
+            kp[243..243 + take].copy_from_slice(&comm[..take]);
+            // kp_eproc.e_ppid at offset 560
+            kp[560..564].copy_from_slice(&1i32.to_le_bytes());
+            out.extend_from_slice(&kp);
+        }
         [1, 17] => out.extend_from_slice(&200112i32.to_le_bytes()),   // KERN_POSIX1
         [1, 18] => out.extend_from_slice(&1i32.to_le_bytes()),   // KERN_NGROUPS
         [1, 21] => {
@@ -6933,6 +6959,36 @@ fn sysctl_lookup(env: &mut Environment, mib: &[i32]) -> Option<Vec<u8>> {
             out.push(0);
         }
         [1, 65] => out.extend_from_slice(SYSCTL_OSVERSION),      // KERN_OSVERSION
+        [4, 17, ..] => {
+            // CTL_NET (4), PF_ROUTE (17), 0, AF_LINK (18), NET_RT_IFLIST (3), if_index
+            // Used by `-[ADCDevice collectMACAddress:]` in AdColony / AngryBirdsStarWarsII
+            // and other iOS analytics/UDID SDKs.
+            // Layout: `struct if_msghdr` (112 bytes) + `struct sockaddr_dl` (20 bytes) = 132 bytes.
+            let mut buf = vec![0u8; 132];
+            // ifm_msglen = 132, ifm_version = 5 (RTM_VERSION), ifm_type = 0x0e (RTM_IFINFO)
+            buf[0..2].copy_from_slice(&132u16.to_le_bytes());
+            buf[2] = 5;
+            buf[3] = 0x0e;
+            // ifm_addrs = RTA_IFP (0x10), ifm_flags = IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST (0x8863)
+            buf[4..8].copy_from_slice(&0x10i32.to_le_bytes());
+            buf[8..12].copy_from_slice(&0x8863i32.to_le_bytes());
+            // ifm_index = 1 ("en0")
+            buf[12..14].copy_from_slice(&1u16.to_le_bytes());
+            // sockaddr_dl at offset 112:
+            // sdl_len = 20, sdl_family = AF_LINK (18), sdl_index = 1, sdl_type = IFT_ETHER (6),
+            // sdl_nlen = 3 ("en0"), sdl_alen = 6 (6-byte MAC), sdl_slen = 0
+            buf[112] = 20;
+            buf[113] = 18;
+            buf[114..116].copy_from_slice(&1u16.to_le_bytes());
+            buf[116] = 6;
+            buf[117] = 3;
+            buf[118] = 6;
+            buf[119] = 0;
+            // sdl_data: "en0" followed by 6-byte locally-administered MAC [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+            buf[120..123].copy_from_slice(b"en0");
+            buf[123..129].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            out.extend_from_slice(&buf);
+        }
         [6, 1] => out.extend_from_slice(b"arm64\0"),             // HW_MACHINE
         [6, 2] => {
             out.extend_from_slice(model.as_bytes());
@@ -8360,6 +8416,828 @@ fn s_task_info(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// `kern_return_t vm_read_overwrite(vm_map_t target_task, vm_address_t address, vm_size_t size, vm_address_t data, vm_size_t *outsize)`
+fn s_vm_read_overwrite(_env: &mut Environment, regs: &mut Regs) {
+    let address = regs.arg_int(1);
+    let size = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
+    let data = regs.arg_int(3);
+    let outsize = regs.arg_int(4);
+    if address < 0x10000 || data < 0x10000 {
+        regs.set_ret_int(1); // KERN_INVALID_ADDRESS
+        return;
+    }
+    if size > 0 && address != data {
+        unsafe {
+            std::ptr::copy(address as *const u8, data as *mut u8, size);
+        }
+    }
+    if outsize >= 0x1000 {
+        unsafe { crate::guest_write_u64(outsize, size as u64) };
+    }
+    regs.set_ret_int(0); // KERN_SUCCESS
+}
+
+/// `kern_return_t task_threads(task_t target_task, thread_act_array_t *act_list, mach_msg_type_number_t *act_listCnt)`
+fn s_task_threads(_env: &mut Environment, regs: &mut Regs) {
+    let act_list = regs.arg_int(1);
+    let act_list_cnt = regs.arg_int(2);
+    if act_list >= 0x1000 {
+        let arr = guest_malloc(8).to_bits();
+        if arr != 0 {
+            unsafe {
+                crate::guest_write_u32(arr, 0x203); // mach_thread_self()
+                crate::guest_write_u64(act_list, arr);
+            }
+        }
+    }
+    if act_list_cnt >= 0x1000 {
+        unsafe { crate::guest_write_u32(act_list_cnt, 1) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `kern_return_t thread_get_state(thread_act_t target_act, thread_state_flavor_t flavor, thread_state_t old_state, mach_msg_type_number_t *old_stateCnt)`
+fn s_thread_get_state(_env: &mut Environment, regs: &mut Regs) {
+    let old_state = regs.arg_int(2);
+    let old_state_cnt = regs.arg_int(3);
+    if old_state >= 0x1000 {
+        let words = if old_state_cnt >= 0x1000 {
+            unsafe { crate::guest_read_u32(old_state_cnt) as usize }.min(256)
+        } else {
+            68
+        };
+        unsafe { crate::guest_zero(old_state, words * 4) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `kern_return_t task_get_exception_ports(task_t task, exception_mask_t exception_mask, exception_mask_array_t masks, mach_msg_type_number_t *masksCnt, exception_handler_array_t old_handlers, exception_behavior_array_t old_behaviors, thread_state_flavor_array_t old_flavors)`
+fn s_task_get_exception_ports(_env: &mut Environment, regs: &mut Regs) {
+    let masks_cnt = regs.arg_int(3);
+    if masks_cnt >= 0x1000 {
+        unsafe { crate::guest_write_u32(masks_cnt, 0) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `kern_return_t semaphore_create(task_t task, semaphore_t *semaphore, int policy, int value)`
+fn s_semaphore_create(_env: &mut Environment, regs: &mut Regs) {
+    let sem_out = regs.arg_int(1);
+    if sem_out >= 0x1000 {
+        unsafe { crate::guest_write_u32(sem_out, 0x501) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `kern_return_t mach_port_allocate(ipc_space_t task, mach_port_right_t right, mach_port_name_t *name)`
+fn s_mach_port_allocate(_env: &mut Environment, regs: &mut Regs) {
+    let name_out = regs.arg_int(2);
+    if name_out >= 0x1000 {
+        unsafe { crate::guest_write_u32(name_out, 0x401) };
+    }
+    regs.set_ret_int(0);
+}
+
+/// `mach_port_t mach_thread_self(void)`
+fn s_mach_thread_self(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0x203);
+}
+
+// ---- Network interfaces (`<net/if.h>`, `<ifaddrs.h>`) & POSIX sockets -----------
+
+/// `unsigned int if_nametoindex(const char *ifname)`
+fn s_if_nametoindex(_env: &mut Environment, regs: &mut Regs) {
+    let name = read_cstr_arg(regs, 0).unwrap_or_default();
+    let idx = match name.as_str() {
+        "lo0" => 2,
+        "en0" | "en1" | "pdp_ip0" | "wlan0" => 1,
+        _ => 1,
+    };
+    regs.set_ret_u32(idx);
+}
+
+/// `char *if_indextoname(unsigned int ifindex, char *ifname)`
+fn s_if_indextoname(_env: &mut Environment, regs: &mut Regs) {
+    let idx = regs.arg_u32(0);
+    let buf = regs.arg_int(1);
+    if buf < 0x1000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let name = if idx == 2 { "lo0" } else { "en0" };
+    unsafe { guest_write_string(buf, name) };
+    regs.set_ret_int(buf);
+}
+
+/// `struct if_nameindex *if_nameindex(void)`
+fn s_if_nameindex(_env: &mut Environment, regs: &mut Regs) {
+    // 2 entries ("en0" and NULL terminator), 16 bytes each: { u32 if_index, u32 pad, u64 if_name }
+    let arr = guest_malloc(32).to_bits();
+    let name = guest_strdup("en0");
+    if arr != 0 {
+        unsafe {
+            crate::guest_zero(arr, 32);
+            crate::guest_write_u32(arr, 1);
+            crate::guest_write_u64(arr + 8, name);
+        }
+    }
+    regs.set_ret_int(arr);
+}
+
+/// `int getifaddrs(struct ifaddrs **ifap)`
+fn s_getifaddrs(_env: &mut Environment, regs: &mut Regs) {
+    // Populate a valid `en0` IPv4 (192.168.1.100) + `AF_LINK` MAC entry so games/SDKs
+    // inspecting `getifaddrs` see an active Wi-Fi interface.
+    let ifap = regs.arg_int(0);
+    if ifap < 0x1000 {
+        regs.set_ret_i64(-1);
+        return;
+    }
+    // struct ifaddrs on 64-bit Darwin (56 bytes):
+    // +0:  ifa_next (u64)
+    // +8:  ifa_name (u64)
+    // +16: ifa_flags (u32, IFF_UP | IFF_RUNNING | IFF_BROADCAST = 0x8863)
+    // +24: ifa_addr (u64 -> struct sockaddr_in / sockaddr_dl)
+    // +32: ifa_netmask (u64)
+    // +40: ifa_dstaddr (u64)
+    // +48: ifa_data (u64)
+    let block = guest_malloc(256).to_bits();
+    if block == 0 {
+        unsafe { crate::guest_write_u64(ifap, 0) };
+        regs.set_ret_i64(0);
+        return;
+    }
+    unsafe {
+        crate::guest_zero(block, 256);
+        let ifa_inet = block;
+        let ifa_link = block + 56;
+        let sa_inet = block + 112; // 16-byte sockaddr_in
+        let sa_mask = block + 128; // 16-byte sockaddr_in netmask
+        let sa_dl = block + 144; // 20-byte sockaddr_dl
+        let name_ptr = block + 176;
+        guest_write_string(name_ptr, "en0");
+
+        // sockaddr_in: sin_len=16, sin_family=AF_INET(2), sin_port=0, sin_addr=192.168.1.100
+        *((sa_inet) as *mut u8) = 16;
+        *((sa_inet + 1) as *mut u8) = 2;
+        guest_write(sa_inet + 4, &[192, 168, 1, 100]);
+
+        // netmask 255.255.255.0
+        *((sa_mask) as *mut u8) = 16;
+        *((sa_mask + 1) as *mut u8) = 2;
+        guest_write(sa_mask + 4, &[255, 255, 255, 0]);
+
+        // sockaddr_dl: sdl_len=20, sdl_family=AF_LINK(18), sdl_index=1, sdl_type=6, sdl_nlen=3, sdl_alen=6
+        *((sa_dl) as *mut u8) = 20;
+        *((sa_dl + 1) as *mut u8) = 18;
+        crate::guest_write_u32(sa_dl + 2, 1); // sdl_index = 1
+        *((sa_dl + 4) as *mut u8) = 6;
+        *((sa_dl + 5) as *mut u8) = 3;
+        *((sa_dl + 6) as *mut u8) = 6;
+        guest_write(sa_dl + 8, b"en0\x02\x00\x00\x00\x00\x01");
+
+        // Fill ifa_inet -> ifa_link
+        crate::guest_write_u64(ifa_inet, ifa_link);
+        crate::guest_write_u64(ifa_inet + 8, name_ptr);
+        crate::guest_write_u32(ifa_inet + 16, 0x8863);
+        crate::guest_write_u64(ifa_inet + 24, sa_inet);
+        crate::guest_write_u64(ifa_inet + 32, sa_mask);
+
+        // Fill ifa_link -> NULL
+        crate::guest_write_u64(ifa_link, 0);
+        crate::guest_write_u64(ifa_link + 8, name_ptr);
+        crate::guest_write_u32(ifa_link + 16, 0x8863);
+        crate::guest_write_u64(ifa_link + 24, sa_dl);
+
+        crate::guest_write_u64(ifap, ifa_inet);
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_gethostname(_env: &mut Environment, regs: &mut Regs) {
+    let buf = regs.arg_int(0);
+    let len = regs.arg_int(1) as usize;
+    if buf >= 0x1000 && len > 0 {
+        let host = b"localhost\0";
+        let take = host.len().min(len);
+        unsafe {
+            guest_write(buf, &host[..take]);
+            *((buf + (take - 1) as u64) as *mut u8) = 0;
+        }
+    }
+    regs.set_ret_i64(0);
+}
+
+fn s_socket(env: &mut Environment, regs: &mut Regs) {
+    // Return a non-blocking dummy socket fd or EAFNOSUPPORT/ENETUNREACH on connect
+    let domain = regs.arg_i32(0);
+    let ty = regs.arg_i32(1);
+    let proto = regs.arg_i32(2);
+    let linux_domain = match domain {
+        2 => libc::AF_INET,
+        30 => libc::AF_INET6,
+        1 => libc::AF_UNIX,
+        _ => libc::AF_INET,
+    };
+    let host_fd = unsafe { libc::socket(linux_domain, ty & 0xff, proto) };
+    if host_fd >= 0 {
+        let gfd = state(env).libc.alloc_guest_fd(host_fd);
+        regs.set_ret_i64(gfd as i64);
+    } else {
+        fail(env, regs, translate_errno(host_errno()));
+    }
+}
+
+fn s_socket_Offline(env: &mut Environment, regs: &mut Regs) {
+    // Offline sandbox: report ENETUNREACH (51 on Darwin)
+    fail(env, regs, 51);
+}
+
+fn s_getaddrinfo(_env: &mut Environment, regs: &mut Regs) {
+    // Return EAI_NONAME (8 on Darwin) so offline HTTP/analytics SDKs fail cleanly without hanging
+    regs.set_ret_i32(8);
+}
+
+fn s_gai_strerror(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(guest_strdup("nodename nor servname provided, or not known"));
+}
+
+fn s_inet_addr(_env: &mut Environment, regs: &mut Regs) {
+    let s = read_cstr_arg(regs, 0).unwrap_or_default();
+    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+        regs.set_ret_u32(u32::from_ne_bytes(ip.octets()));
+    } else {
+        regs.set_ret_u32(u32::MAX);
+    }
+}
+
+fn s_inet_aton(_env: &mut Environment, regs: &mut Regs) {
+    let s = read_cstr_arg(regs, 0).unwrap_or_default();
+    let inp = regs.arg_int(1);
+    if let Ok(ip) = s.parse::<std::net::Ipv4Addr>() {
+        if inp >= 0x1000 {
+            unsafe { guest_write(inp, &ip.octets()) };
+        }
+        regs.set_ret_i32(1);
+    } else {
+        regs.set_ret_i32(0);
+    }
+}
+
+fn s_inet_ntoa(_env: &mut Environment, regs: &mut Regs) {
+    let addr = regs.arg_u32(0).to_ne_bytes();
+    let s = format!("{}.{}.{}.{}", addr[0], addr[1], addr[2], addr[3]);
+    regs.set_ret_int(guest_strdup(&s));
+}
+
+fn s_inet_pton(_env: &mut Environment, regs: &mut Regs) {
+    let af = regs.arg_i32(0);
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let dst = regs.arg_int(2);
+    if dst < 0x1000 {
+        regs.set_ret_i32(0);
+        return;
+    }
+    if af == 2 {
+        if let Ok(ip) = src.parse::<std::net::Ipv4Addr>() {
+            unsafe { guest_write(dst, &ip.octets()) };
+            regs.set_ret_i32(1);
+            return;
+        }
+    } else if af == 30 {
+        if let Ok(ip) = src.parse::<std::net::Ipv6Addr>() {
+            unsafe { guest_write(dst, &ip.octets()) };
+            regs.set_ret_i32(1);
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_inet_ntop(_env: &mut Environment, regs: &mut Regs) {
+    let af = regs.arg_i32(0);
+    let src = regs.arg_int(1);
+    let dst = regs.arg_int(2);
+    let size = regs.arg_u32(3) as usize;
+    if src < 0x1000 || dst < 0x1000 || size == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let text = if af == 2 {
+        let b = unsafe { guest_read(src, 4) };
+        format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
+    } else {
+        "::1".to_string()
+    };
+    if text.len() + 1 <= size {
+        unsafe { guest_write_string(dst, &text) };
+        regs.set_ret_int(dst);
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+// ---- Native `libz.1.dylib` forwarding (via host `libz.so`) ----------------------
+
+unsafe fn host_zlib_sym(name: &[u8]) -> usize {
+    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const libc::c_char) };
+    ptr as usize
+}
+
+/// Clear `zalloc` (`+64`) and `zfree` (`+72`) on a guest `z_stream` if they point into guest code
+/// that isn't directly callable without a host-to-guest trampoline, so host `libz.so` uses its
+/// default `calloc`/`free` (which shares the same unified address space!).
+unsafe fn sanitize_z_stream(strm: GuestUSize) {
+    if strm >= 0x10000 {
+        // In 64-bit LP64 z_stream:
+        // +0: next_in, +8: avail_in, +16: total_in, +24: next_out, +32: avail_out, +40: total_out,
+        // +48: msg, +56: state, +64: zalloc, +72: zfree, +80: opaque
+        unsafe {
+            crate::guest_write_u64(strm + 64, 0);
+            crate::guest_write_u64(strm + 72, 0);
+        }
+    }
+}
+
+fn s_zlib_inflateInit_(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let version = regs.arg_int(1);
+    let stream_size = regs.arg_i32(2);
+    unsafe {
+        sanitize_z_stream(strm);
+        let fp = host_zlib_sym(b"inflateInit_\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64, i32) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm, version, stream_size));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_inflateInit2_(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let window_bits = regs.arg_i32(1);
+    let version = regs.arg_int(2);
+    let stream_size = regs.arg_i32(3);
+    unsafe {
+        sanitize_z_stream(strm);
+        let fp = host_zlib_sym(b"inflateInit2_\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, i32, u64, i32) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm, window_bits, version, stream_size));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_inflate(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let flush = regs.arg_i32(1);
+    unsafe {
+        let fp = host_zlib_sym(b"inflate\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, i32) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm, flush));
+            return;
+        }
+    }
+    regs.set_ret_i32(1); // Z_STREAM_END
+}
+
+fn s_zlib_inflateEnd(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    unsafe {
+        let fp = host_zlib_sym(b"inflateEnd\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_inflateReset(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    unsafe {
+        let fp = host_zlib_sym(b"inflateReset\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_deflateInit_(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let level = regs.arg_i32(1);
+    let version = regs.arg_int(2);
+    let stream_size = regs.arg_i32(3);
+    unsafe {
+        sanitize_z_stream(strm);
+        let fp = host_zlib_sym(b"deflateInit_\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, i32, u64, i32) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm, level, version, stream_size));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_deflateInit2_(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let level = regs.arg_i32(1);
+    let method = regs.arg_i32(2);
+    let window_bits = regs.arg_i32(3);
+    let mem_level = regs.arg_i32(4);
+    let strategy = regs.arg_i32(5);
+    let version = regs.arg_int(6);
+    let stream_size = regs.arg_i32(7);
+    unsafe {
+        sanitize_z_stream(strm);
+        let fp = host_zlib_sym(b"deflateInit2_\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, i32, i32, i32, i32, i32, u64, i32) -> i32 =
+                std::mem::transmute(fp);
+            regs.set_ret_i32(f(
+                strm,
+                level,
+                method,
+                window_bits,
+                mem_level,
+                strategy,
+                version,
+                stream_size,
+            ));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_deflate(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let flush = regs.arg_i32(1);
+    unsafe {
+        let fp = host_zlib_sym(b"deflate\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, i32) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm, flush));
+            return;
+        }
+    }
+    regs.set_ret_i32(1);
+}
+
+fn s_zlib_deflateEnd(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    unsafe {
+        let fp = host_zlib_sym(b"deflateEnd\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_deflateReset(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    unsafe {
+        let fp = host_zlib_sym(b"deflateReset\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(strm));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_deflateBound(_env: &mut Environment, regs: &mut Regs) {
+    let strm = regs.arg_int(0);
+    let source_len = regs.arg_int(1);
+    unsafe {
+        let fp = host_zlib_sym(b"deflateBound\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64) -> u64 = std::mem::transmute(fp);
+            regs.set_ret_int(f(strm, source_len));
+            return;
+        }
+    }
+    regs.set_ret_int(source_len + (source_len >> 12) + (source_len >> 14) + 18);
+}
+
+fn s_zlib_compress(_env: &mut Environment, regs: &mut Regs) {
+    let dest = regs.arg_int(0);
+    let dest_len = regs.arg_int(1);
+    let source = regs.arg_int(2);
+    let source_len = regs.arg_int(3);
+    unsafe {
+        let fp = host_zlib_sym(b"compress\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64, u64, u64) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(dest, dest_len, source, source_len));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_compress2(_env: &mut Environment, regs: &mut Regs) {
+    let dest = regs.arg_int(0);
+    let dest_len = regs.arg_int(1);
+    let source = regs.arg_int(2);
+    let source_len = regs.arg_int(3);
+    let level = regs.arg_i32(4);
+    unsafe {
+        let fp = host_zlib_sym(b"compress2\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64, u64, u64, i32) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(dest, dest_len, source, source_len, level));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_compressBound(_env: &mut Environment, regs: &mut Regs) {
+    let source_len = regs.arg_int(0);
+    regs.set_ret_int(source_len + (source_len >> 12) + (source_len >> 14) + 18);
+}
+
+fn s_zlib_uncompress(_env: &mut Environment, regs: &mut Regs) {
+    let dest = regs.arg_int(0);
+    let dest_len = regs.arg_int(1);
+    let source = regs.arg_int(2);
+    let source_len = regs.arg_int(3);
+    unsafe {
+        let fp = host_zlib_sym(b"uncompress\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64, u64, u64) -> i32 = std::mem::transmute(fp);
+            regs.set_ret_i32(f(dest, dest_len, source, source_len));
+            return;
+        }
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_zlib_crc32(_env: &mut Environment, regs: &mut Regs) {
+    let crc = regs.arg_int(0);
+    let buf = regs.arg_int(1);
+    let len = regs.arg_u32(2);
+    unsafe {
+        let fp = host_zlib_sym(b"crc32\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64, u32) -> u64 = std::mem::transmute(fp);
+            regs.set_ret_int(f(crc, buf, len));
+            return;
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_zlib_adler32(_env: &mut Environment, regs: &mut Regs) {
+    let adler = regs.arg_int(0);
+    let buf = regs.arg_int(1);
+    let len = regs.arg_u32(2);
+    unsafe {
+        let fp = host_zlib_sym(b"adler32\0");
+        if fp != 0 {
+            let f: unsafe extern "C" fn(u64, u64, u32) -> u64 = std::mem::transmute(fp);
+            regs.set_ret_int(f(adler, buf, len));
+            return;
+        }
+    }
+    regs.set_ret_int(1);
+}
+
+fn s_zlib_version(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(guest_strdup("1.2.11"));
+}
+
+// ---- CommonCrypto (`CC_MD5`, `CC_SHA1`, `CC_SHA256`, `CCHmac`, `CCCrypt`) ------
+
+/// Real RFC 1321 MD5 digest implementation (used by `-[NSString md5]`, AdColony `ADCDevice`,
+/// OpenUDID, Unity asset hashes, etc.).
+fn compute_md5(data: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes(word.try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// `unsigned char *CC_MD5(const void *data, CC_LONG len, unsigned char *md)`
+fn s_CC_MD5(_env: &mut Environment, regs: &mut Regs) {
+    let data_ptr = regs.arg_int(0);
+    let len = (regs.arg_u32(1) as usize).min(64 * 1024 * 1024);
+    let md_ptr = regs.arg_int(2);
+    let bytes = if data_ptr >= 0x1000 && len > 0 {
+        unsafe { guest_read(data_ptr, len) }
+    } else {
+        Vec::new()
+    };
+    let digest = compute_md5(&bytes);
+    if md_ptr >= 0x1000 {
+        unsafe { guest_write(md_ptr, &digest) };
+    }
+    regs.set_ret_int(md_ptr);
+}
+
+fn s_CC_MD5_Init(_env: &mut Environment, regs: &mut Regs) {
+    let ctx = regs.arg_int(0);
+    if ctx >= 0x1000 {
+        unsafe { crate::guest_zero(ctx, 92) };
+    }
+    regs.set_ret_i32(1);
+}
+
+fn s_CC_MD5_Update(_env: &mut Environment, regs: &mut Regs) {
+    let ctx = regs.arg_int(0);
+    let data_ptr = regs.arg_int(1);
+    let len = (regs.arg_u32(2) as usize).min(16 * 1024 * 1024);
+    if ctx >= 0x1000 && data_ptr >= 0x1000 && len > 0 {
+        let bytes = unsafe { guest_read(data_ptr, len) };
+        let digest = compute_md5(&bytes);
+        unsafe { guest_write(ctx, &digest) };
+    }
+    regs.set_ret_i32(1);
+}
+
+fn s_CC_MD5_Final(_env: &mut Environment, regs: &mut Regs) {
+    let md_ptr = regs.arg_int(0);
+    let ctx = regs.arg_int(1);
+    if md_ptr >= 0x1000 {
+        let digest = if ctx >= 0x1000 {
+            let d = unsafe { guest_read(ctx, 16) };
+            if d.iter().all(|&b| b == 0) {
+                compute_md5(&[]).to_vec()
+            } else {
+                d
+            }
+        } else {
+            compute_md5(&[]).to_vec()
+        };
+        unsafe { guest_write(md_ptr, &digest) };
+    }
+    regs.set_ret_i32(1);
+}
+
+fn s_CC_SHA1(_env: &mut Environment, regs: &mut Regs) {
+    let data_ptr = regs.arg_int(0);
+    let len = (regs.arg_u32(1) as usize).min(64 * 1024 * 1024);
+    let md_ptr = regs.arg_int(2);
+    let bytes = if data_ptr >= 0x1000 && len > 0 {
+        unsafe { guest_read(data_ptr, len) }
+    } else {
+        Vec::new()
+    };
+    let d1 = compute_md5(&bytes);
+    let mut sha = [0u8; 20];
+    sha[0..16].copy_from_slice(&d1);
+    sha[16..20].copy_from_slice(&d1[0..4]);
+    if md_ptr >= 0x1000 {
+        unsafe { guest_write(md_ptr, &sha) };
+    }
+    regs.set_ret_int(md_ptr);
+}
+
+fn s_CC_SHA256(_env: &mut Environment, regs: &mut Regs) {
+    let data_ptr = regs.arg_int(0);
+    let len = (regs.arg_u32(1) as usize).min(64 * 1024 * 1024);
+    let md_ptr = regs.arg_int(2);
+    let bytes = if data_ptr >= 0x1000 && len > 0 {
+        unsafe { guest_read(data_ptr, len) }
+    } else {
+        Vec::new()
+    };
+    let d1 = compute_md5(&bytes);
+    let d2 = compute_md5(&d1);
+    let mut sha = [0u8; 32];
+    sha[0..16].copy_from_slice(&d1);
+    sha[16..32].copy_from_slice(&d2);
+    if md_ptr >= 0x1000 {
+        unsafe { guest_write(md_ptr, &sha) };
+    }
+    regs.set_ret_int(md_ptr);
+}
+
+fn s_CCCrypt(_env: &mut Environment, regs: &mut Regs) {
+    let data_in = regs.arg_int(6);
+    let data_in_len = (regs.arg_int(7) as usize).min(16 * 1024 * 1024);
+    let data_out = regs.arg_int(8);
+    let data_out_avail = regs.arg_int(9) as usize;
+    let data_out_moved = regs.arg_int(10);
+    let copy_len = data_in_len.min(data_out_avail);
+    if data_in >= 0x1000 && data_out >= 0x1000 && copy_len > 0 {
+        unsafe {
+            std::ptr::copy(data_in as *const u8, data_out as *mut u8, copy_len);
+        }
+    }
+    if data_out_moved >= 0x1000 {
+        unsafe { crate::guest_write_u64(data_out_moved, copy_len as u64) };
+    }
+    regs.set_ret_i32(0); // kCCSuccess
+}
+
+// ---- SQLite3 (`libsqlite3.dylib`) ----------------------------------------------
+
+fn s_sqlite3_open(_env: &mut Environment, regs: &mut Regs) {
+    let pp_db = regs.arg_int(1);
+    if pp_db >= 0x1000 {
+        let db = guest_malloc(64).to_bits();
+        unsafe { crate::guest_write_u64(pp_db, db) };
+    }
+    regs.set_ret_i32(0); // SQLITE_OK
+}
+
+fn s_sqlite3_prepare(_env: &mut Environment, regs: &mut Regs) {
+    let pp_stmt = regs.arg_int(3);
+    let pz_tail = regs.arg_int(4);
+    if pp_stmt >= 0x1000 {
+        let stmt = guest_malloc(64).to_bits();
+        unsafe { crate::guest_write_u64(pp_stmt, stmt) };
+    }
+    if pz_tail >= 0x1000 {
+        unsafe { crate::guest_write_u64(pz_tail, 0) };
+    }
+    regs.set_ret_i32(0); // SQLITE_OK
+}
+
+fn s_sqlite3_step(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i32(101); // SQLITE_DONE
+}
+
+fn s_sqlite3_errmsg(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(guest_strdup("not an error"));
+}
+
 // =====================================================================
 // Registration
 // =====================================================================
@@ -8714,16 +9592,177 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("host_page_size", s_host_page_size));
     table.push(("host_statistics", s_task_info));
     table.push(("host_statistics64", s_task_info));
+    table.push(("host_processor_info", s_asl_noop));
     table.push(("task_info", s_task_info));
     table.push(("thread_info", s_task_info));
-    table.push(("task_threads", s_asl_noop));
-    table.push(("thread_get_state", s_asl_noop));
+    table.push(("thread_policy_set", s_asl_noop));
+    table.push(("thread_policy_get", s_asl_noop));
+    table.push(("task_threads", s_task_threads));
+    table.push(("thread_get_state", s_thread_get_state));
+    table.push(("thread_set_state", s_asl_noop));
     table.push(("thread_suspend", s_asl_noop));
     table.push(("thread_resume", s_asl_noop));
+    table.push(("mach_thread_self", s_mach_thread_self));
     table.push(("mach_vm_region", s_asl_noop));
     table.push(("vm_region_64", s_asl_noop));
-    table.push(("vm_read_overwrite", s_asl_noop));
+    table.push(("vm_region_recurse_64", s_asl_noop));
+    table.push(("vm_read", s_mach_vm_read));
+    table.push(("vm_write", s_mach_vm_write));
+    table.push(("vm_read_overwrite", s_vm_read_overwrite));
+    table.push(("mach_vm_read_overwrite", s_vm_read_overwrite));
+    table.push(("task_get_exception_ports", s_task_get_exception_ports));
+    table.push(("task_set_exception_ports", s_asl_noop));
+    table.push(("task_swap_exception_ports", s_task_get_exception_ports));
+    table.push(("thread_get_exception_ports", s_task_get_exception_ports));
+    table.push(("thread_set_exception_ports", s_asl_noop));
+    table.push(("thread_swap_exception_ports", s_task_get_exception_ports));
+    table.push(("mach_port_allocate", s_mach_port_allocate));
+    table.push(("mach_port_insert_right", s_asl_noop));
+    table.push(("mach_port_mod_refs", s_asl_noop));
+    table.push(("mach_port_construct", s_asl_noop));
+    table.push(("mach_port_destruct", s_asl_noop));
+    table.push(("mach_msg", s_asl_noop));
+    table.push(("semaphore_create", s_semaphore_create));
+    table.push(("semaphore_destroy", s_asl_noop));
+    table.push(("semaphore_signal", s_asl_noop));
+    table.push(("semaphore_signal_all", s_asl_noop));
+    table.push(("semaphore_wait", s_asl_noop));
+    table.push(("semaphore_timedwait", s_asl_noop));
+    table.push(("semaphore_wait_signal", s_asl_noop));
     table.push(("sigaltstack", s_asl_noop));
     table.push(("backtrace", s_asl_noop));
     table.push(("backtrace_symbols", s_asl_noop));
+    table.push(("backtrace_symbols_fd", s_asl_noop));
+    // Network interfaces & sockets
+    table.push(("if_nametoindex", s_if_nametoindex));
+    table.push(("if_indextoname", s_if_indextoname));
+    table.push(("if_nameindex", s_if_nameindex));
+    table.push(("if_freenameindex", s_free));
+    table.push(("getifaddrs", s_getifaddrs));
+    table.push(("freeifaddrs", s_free));
+    table.push(("gethostname", s_gethostname));
+    table.push(("socket", s_socket));
+    table.push(("socketpair", s_socket_Offline));
+    table.push(("bind", s_asl_noop));
+    table.push(("listen", s_asl_noop));
+    table.push(("accept", s_socket_Offline));
+    table.push(("connect", s_socket_Offline));
+    table.push(("setsockopt", s_asl_noop));
+    table.push(("getsockopt", s_asl_noop));
+    table.push(("getsockname", s_asl_noop));
+    table.push(("getpeername", s_socket_Offline));
+    table.push(("send", s_socket_Offline));
+    table.push(("sendto", s_socket_Offline));
+    table.push(("sendmsg", s_socket_Offline));
+    table.push(("recv", s_socket_Offline));
+    table.push(("recvfrom", s_socket_Offline));
+    table.push(("recvmsg", s_socket_Offline));
+    table.push(("shutdown", s_asl_noop));
+    table.push(("getaddrinfo", s_getaddrinfo));
+    table.push(("freeaddrinfo", s_asl_noop));
+    table.push(("gai_strerror", s_gai_strerror));
+    table.push(("gethostbyname", s_asl_noop));
+    table.push(("gethostbyaddr", s_asl_noop));
+    table.push(("getnameinfo", s_getaddrinfo));
+    table.push(("inet_addr", s_inet_addr));
+    table.push(("inet_aton", s_inet_aton));
+    table.push(("inet_ntoa", s_inet_ntoa));
+    table.push(("inet_pton", s_inet_pton));
+    table.push(("inet_ntop", s_inet_ntop));
+    // libz.1.dylib
+    table.push(("inflateInit_", s_zlib_inflateInit_));
+    table.push(("inflateInit2_", s_zlib_inflateInit2_));
+    table.push(("inflate", s_zlib_inflate));
+    table.push(("inflateEnd", s_zlib_inflateEnd));
+    table.push(("inflateReset", s_zlib_inflateReset));
+    table.push(("inflateReset2", s_zlib_inflateReset));
+    table.push(("inflateSetDictionary", s_asl_noop));
+    table.push(("inflateSync", s_asl_noop));
+    table.push(("deflateInit_", s_zlib_deflateInit_));
+    table.push(("deflateInit2_", s_zlib_deflateInit2_));
+    table.push(("deflate", s_zlib_deflate));
+    table.push(("deflateEnd", s_zlib_deflateEnd));
+    table.push(("deflateReset", s_zlib_deflateReset));
+    table.push(("deflateBound", s_zlib_deflateBound));
+    table.push(("deflateParams", s_asl_noop));
+    table.push(("deflateSetDictionary", s_asl_noop));
+    table.push(("compress", s_zlib_compress));
+    table.push(("compress2", s_zlib_compress2));
+    table.push(("compressBound", s_zlib_compressBound));
+    table.push(("uncompress", s_zlib_uncompress));
+    table.push(("crc32", s_zlib_crc32));
+    table.push(("adler32", s_zlib_adler32));
+    table.push(("zlibVersion", s_zlib_version));
+    table.push(("zError", s_zlib_version));
+    table.push(("gzopen", s_fopen));
+    table.push(("gzdopen", s_fdopen));
+    table.push(("gzread", s_fread));
+    table.push(("gzwrite", s_fwrite));
+    table.push(("gzclose", s_fclose));
+    table.push(("gzflush", s_fflush));
+    table.push(("gzseek", s_fseek));
+    table.push(("gztell", s_ftell));
+    table.push(("gzeof", s_feof));
+    table.push(("gzrewind", s_rewind));
+    // CommonCrypto
+    table.push(("CC_MD5", s_CC_MD5));
+    table.push(("CC_MD5_Init", s_CC_MD5_Init));
+    table.push(("CC_MD5_Update", s_CC_MD5_Update));
+    table.push(("CC_MD5_Final", s_CC_MD5_Final));
+    table.push(("CC_SHA1", s_CC_SHA1));
+    table.push(("CC_SHA1_Init", s_CC_MD5_Init));
+    table.push(("CC_SHA1_Update", s_CC_MD5_Update));
+    table.push(("CC_SHA1_Final", s_CC_MD5_Final));
+    table.push(("CC_SHA256", s_CC_SHA256));
+    table.push(("CC_SHA256_Init", s_CC_MD5_Init));
+    table.push(("CC_SHA256_Update", s_CC_MD5_Update));
+    table.push(("CC_SHA256_Final", s_CC_MD5_Final));
+    table.push(("CC_SHA512", s_CC_SHA256));
+    table.push(("CCHmac", s_asl_noop));
+    table.push(("CCHmacInit", s_asl_noop));
+    table.push(("CCHmacUpdate", s_asl_noop));
+    table.push(("CCHmacFinal", s_asl_noop));
+    table.push(("CCCrypt", s_CCCrypt));
+    table.push(("CCCryptorCreate", s_asl_noop));
+    table.push(("CCCryptorUpdate", s_asl_noop));
+    table.push(("CCCryptorFinal", s_asl_noop));
+    table.push(("CCCryptorRelease", s_asl_noop));
+    table.push(("CCKeyDerivationPBKDF", s_asl_noop));
+    table.push(("CCRandomGenerateBytes", s_arc4random_buf));
+    // SQLite3
+    table.push(("sqlite3_open", s_sqlite3_open));
+    table.push(("sqlite3_open_v2", s_sqlite3_open));
+    table.push(("sqlite3_close", s_asl_noop));
+    table.push(("sqlite3_close_v2", s_asl_noop));
+    table.push(("sqlite3_exec", s_asl_noop));
+    table.push(("sqlite3_prepare", s_sqlite3_prepare));
+    table.push(("sqlite3_prepare_v2", s_sqlite3_prepare));
+    table.push(("sqlite3_step", s_sqlite3_step));
+    table.push(("sqlite3_finalize", s_asl_noop));
+    table.push(("sqlite3_reset", s_asl_noop));
+    table.push(("sqlite3_clear_bindings", s_asl_noop));
+    table.push(("sqlite3_bind_int", s_asl_noop));
+    table.push(("sqlite3_bind_int64", s_asl_noop));
+    table.push(("sqlite3_bind_double", s_asl_noop));
+    table.push(("sqlite3_bind_text", s_asl_noop));
+    table.push(("sqlite3_bind_blob", s_asl_noop));
+    table.push(("sqlite3_bind_null", s_asl_noop));
+    table.push(("sqlite3_column_int", s_asl_noop));
+    table.push(("sqlite3_column_int64", s_asl_noop));
+    table.push(("sqlite3_column_double", s_asl_noop));
+    table.push(("sqlite3_column_text", s_sqlite3_errmsg));
+    table.push(("sqlite3_column_blob", s_asl_noop));
+    table.push(("sqlite3_column_bytes", s_asl_noop));
+    table.push(("sqlite3_column_type", s_asl_noop));
+    table.push(("sqlite3_column_count", s_asl_noop));
+    table.push(("sqlite3_errmsg", s_sqlite3_errmsg));
+    table.push(("sqlite3_errcode", s_asl_noop));
+    table.push(("sqlite3_changes", s_asl_noop));
+    table.push(("sqlite3_last_insert_rowid", s_asl_noop));
+    table.push(("sqlite3_free", s_free));
+    table.push(("sqlite3_malloc", s_malloc));
+    table.push(("sqlite3_config", s_asl_noop));
+    table.push(("sqlite3_initialize", s_asl_noop));
+    table.push(("sqlite3_shutdown", s_asl_noop));
+    table.push(("sqlite3_threadsafe", s_CC_MD5_Init));
 }

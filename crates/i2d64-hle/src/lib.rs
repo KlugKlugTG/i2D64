@@ -296,4 +296,104 @@ mod tests {
         let _ = state(&mut env);
         assert!(env.hle_opt::<State>().is_some());
     }
+
+    #[test]
+    fn resolves_reported_missing_symbols_and_executes_cleanly() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        register_all(&mut env);
+
+        for sym in [
+            "__ZNSt3__16thread20hardware_concurrencyEv",
+            "_CFUUIDGetUUIDBytes",
+            "_if_nametoindex",
+            "__ZNSt3__112__next_primeEm",
+            "_vm_read_overwrite",
+            "_CC_MD5",
+            "_SCNetworkReachabilityGetFlags",
+            "_SecItemCopyMatching",
+            "_inflateInit2_",
+            "_class_getInstanceMethod",
+            "_method_exchangeImplementations",
+        ] {
+            assert!(
+                env.dyld.lookup(sym).is_some(),
+                "expected symbol {sym} to be registered in HLE"
+            );
+        }
+
+        // Verify hardware_concurrency returns 4
+        let hc = env
+            .dyld
+            .lookup("__ZNSt3__16thread20hardware_concurrencyEv")
+            .unwrap();
+        let mut regs = Regs::new();
+        hc(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 4);
+
+        // Verify CFUUIDGetUUIDBytes returns non-zero 16-byte UUID in x0, x1
+        let uuid_fn = env.dyld.lookup("_CFUUIDGetUUIDBytes").unwrap();
+        let mut regs = Regs::new();
+        uuid_fn(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0);
+        assert_ne!(regs.x[1], 0);
+
+        // Verify if_nametoindex("en0") returns 1
+        let if_fn = env.dyld.lookup("_if_nametoindex").unwrap();
+        let en0 = guest_strdup("en0");
+        let mut regs = Regs::new();
+        regs.x[0] = en0;
+        if_fn(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+    }
+
+    #[test]
+    fn objc_method_swizzling_exchanges_implementations() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        register_all(&mut env);
+        let cls = state(&mut env)
+            .objc
+            .ensure_class("SwizzleTestObj", Some("NSObject"));
+        state(&mut env).objc.add_instance_method(
+            "SwizzleTestObj",
+            "origSel",
+            objc::MethodImp::Guest(0x1111_0000),
+        );
+        state(&mut env).objc.add_instance_method(
+            "SwizzleTestObj",
+            "swizSel",
+            objc::MethodImp::Guest(0x2222_0000),
+        );
+
+        let sel_orig = state(&mut env).objc.intern_sel("origSel");
+        let sel_swiz = state(&mut env).objc.intern_sel("swizSel");
+
+        let mut regs = Regs::new();
+        regs.x[0] = cls;
+        regs.x[1] = sel_orig;
+        objc::s_class_getInstanceMethod(&mut env, &mut regs);
+        let m1 = regs.x[0];
+        assert_ne!(m1, 0);
+
+        let mut regs = Regs::new();
+        regs.x[0] = cls;
+        regs.x[1] = sel_swiz;
+        objc::s_class_getInstanceMethod(&mut env, &mut regs);
+        let m2 = regs.x[0];
+        assert_ne!(m2, 0);
+
+        let mut regs = Regs::new();
+        regs.x[0] = m1;
+        regs.x[1] = m2;
+        objc::s_method_exchangeImplementations(&mut env, &mut regs);
+
+        let mut regs = Regs::new();
+        regs.x[0] = m1;
+        objc::s_method_getImplementation(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0x2222_0000);
+
+        let mut regs = Regs::new();
+        regs.x[0] = m2;
+        objc::s_method_getImplementation(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0x1111_0000);
+    }
 }

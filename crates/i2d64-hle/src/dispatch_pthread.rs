@@ -689,6 +689,27 @@ unsafe fn libcpp_string_write_bytes(this: GuestUSize, bytes: &[u8], min_cap: usi
         return;
     }
     let len = bytes.len();
+    // If `this` is already a long string with enough capacity, write in place so
+    // existing pointers/iterators and reserved capacity are preserved.
+    let existing_tag = unsafe { *((this + 23) as *const u8) };
+    if (existing_tag & 0x80) != 0 {
+        let existing_ptr = unsafe { crate::guest_read_u64(this) };
+        let existing_cap = unsafe { (crate::guest_read_u64(this + 16) & !(1u64 << 63)) as usize };
+        if existing_ptr >= 0x10000
+            && existing_cap > len
+            && existing_cap >= min_cap
+            && existing_cap <= 64 * 1024 * 1024
+        {
+            unsafe {
+                if len > 0 {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), existing_ptr as *mut u8, len);
+                }
+                *((existing_ptr + len as u64) as *mut u8) = 0;
+                crate::guest_write_u64(this + 8, len as u64);
+            }
+            return;
+        }
+    }
     if len <= 22 && min_cap <= 22 {
         unsafe {
             crate::guest_zero(this, 24);
@@ -1091,6 +1112,362 @@ pub fn s_libcpp_chrono_now(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ns);
 }
 
+/// `std::__1::thread::hardware_concurrency()`
+pub fn s_libcpp_hardware_concurrency(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(4);
+}
+
+/// `std::__1::__next_prime(unsigned long)` — used by `std::__1::__hash_table` (`unordered_map` / `unordered_set`)
+pub fn s_libcpp_next_prime(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(0);
+    if n <= 2 {
+        regs.set_ret_int(2);
+        return;
+    }
+    let mut cand = if n % 2 == 0 { n + 1 } else { n };
+    loop {
+        let mut is_prime = true;
+        let mut d = 3u64;
+        while d.saturating_mul(d) <= cand {
+            if cand % d == 0 {
+                is_prime = false;
+                break;
+            }
+            d += 2;
+        }
+        if is_prime {
+            regs.set_ret_int(cand);
+            return;
+        }
+        cand = cand.saturating_add(2);
+    }
+}
+
+/// `std::__1::basic_string<char>::operator=(char)`
+pub fn s_libcpp_string_assign_c(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let ch = (regs.arg_int(1) & 0xff) as u8;
+    unsafe { libcpp_string_write_bytes(this, &[ch], 1) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::append(basic_string const&)`
+pub fn s_libcpp_string_append_str(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let other = regs.arg_int(1);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let extra = unsafe { libcpp_string_read_bytes(other) };
+    bytes.extend_from_slice(&extra);
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::append(basic_string const&, unsigned long, unsigned long)`
+pub fn s_libcpp_string_append_substr(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let other = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = regs.arg_int(3) as usize;
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let extra = unsafe { libcpp_string_read_bytes(other) };
+    if pos < extra.len() {
+        let end = pos.saturating_add(n).min(extra.len());
+        bytes.extend_from_slice(&extra[pos..end]);
+    }
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::assign(basic_string const&, unsigned long, unsigned long)`
+pub fn s_libcpp_string_assign_substr(env: &mut Environment, regs: &mut Regs) {
+    s_libcpp_string_substr_ctor(env, regs);
+}
+
+/// `std::__1::basic_string<char>::insert(unsigned long, basic_string const&)`
+pub fn s_libcpp_string_insert_mstr(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let other = regs.arg_int(2);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let extra = unsafe { libcpp_string_read_bytes(other) };
+    let idx = pos.min(bytes.len());
+    bytes.splice(idx..idx, extra);
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, basic_string const&)`
+pub fn s_libcpp_string_replace_mm_str(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let len1 = regs.arg_int(2) as usize;
+    let other = regs.arg_int(3);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let repl = unsafe { libcpp_string_read_bytes(other) };
+    let start = pos.min(bytes.len());
+    let end = start.saturating_add(len1).min(bytes.len());
+    bytes.splice(start..end, repl);
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::compare(basic_string const&) const`
+pub fn s_libcpp_string_compare_str(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let other = regs.arg_int(1);
+    let a = unsafe { libcpp_string_read_bytes(this) };
+    let b = unsafe { libcpp_string_read_bytes(other) };
+    let ord = match a.cmp(&b) {
+        std::cmp::Ordering::Less => -1i64 as u64,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    regs.set_ret_int(ord);
+}
+
+/// `std::__1::basic_string<char>::compare(unsigned long, unsigned long, char const*, unsigned long) const`
+pub fn s_libcpp_string_compare_mm_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos1 = regs.arg_int(1) as usize;
+    let n1 = regs.arg_int(2) as usize;
+    let s_ptr = regs.arg_int(3);
+    let n2 = (regs.arg_int(4) as usize).min(16 * 1024 * 1024);
+    let a = unsafe { libcpp_string_read_bytes(this) };
+    let start = pos1.min(a.len());
+    let end = start.saturating_add(n1).min(a.len());
+    let b = if s_ptr >= 0x1000 && n2 > 0 {
+        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n2) }
+    } else {
+        &[][..]
+    };
+    let ord = match a[start..end].cmp(b) {
+        std::cmp::Ordering::Less => -1i64 as u64,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    regs.set_ret_int(ord);
+}
+
+/// `std::__1::basic_string<char>::compare(unsigned long, unsigned long, char const*) const`
+pub fn s_libcpp_string_compare_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos1 = regs.arg_int(1) as usize;
+    let n1 = regs.arg_int(2) as usize;
+    let s_ptr = regs.arg_int(3);
+    let a = unsafe { libcpp_string_read_bytes(this) };
+    let start = pos1.min(a.len());
+    let end = start.saturating_add(n1).min(a.len());
+    let b = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    let ord = match a[start..end].cmp(b.as_bytes()) {
+        std::cmp::Ordering::Less => -1i64 as u64,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    regs.set_ret_int(ord);
+}
+
+/// `std::__1::basic_string<char>::find_first_of(char const*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_find_first_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(65536);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if s_ptr >= 0x1000 && pos < hay.len() && n > 0 {
+        let set = unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) };
+        for (i, &b) in hay[pos..].iter().enumerate() {
+            if set.contains(&b) {
+                regs.set_ret_int((pos + i) as u64);
+                return;
+            }
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::find_last_of(char const*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_find_last_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(65536);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if s_ptr >= 0x1000 && !hay.is_empty() && n > 0 {
+        let set = unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) };
+        let limit = pos.saturating_add(1).min(hay.len());
+        for i in (0..limit).rev() {
+            if set.contains(&hay[i]) {
+                regs.set_ret_int(i as u64);
+                return;
+            }
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::find_first_not_of(char const*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_find_first_not_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(65536);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if pos < hay.len() {
+        let set = if s_ptr >= 0x1000 && n > 0 {
+            unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) }
+        } else {
+            &[][..]
+        };
+        for (i, &b) in hay[pos..].iter().enumerate() {
+            if !set.contains(&b) {
+                regs.set_ret_int((pos + i) as u64);
+                return;
+            }
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::find_last_not_of(char const*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_find_last_not_of_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(65536);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if !hay.is_empty() {
+        let set = if s_ptr >= 0x1000 && n > 0 {
+            unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) }
+        } else {
+            &[][..]
+        };
+        let limit = pos.saturating_add(1).min(hay.len());
+        for i in (0..limit).rev() {
+            if !set.contains(&hay[i]) {
+                regs.set_ret_int(i as u64);
+                return;
+            }
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::substr(unsigned long, unsigned long) const` -> returns in `x8` (`sret`)
+pub fn s_libcpp_string_substr(_env: &mut Environment, regs: &mut Regs) {
+    let sret = regs.x[8];
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let n = regs.arg_int(2) as usize;
+    let bytes = unsafe { libcpp_string_read_bytes(this) };
+    let slice = if pos < bytes.len() {
+        let end = pos.saturating_add(n).min(bytes.len());
+        &bytes[pos..end]
+    } else {
+        &[][..]
+    };
+    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    unsafe { libcpp_string_write_bytes(dst, slice, slice.len()) };
+    regs.set_ret_int(dst);
+}
+
+/// `std::__1::basic_string<char>::copy(char*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_copy_out(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let dst = regs.arg_int(1);
+    let n = regs.arg_int(2) as usize;
+    let pos = regs.arg_int(3) as usize;
+    let bytes = unsafe { libcpp_string_read_bytes(this) };
+    if dst >= 0x10000 && pos < bytes.len() {
+        let count = n.min(bytes.len() - pos);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes[pos..].as_ptr(), dst as *mut u8, count);
+        }
+        regs.set_ret_int(count as u64);
+        return;
+    }
+    regs.set_ret_int(0);
+}
+
+/// `std::__1::basic_string<char>::pop_back()`
+pub fn s_libcpp_string_pop_back(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    bytes.pop();
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(0);
+}
+
+/// `std::__1::basic_string<char>::clear()`
+pub fn s_libcpp_string_clear(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    unsafe { libcpp_string_write_bytes(this, &[], 0) };
+    regs.set_ret_int(0);
+}
+
+/// `std::__1::to_string(int / long / long long)` -> writes to `x8` (`sret`)
+pub fn s_libcpp_to_string_signed(_env: &mut Environment, regs: &mut Regs) {
+    let sret = regs.x[8];
+    let val = regs.arg_i64(0);
+    let s = val.to_string();
+    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    unsafe { libcpp_string_write_bytes(dst, s.as_bytes(), s.len()) };
+    regs.set_ret_int(dst);
+}
+
+/// `std::__1::to_string(unsigned int / unsigned long / unsigned long long)` -> writes to `x8` (`sret`)
+pub fn s_libcpp_to_string_unsigned(_env: &mut Environment, regs: &mut Regs) {
+    let sret = regs.x[8];
+    let val = regs.arg_int(0);
+    let s = val.to_string();
+    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    unsafe { libcpp_string_write_bytes(dst, s.as_bytes(), s.len()) };
+    regs.set_ret_int(dst);
+}
+
+/// `std::__1::to_string(float / double)` -> writes to `x8` (`sret`)
+pub fn s_libcpp_to_string_float(_env: &mut Environment, regs: &mut Regs) {
+    let sret = regs.x[8];
+    let val = regs.arg_f64(0);
+    let s = format!("{val:.6}");
+    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    unsafe { libcpp_string_write_bytes(dst, s.as_bytes(), s.len()) };
+    regs.set_ret_int(dst);
+}
+
+/// `std::__1::stoi` / `stol` / `stoll`
+pub fn s_libcpp_stoi(_env: &mut Environment, regs: &mut Regs) {
+    let str_ptr = regs.arg_int(0);
+    let bytes = unsafe { libcpp_string_read_bytes(str_ptr) };
+    let text = String::from_utf8_lossy(&bytes);
+    let val: i64 = text.trim().parse().unwrap_or(0);
+    regs.set_ret_i64(val);
+}
+
+/// `std::__1::stof` / `stod`
+pub fn s_libcpp_stod(_env: &mut Environment, regs: &mut Regs) {
+    let str_ptr = regs.arg_int(0);
+    let bytes = unsafe { libcpp_string_read_bytes(str_ptr) };
+    let text = String::from_utf8_lossy(&bytes);
+    let val: f64 = text.trim().parse().unwrap_or(0.0);
+    regs.set_ret_f64(val);
+}
+
+/// `std::__1::random_device::operator()()`
+pub fn s_libcpp_random_device_call(_env: &mut Environment, regs: &mut Regs) {
+    static RNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x1234_5678_9abc_def0);
+    let mut x = RNG.fetch_add(0x9e37_79b9_7f4a_7c15, std::sync::atomic::Ordering::Relaxed);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    regs.set_ret_u32(x as u32);
+}
+
+/// `std::__1::basic_ostream` / `basic_istream` / `basic_streambuf` / `ios_base` methods returning `this` (`x0`)
+pub fn s_libcpp_stream_self(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    regs.set_ret_int(this);
+}
+
 pub fn s_swift_allocObject(_env: &mut Environment, regs: &mut Regs) {
     let metadata = regs.arg_int(0);
     let required_size = regs.arg_int(1).max(64);
@@ -1279,8 +1656,56 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_copy,
         ),
         (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEOS5_",
+            s_libcpp_string_copy,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEPKc",
+            s_libcpp_string_assign_pkc,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEc",
-            s_libcpp_string_push_back,
+            s_libcpp_string_assign_c,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1Ev",
+            s_libcpp_string_dtor,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2Ev",
+            s_libcpp_string_dtor,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKc",
+            s_libcpp_string_assign_pkc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKc",
+            s_libcpp_string_assign_pkc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EPKcm",
+            s_libcpp_string_init_pkcm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EPKcm",
+            s_libcpp_string_init_pkcm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1Emc",
+            s_libcpp_string_init_mc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2Emc",
+            s_libcpp_string_init_mc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1EOS5_",
+            s_libcpp_string_copy,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2EOS5_",
+            s_libcpp_string_copy,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev",
@@ -1299,6 +1724,14 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_assign_pkcm,
         ),
         (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_",
+            s_libcpp_string_copy,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignERKS5_mm",
+            s_libcpp_string_assign_substr,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc",
             s_libcpp_string_append_pkc,
         ),
@@ -1311,8 +1744,28 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_append_mc,
         ),
         (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_",
+            s_libcpp_string_append_str,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm",
+            s_libcpp_string_append_substr,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc",
             s_libcpp_string_push_back,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE8pop_backEv",
+            s_libcpp_string_pop_back,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5clearEv",
+            s_libcpp_string_clear,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13shrink_to_fitEv",
+            s_pthread_ok,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm",
@@ -1327,6 +1780,18 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_compare_pkc,
         ),
         (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareERKS5_",
+            s_libcpp_string_compare_str,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKc",
+            s_libcpp_string_compare_mm_pkc,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEmmPKcm",
+            s_libcpp_string_compare_mm_pkcm,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc",
             s_libcpp_string_insert_mpkc,
         ),
@@ -1339,6 +1804,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_insert_mmc,
         ),
         (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmRKS5_",
+            s_libcpp_string_insert_mstr,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKcm",
             s_libcpp_string_replace_mm_pkcm,
         ),
@@ -1349,6 +1818,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmmc",
             s_libcpp_string_replace_mm_mc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmRKS5_",
+            s_libcpp_string_replace_mm_str,
         ),
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm",
@@ -1375,6 +1848,30 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_libcpp_string_rfind_c_m,
         ),
         (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE13find_first_ofEPKcmm",
+            s_libcpp_string_find_first_of_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE12find_last_ofEPKcmm",
+            s_libcpp_string_find_last_of_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE17find_first_not_ofEPKcmm",
+            s_libcpp_string_find_first_not_of_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE16find_last_not_ofEPKcmm",
+            s_libcpp_string_find_last_not_of_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEmm",
+            s_libcpp_string_substr,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4copyEPcmm",
+            s_libcpp_string_copy_out,
+        ),
+        (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm",
             s_libcpp_string_at,
         ),
@@ -1382,6 +1879,49 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm",
             s_libcpp_string_at,
         ),
+        // std::__1::to_string & numeric string conversions
+        ("_ZNSt3__19to_stringEi", s_libcpp_to_string_signed),
+        ("_ZNSt3__19to_stringEl", s_libcpp_to_string_signed),
+        ("_ZNSt3__19to_stringEx", s_libcpp_to_string_signed),
+        ("_ZNSt3__19to_stringEj", s_libcpp_to_string_unsigned),
+        ("_ZNSt3__19to_stringEm", s_libcpp_to_string_unsigned),
+        ("_ZNSt3__19to_stringEy", s_libcpp_to_string_unsigned),
+        ("_ZNSt3__19to_stringEf", s_libcpp_to_string_float),
+        ("_ZNSt3__19to_stringEd", s_libcpp_to_string_float),
+        ("_ZNSt3__19to_stringEe", s_libcpp_to_string_float),
+        (
+            "_ZNSt3__14stoiERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi",
+            s_libcpp_stoi,
+        ),
+        (
+            "_ZNSt3__14stolERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi",
+            s_libcpp_stoi,
+        ),
+        (
+            "_ZNSt3__15stoulERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi",
+            s_libcpp_stoi,
+        ),
+        (
+            "_ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi",
+            s_libcpp_stoi,
+        ),
+        (
+            "_ZNSt3__16stoullERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPmi",
+            s_libcpp_stoi,
+        ),
+        (
+            "_ZNSt3__14stofERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm",
+            s_libcpp_stod,
+        ),
+        (
+            "_ZNSt3__14stodERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm",
+            s_libcpp_stod,
+        ),
+        (
+            "_ZNSt3__15stoldERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEPm",
+            s_libcpp_stod,
+        ),
+        // std::__1::chrono / thread / __next_prime / random_device
         (
             "_ZNSt3__16chrono12steady_clock3nowEv",
             s_libcpp_chrono_now,
@@ -1390,7 +1930,39 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "_ZNSt3__16chrono12system_clock3nowEv",
             s_libcpp_chrono_now,
         ),
-        // Darwin libc++ mutex / condition_variable / ios_base / locale / thread
+        (
+            "_ZNSt3__16thread20hardware_concurrencyEv",
+            s_libcpp_hardware_concurrency,
+        ),
+        ("_ZNSt3__16thread4joinEv", s_pthread_ok),
+        ("_ZNSt3__16thread6detachEv", s_pthread_ok),
+        ("_ZNSt3__16threadD1Ev", s_pthread_ok),
+        ("_ZNSt3__16threadD2Ev", s_pthread_ok),
+        (
+            "_ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE",
+            s_pthread_ok,
+        ),
+        ("_ZNSt3__115__thread_structC1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__115__thread_structC2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__115__thread_structD1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__115__thread_structD2Ev", s_libcpp_stream_self),
+        (
+            "_ZNSt3__119__thread_local_dataEv",
+            s_pthread_self,
+        ),
+        ("_ZNSt3__112__next_primeEm", s_libcpp_next_prime),
+        (
+            "_ZNSt3__113random_deviceC1ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+            s_libcpp_stream_self,
+        ),
+        (
+            "_ZNSt3__113random_deviceC2ERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEE",
+            s_libcpp_stream_self,
+        ),
+        ("_ZNSt3__113random_deviceD1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113random_deviceD2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113random_deviceclEv", s_libcpp_random_device_call),
+        // Darwin libc++ mutex / condition_variable / ios_base / locale / streams
         ("_ZNSt3__15mutex4lockEv", s_pthread_ok),
         ("_ZNSt3__15mutex6unlockEv", s_pthread_ok),
         ("_ZNSt3__15mutex8try_lockEv", s_pthread_main_np),
@@ -1403,19 +1975,117 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__115recursive_mutex8try_lockEv", s_pthread_main_np),
         ("_ZNSt3__115recursive_mutexD1Ev", s_pthread_ok),
         ("_ZNSt3__115recursive_mutexD2Ev", s_pthread_ok),
+        ("_ZNSt3__111timed_mutexC1Ev", s_pthread_ok),
+        ("_ZNSt3__111timed_mutexC2Ev", s_pthread_ok),
+        ("_ZNSt3__111timed_mutex4lockEv", s_pthread_ok),
+        ("_ZNSt3__111timed_mutex6unlockEv", s_pthread_ok),
+        ("_ZNSt3__111timed_mutex8try_lockEv", s_pthread_main_np),
+        ("_ZNSt3__111timed_mutexD1Ev", s_pthread_ok),
+        ("_ZNSt3__111timed_mutexD2Ev", s_pthread_ok),
+        ("_ZNSt3__121recursive_timed_mutexC1Ev", s_pthread_ok),
+        ("_ZNSt3__121recursive_timed_mutexC2Ev", s_pthread_ok),
+        ("_ZNSt3__121recursive_timed_mutex4lockEv", s_pthread_ok),
+        ("_ZNSt3__121recursive_timed_mutex6unlockEv", s_pthread_ok),
+        ("_ZNSt3__121recursive_timed_mutex8try_lockEv", s_pthread_main_np),
+        ("_ZNSt3__121recursive_timed_mutexD1Ev", s_pthread_ok),
+        ("_ZNSt3__121recursive_timed_mutexD2Ev", s_pthread_ok),
         ("_ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE", s_pthread_ok),
+        (
+            "_ZNSt3__118condition_variable15__do_timed_waitERNS_11unique_lockINS_5mutexEEENS_6chrono10time_pointINS5_12system_clockENS5_8durationIxNS_5ratioILl1ELl1000000000EEEEEEE",
+            s_pthread_ok,
+        ),
         ("_ZNSt3__118condition_variable10notify_oneEv", s_pthread_ok),
         ("_ZNSt3__118condition_variable10notify_allEv", s_pthread_ok),
         ("_ZNSt3__118condition_variableD1Ev", s_pthread_ok),
         ("_ZNSt3__118condition_variableD2Ev", s_pthread_ok),
+        (
+            "_ZNSt3__125notify_all_at_thread_exitERNS_18condition_variableENS_11unique_lockINS_5mutexEEE",
+            s_pthread_ok,
+        ),
         ("_ZNSt3__18ios_base4initEPv", s_pthread_ok),
         ("_ZNSt3__18ios_base5clearEj", s_pthread_ok),
+        ("_ZNSt3__18ios_baseD2Ev", s_pthread_ok),
+        ("_ZNKSt3__18ios_base6getlocEv", s_libcpp_stream_self),
+        ("_ZNSt3__18ios_base5imbueERKNS_6localeE", s_libcpp_stream_self),
+        (
+            "_ZNSt3__18ios_base33__set_badbit_and_consider_rethrowEv",
+            s_pthread_ok,
+        ),
+        (
+            "_ZNSt3__18ios_base34__set_failbit_and_consider_rethrowEv",
+            s_pthread_ok,
+        ),
+        ("_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", s_pthread_ok),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEj", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEx", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEy", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPKv", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryC1ERS3_", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryD1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED0Ev", s_libcpp_stream_self),
+        ("_ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED1Ev", s_libcpp_stream_self),
+        ("_ZNSt3__114basic_iostreamIcNS_11char_traitsIcEEED2Ev", s_libcpp_stream_self),
         ("_ZNSt3__16localeC1Ev", s_pthread_ok),
         ("_ZNSt3__16localeC2Ev", s_pthread_ok),
         ("_ZNSt3__16localeC1ERKS0_", s_pthread_ok),
         ("_ZNSt3__16localeC2ERKS0_", s_pthread_ok),
         ("_ZNSt3__16localeD1Ev", s_pthread_ok),
         ("_ZNSt3__16localeD2Ev", s_pthread_ok),
+        ("_ZNSt3__16localeaSERKS0_", s_libcpp_stream_self),
+        ("_ZNKSt3__16locale9use_facetERNS0_2idE", s_libcpp_stream_self),
+        ("_ZNKSt3__16locale9has_facetERNS0_2idE", s_pthread_main_np),
+        (
+            "_ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv",
+            s_pthread_ok,
+        ),
+        (
+            "_ZNKSt3__120__vector_base_commonILb1EE20__throw_out_of_rangeEv",
+            s_pthread_ok,
+        ),
+        (
+            "_ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv",
+            s_pthread_ok,
+        ),
+        (
+            "_ZNKSt3__121__basic_string_commonILb1EE20__throw_out_of_rangeEv",
+            s_pthread_ok,
+        ),
+        ("_ZNSt9exceptionD1Ev", s_pthread_ok),
+        ("_ZNSt9exceptionD2Ev", s_pthread_ok),
+        ("_ZNKSt9exception4whatEv", s_dlerror),
+        ("_ZNSt11logic_errorC1EPKc", s_libcpp_stream_self),
+        ("_ZNSt11logic_errorC2EPKc", s_libcpp_stream_self),
+        ("_ZNSt11logic_errorD1Ev", s_pthread_ok),
+        ("_ZNSt11logic_errorD2Ev", s_pthread_ok),
+        ("_ZNSt13runtime_errorC1EPKc", s_libcpp_stream_self),
+        ("_ZNSt13runtime_errorC2EPKc", s_libcpp_stream_self),
+        ("_ZNSt13runtime_errorD1Ev", s_pthread_ok),
+        ("_ZNSt13runtime_errorD2Ev", s_pthread_ok),
+        ("_ZNSt9bad_allocC1Ev", s_libcpp_stream_self),
+        ("_ZNSt9bad_allocD1Ev", s_pthread_ok),
+        ("__cxa_bad_cast", s_pthread_ok),
+        ("__cxa_bad_typeid", s_pthread_ok),
+        ("__cxa_throw_bad_array_new_length", s_pthread_ok),
+        ("__cxa_rethrow", s_pthread_ok),
+        ("__cxa_current_exception_type", s_pthread_ok),
+        ("__dynamic_cast", s_swift_retain),
         // Swift runtime boundary
         ("swift_allocObject", s_swift_allocObject),
         ("swift_retain", s_swift_retain),
@@ -1449,4 +2119,37 @@ pub fn init(env: &mut Environment) {
     env.register_hle_variable("_NSConcreteStackBlock", blk_cls);
     env.register_hle_variable("_NSConcreteGlobalBlock", blk_cls);
     env.register_hle_variable("_NSConcreteMallocBlock", blk_cls);
+
+    // Allocate dummy stream/locale/vtable globals for libc++ / C++ ABI
+    let cpp_globals = guest_malloc(2048).to_bits();
+    if cpp_globals != 0 {
+        for sym in [
+            "__ZNSt3__14coutE",
+            "_ZNSt3__14coutE",
+            "__ZNSt3__14cerrE",
+            "_ZNSt3__14cerrE",
+            "__ZNSt3__14clogE",
+            "_ZNSt3__14clogE",
+            "__ZNSt3__13cinE",
+            "_ZNSt3__13cinE",
+            "__ZNSt3__15ctypeIcE2idE",
+            "_ZNSt3__15ctypeIcE2idE",
+            "__ZNSt3__17codecvtIcc11__mbstate_tE2idE",
+            "_ZNSt3__17codecvtIcc11__mbstate_tE2idE",
+            "__ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
+            "_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
+            "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
+            "_ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
+            "__ZSt7nothrow",
+            "_ZSt7nothrow",
+            "__ZTVN10__cxxabiv117__class_type_infoE",
+            "_ZTVN10__cxxabiv117__class_type_infoE",
+            "__ZTVN10__cxxabiv120__si_class_type_infoE",
+            "_ZTVN10__cxxabiv120__si_class_type_infoE",
+            "__ZTVN10__cxxabiv121__vmi_class_type_infoE",
+            "_ZTVN10__cxxabiv121__vmi_class_type_infoE",
+        ] {
+            env.register_hle_variable(sym, cpp_globals + 64);
+        }
+    }
 }

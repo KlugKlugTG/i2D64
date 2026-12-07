@@ -1901,6 +1901,159 @@ pub fn s_CFLocaleGetValue(env: &mut Environment, regs: &mut Regs) {
     hm_nslocale_obj_for_key(env, regs, 0, "objectForKey:");
 }
 
+/// `CFUUIDBytes CFUUIDGetUUIDBytes(CFUUIDRef uuid)`
+/// Returns a 16-byte struct `CFUUIDBytes` directly in `x0` and `x1` (ARM64 AAPCS64 16-byte struct return).
+pub fn s_CFUUIDGetUUIDBytes(_env: &mut Environment, regs: &mut Regs) {
+    // 12345678-1234-4234-8234-1234567890AB
+    regs.x[0] = 0x3442_3412_7856_3412;
+    regs.x[1] = 0xab90_7856_3412_3482;
+}
+
+pub fn s_CFUUIDCreateFromUUIDBytes(env: &mut Environment, regs: &mut Regs) {
+    s_CFUUIDCreate(env, regs);
+}
+
+pub fn s_CFBundleGetIdentifier(env: &mut Environment, regs: &mut Regs) {
+    hm_nsbundle_bundle_id(env, regs, 0, "bundleIdentifier");
+}
+
+pub fn s_CFBundleGetInfoDictionary(env: &mut Environment, regs: &mut Regs) {
+    hm_nsbundle_info_dict(env, regs, 0, "infoDictionary");
+}
+
+pub fn s_CFBundleGetValueForInfoDictionaryKey(env: &mut Environment, regs: &mut Regs) {
+    regs.x[2] = regs.arg_int(1);
+    hm_nsbundle_obj_for_info_key(env, regs, 0, "objectForInfoDictionaryKey:");
+}
+
+pub fn s_CFURLCreateWithFileSystemPath(env: &mut Environment, regs: &mut Regs) {
+    let path_cf = regs.arg_int(1);
+    let path = crate::state(env)
+        .objc
+        .get_string(path_cf)
+        .unwrap_or("/")
+        .to_string();
+    let u = crate::state(env).objc.alloc_object("NSURL");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&u) {
+        o.string_val = Some(path);
+    }
+    regs.set_ret_int(u);
+}
+
+pub fn s_CFURLCopyFileSystemPath(env: &mut Environment, regs: &mut Regs) {
+    let u = regs.arg_int(0);
+    let path = crate::state(env)
+        .objc
+        .get_string(u)
+        .unwrap_or("/")
+        .to_string();
+    let s = crate::state(env).objc.alloc_nsstring(&path);
+    regs.set_ret_int(s);
+}
+
+pub fn s_CFEqual(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let b = regs.arg_int(1);
+    if a == b {
+        regs.set_ret_int(1);
+        return;
+    }
+    let sa = crate::state(env).objc.get_string(a).map(|s| s.to_string());
+    let sb = crate::state(env).objc.get_string(b).map(|s| s.to_string());
+    if let (Some(sa), Some(sb)) = (sa, sb) {
+        regs.set_ret_int((sa == sb) as u64);
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+pub fn s_CFGetTypeID(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(1);
+}
+
+pub fn s_CFStringCompare(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let b = regs.arg_int(1);
+    let sa = crate::state(env).objc.get_string(a).unwrap_or("");
+    let sb = crate::state(env).objc.get_string(b).unwrap_or("");
+    let ord = match sa.cmp(sb) {
+        std::cmp::Ordering::Less => -1i64 as u64,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    regs.set_ret_int(ord);
+}
+
+pub fn s_CFStringGetBytes(env: &mut Environment, regs: &mut Regs) {
+    let cf = regs.arg_int(0);
+    let range_loc = regs.arg_int(1) as usize;
+    let range_len = regs.arg_int(2) as usize;
+    let buf = regs.arg_int(5);
+    let max_buf_len = regs.arg_int(6) as usize;
+    let used_buf_len = regs.arg_int(7);
+    let s = crate::state(env)
+        .objc
+        .get_string(cf)
+        .unwrap_or("")
+        .to_string();
+    let bytes = s.as_bytes();
+    let start = range_loc.min(bytes.len());
+    let end = start.saturating_add(range_len).min(bytes.len());
+    let slice = &bytes[start..end];
+    let copy_len = slice.len().min(max_buf_len);
+    if buf >= 0x1000 && copy_len > 0 {
+        unsafe { crate::guest_write(buf, &slice[..copy_len]) };
+    }
+    if used_buf_len >= 0x1000 {
+        unsafe { guest_write_u64(used_buf_len, slice.len() as u64) };
+    }
+    regs.set_ret_int(slice.len() as u64);
+}
+
+// ---- SystemConfiguration (`SCNetworkReachability*`) ----------------------------
+
+pub fn s_SCNetworkReachabilityCreate(env: &mut Environment, regs: &mut Regs) {
+    let r = crate::state(env).objc.alloc_object("NSObject");
+    regs.set_ret_int(r);
+}
+
+pub fn s_SCNetworkReachabilityGetFlags(_env: &mut Environment, regs: &mut Regs) {
+    let flags_out = regs.arg_int(1);
+    if flags_out >= 0x1000 {
+        // kSCNetworkReachabilityFlagsReachable = 2
+        unsafe { crate::guest_write_u32(flags_out, 2) };
+    }
+    regs.set_ret_int(1);
+}
+
+// ---- Security (`SecItem*`, `SecRandomCopyBytes`, `SecTrust*`) ------------------
+
+pub fn s_SecItemCopyMatching(_env: &mut Environment, regs: &mut Regs) {
+    let result_out = regs.arg_int(1);
+    if result_out >= 0x1000 {
+        unsafe { guest_write_u64(result_out, 0) };
+    }
+    // errSecItemNotFound = -25300
+    regs.set_ret_i32(-25300);
+}
+
+pub fn s_SecItemOk(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i32(0); // errSecSuccess
+}
+
+pub fn s_SecRandomCopyBytes(_env: &mut Environment, regs: &mut Regs) {
+    let count = (regs.arg_int(1) as usize).min(64 * 1024);
+    let bytes_ptr = regs.arg_int(2);
+    if bytes_ptr >= 0x1000 && count > 0 {
+        let mut buf = vec![0u8; count];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = ((i as u64).wrapping_mul(0x9e37_79b9) ^ 0x5a) as u8;
+        }
+        unsafe { crate::guest_write(bytes_ptr, &buf) };
+    }
+    regs.set_ret_i32(0);
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("NSLog", s_NSLog),
@@ -1918,25 +2071,92 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "CFStringCreateWithCStringNoCopy",
             s_CFStringCreateWithCString,
         ),
+        ("CFStringCreateCopy", s_CFRetain),
+        ("CFStringCreateMutable", s_CFUUIDCreateString),
+        ("CFStringCreateMutableCopy", s_CFRetain),
+        ("CFStringAppend", s_CFRelease),
+        ("CFStringAppendCString", s_CFRelease),
+        ("CFStringCompare", s_CFStringCompare),
+        ("CFStringGetBytes", s_CFStringGetBytes),
         ("CFStringGetCString", s_CFStringGetCString),
         ("CFStringGetCStringPtr", s_CFStringGetCStringPtr),
         ("CFStringGetLength", s_CFStringGetLength),
+        ("CFStringGetSystemEncoding", s_CFRelease),
+        ("CFStringGetFastestEncoding", s_CFRelease),
+        ("CFStringGetSmallestEncoding", s_CFRelease),
+        ("CFStringConvertEncodingToNSStringEncoding", s_CFGetTypeID),
+        ("CFStringConvertNSStringEncodingToEncoding", s_CFRelease),
         ("CFBundleGetMainBundle", s_CFBundleGetMainBundle),
+        ("CFBundleGetBundleWithIdentifier", s_CFBundleGetMainBundle),
+        ("CFBundleGetIdentifier", s_CFBundleGetIdentifier),
+        ("CFBundleGetInfoDictionary", s_CFBundleGetInfoDictionary),
+        (
+            "CFBundleGetValueForInfoDictionaryKey",
+            s_CFBundleGetValueForInfoDictionaryKey,
+        ),
         ("CFBundleCopyBundleURL", s_CFBundleCopyBundleURL),
+        ("CFBundleCopyExecutableURL", s_CFBundleCopyBundleURL),
         ("CFBundleCopyResourcesDirectoryURL", s_CFBundleCopyBundleURL),
         ("CFBundleCopyResourceURL", s_CFBundleCopyBundleURL),
+        (
+            "CFBundleCopyBundleLocalizations",
+            s_CFLocaleCopyPreferredLanguages,
+        ),
+        (
+            "CFBundleCopyPreferredLocalizationsFromArray",
+            s_CFLocaleCopyPreferredLanguages,
+        ),
         (
             "CFURLGetFileSystemRepresentation",
             s_CFURLGetFileSystemRepresentation,
         ),
+        (
+            "CFURLCreateWithFileSystemPath",
+            s_CFURLCreateWithFileSystemPath,
+        ),
+        (
+            "CFURLCreateFromFileSystemRepresentation",
+            s_CFURLCreateWithFileSystemPath,
+        ),
+        ("CFURLCreateWithString", s_CFURLCreateWithFileSystemPath),
+        ("CFURLCopyFileSystemPath", s_CFURLCopyFileSystemPath),
+        ("CFURLCopyLastPathComponent", s_CFURLCopyFileSystemPath),
         ("CFRetain", s_CFRetain),
         ("CFRelease", s_CFRelease),
         ("CFAutorelease", s_CFRetain),
+        ("CFEqual", s_CFEqual),
+        ("CFHash", s_CFGetTypeID),
+        ("CFGetTypeID", s_CFGetTypeID),
+        ("CFStringGetTypeID", s_CFGetTypeID),
+        ("CFDictionaryGetTypeID", s_CFGetTypeID),
+        ("CFArrayGetTypeID", s_CFGetTypeID),
+        ("CFNumberGetTypeID", s_CFGetTypeID),
+        ("CFBooleanGetTypeID", s_CFGetTypeID),
+        ("CFDataGetTypeID", s_CFGetTypeID),
+        ("CFDateGetTypeID", s_CFGetTypeID),
+        ("CFNullGetTypeID", s_CFGetTypeID),
+        ("CFCopyDescription", s_CFUUIDCreateString),
         ("CFRunLoopGetMain", s_CFRunLoopGetMain),
         ("CFRunLoopGetCurrent", s_CFRunLoopGetMain),
         ("CFRunLoopRunInMode", s_CFRunLoopRunInMode),
+        ("CFRunLoopAddSource", s_CFRelease),
+        ("CFRunLoopRemoveSource", s_CFRelease),
+        ("CFRunLoopAddTimer", s_CFRelease),
+        ("CFRunLoopRemoveTimer", s_CFRelease),
+        ("CFRunLoopAddObserver", s_CFRelease),
+        ("CFRunLoopRemoveObserver", s_CFRelease),
+        ("CFRunLoopSourceCreate", s_CFRunLoopGetMain),
+        ("CFRunLoopSourceSignal", s_CFRelease),
+        ("CFRunLoopWakeUp", s_CFRelease),
+        ("CFRunLoopStop", s_CFRelease),
+        ("CFRunLoopTimerCreate", s_CFRunLoopGetMain),
+        ("CFRunLoopObserverCreate", s_CFRunLoopGetMain),
         ("CFUUIDCreate", s_CFUUIDCreate),
+        ("CFUUIDCreateWithBytes", s_CFUUIDCreate),
+        ("CFUUIDCreateFromUUIDBytes", s_CFUUIDCreateFromUUIDBytes),
+        ("CFUUIDCreateFromString", s_CFUUIDCreate),
         ("CFUUIDCreateString", s_CFUUIDCreateString),
+        ("CFUUIDGetUUIDBytes", s_CFUUIDGetUUIDBytes),
         ("CFBooleanGetValue", s_CFBooleanGetValue),
         ("CFDictionaryCreateMutable", s_CFDictionaryCreateMutable),
         ("CFDictionaryCreateMutableCopy", s_CFDictionaryCreateMutable),
@@ -1963,6 +2183,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFSetAddValue", s_CFArrayAppendValue),
         ("CFSetGetCount", s_CFArrayGetCount),
         ("CFDataCreate", s_CFDataCreate),
+        ("CFDataCreateCopy", s_CFRetain),
         ("CFDataCreateWithBytesNoCopy", s_CFDataCreate),
         ("CFDataCreateMutable", s_CFDataCreate),
         ("CFDataGetBytePtr", s_CFDataGetBytePtr),
@@ -1975,9 +2196,46 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFLocaleCopyPreferredLanguages", s_CFLocaleCopyPreferredLanguages),
         ("CFLocaleGetValue", s_CFLocaleGetValue),
         ("CFLocaleGetIdentifier", s_CFLocaleGetValue),
+        ("CFTimeZoneCopySystem", s_CFLocaleCopyCurrent),
+        ("CFTimeZoneCopyDefault", s_CFLocaleCopyCurrent),
         ("CFPreferencesCopyAppValue", s_CFRelease),
         ("CFPreferencesSetAppValue", s_CFRelease),
         ("CFPreferencesAppSynchronize", s_CFBooleanGetValue),
+        // SystemConfiguration
+        (
+            "SCNetworkReachabilityCreateWithName",
+            s_SCNetworkReachabilityCreate,
+        ),
+        (
+            "SCNetworkReachabilityCreateWithAddress",
+            s_SCNetworkReachabilityCreate,
+        ),
+        (
+            "SCNetworkReachabilityCreateWithAddressPair",
+            s_SCNetworkReachabilityCreate,
+        ),
+        (
+            "SCNetworkReachabilityGetFlags",
+            s_SCNetworkReachabilityGetFlags,
+        ),
+        ("SCNetworkReachabilitySetCallback", s_CFBooleanGetValue),
+        (
+            "SCNetworkReachabilityScheduleWithRunLoop",
+            s_CFBooleanGetValue,
+        ),
+        (
+            "SCNetworkReachabilityUnscheduleFromRunLoop",
+            s_CFBooleanGetValue,
+        ),
+        ("SCNetworkReachabilitySetDispatchQueue", s_CFBooleanGetValue),
+        // Security / Keychain
+        ("SecItemCopyMatching", s_SecItemCopyMatching),
+        ("SecItemAdd", s_SecItemOk),
+        ("SecItemUpdate", s_SecItemOk),
+        ("SecItemDelete", s_SecItemOk),
+        ("SecRandomCopyBytes", s_SecRandomCopyBytes),
+        ("SecTrustEvaluate", s_SecItemOk),
+        ("SecTrustEvaluateWithError", s_CFBooleanGetValue),
     ];
     tables.extend_from_slice(entries);
 }

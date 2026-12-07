@@ -72,6 +72,14 @@ impl ObjCHeapObject {
     }
 }
 
+#[derive(Clone)]
+pub struct MethodHandle {
+    pub class_name: String,
+    pub sel_name: String,
+    pub is_class_method: bool,
+    pub imp_addr: GuestUSize,
+}
+
 pub struct ObjCState {
     /// Selector name -> guest C-string address (`SEL`).
     pub sel_to_addr: HashMap<String, GuestUSize>,
@@ -93,6 +101,12 @@ pub struct ObjCState {
     pub imp_blocks: HashMap<String, GuestUSize>,
     /// Reverse lookup for `imp_getBlock` / `imp_removeBlock`: IMP address -> block ptr.
     pub imp_addr_to_block: HashMap<GuestUSize, GuestUSize>,
+    /// `Method` (`struct objc_method *`) pointers returned by `class_getInstanceMethod` / `class_getClassMethod`.
+    pub methods: HashMap<GuestUSize, MethodHandle>,
+    /// Host-stub IMPs synthesized for HLE methods when queried via `method_getImplementation`: stub symbol -> (class, sel, is_class).
+    pub host_imp_stubs: HashMap<String, (String, String, bool)>,
+    /// Active `(receiver, imp_addr)` guest calls on the current stack to break infinite swizzle cycles.
+    pub active_guest_dispatches: Vec<(GuestUSize, GuestUSize)>,
 }
 
 impl ObjCState {
@@ -110,6 +124,9 @@ impl ObjCState {
             pending_load_classes: Vec::new(),
             imp_blocks: HashMap::new(),
             imp_addr_to_block: HashMap::new(),
+            methods: HashMap::new(),
+            host_imp_stubs: HashMap::new(),
+            active_guest_dispatches: Vec::new(),
         }
     }
 
@@ -1046,14 +1063,82 @@ pub fn s_objc_allocateClassPair(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_objc_registerClassPair(_env: &mut Environment, _regs: &mut Regs) {}
 
+fn s_host_imp_trampoline(env: &mut Environment, regs: &mut Regs) {
+    let Some(sym) = env.current_dispatch_symbol().map(str::to_string) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let clean = sym.strip_prefix('_').unwrap_or(&sym);
+    let Some((cls_name, sel_name, is_cls)) =
+        crate::state(env).objc.host_imp_stubs.get(clean).cloned()
+    else {
+        let self_obj = regs.x[0];
+        regs.set_ret_int(self_obj);
+        return;
+    };
+    let receiver = regs.x[0];
+    if let Some(MethodImp::Host(func)) = crate::state(env)
+        .objc
+        .lookup_method(&cls_name, &sel_name, is_cls)
+    {
+        func(env, regs, receiver, &sel_name);
+    } else {
+        regs.set_ret_int(if sel_name.starts_with("init") { receiver } else { 0 });
+    }
+}
+
+fn ensure_callable_imp(
+    env: &mut Environment,
+    class_name: &str,
+    sel_name: &str,
+    is_class_method: bool,
+) -> GuestUSize {
+    if let Some(imp) = crate::state(env)
+        .objc
+        .lookup_method(class_name, sel_name, is_class_method)
+    {
+        match imp {
+            MethodImp::Guest(addr) => return addr,
+            MethodImp::Host(_) => {}
+        }
+    }
+    let sym = format!("__objc_host_imp_{}_{}_{}", class_name, sel_name, is_class_method as u8);
+    crate::state(env).objc.host_imp_stubs.insert(
+        sym.clone(),
+        (class_name.to_string(), sel_name.to_string(), is_class_method),
+    );
+    let idx = env.dyld.register(&sym, s_host_imp_trampoline);
+    env.host_stub_for_index(idx).unwrap_or(0)
+}
+
 pub fn s_class_addMethod(env: &mut Environment, regs: &mut Regs) {
     let cls_ptr = regs.arg_int(0);
     let sel_ptr = regs.arg_int(1);
     let imp_ptr = regs.arg_int(2);
     let sel = crate::state(env).objc.sel_name(sel_ptr);
+    if sel.is_empty() || imp_ptr == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
     if let Some((class_name, is_meta)) =
         crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
     {
+        let already_exists = crate::state(env)
+            .objc
+            .classes
+            .get(&class_name)
+            .is_some_and(|c| {
+                if is_meta {
+                    c.class_methods.contains_key(&sel)
+                } else {
+                    c.instance_methods.contains_key(&sel)
+                }
+            });
+        if already_exists {
+            // `class_addMethod` returns NO (0) if the class itself already defines `sel`.
+            regs.set_ret_int(0);
+            return;
+        }
         if is_meta {
             crate::state(env)
                 .objc
@@ -1063,8 +1148,203 @@ pub fn s_class_addMethod(env: &mut Environment, regs: &mut Regs) {
                 .objc
                 .add_instance_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
         }
+        regs.set_ret_int(1);
+        return;
     }
-    regs.set_ret_int(1);
+    regs.set_ret_int(0);
+}
+
+pub fn s_class_replaceMethod(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let sel_ptr = regs.arg_int(1);
+    let imp_ptr = regs.arg_int(2);
+    let sel = crate::state(env).objc.sel_name(sel_ptr);
+    if sel.is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    if let Some((class_name, is_meta)) =
+        crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
+    {
+        let prev_imp = ensure_callable_imp(env, &class_name, &sel, is_meta);
+        if imp_ptr != 0 {
+            if is_meta {
+                crate::state(env)
+                    .objc
+                    .add_class_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+            } else {
+                crate::state(env)
+                    .objc
+                    .add_instance_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+            }
+        }
+        regs.set_ret_int(prev_imp);
+        return;
+    }
+    regs.set_ret_int(0);
+}
+
+fn alloc_method_handle(
+    env: &mut Environment,
+    cls_ptr: GuestUSize,
+    sel_ptr: GuestUSize,
+    force_class_method: Option<bool>,
+) -> GuestUSize {
+    let sel = crate::state(env).objc.sel_name(sel_ptr);
+    if cls_ptr == 0 || sel.is_empty() {
+        return 0;
+    }
+    let (class_name, is_meta) = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .cloned()
+        .unwrap_or_else(|| ("NSObject".to_string(), false));
+    let is_class_method = force_class_method.unwrap_or(is_meta);
+    let imp_addr = ensure_callable_imp(env, &class_name, &sel, is_class_method);
+    let m_ptr = guest_malloc(32).to_bits();
+    if m_ptr != 0 {
+        let sel_addr = crate::state(env).objc.intern_sel(&sel);
+        let types_addr = crate::state(env).objc.intern_sel("v16@0:8");
+        unsafe {
+            guest_write_u64(m_ptr, sel_addr);
+            guest_write_u64(m_ptr + 8, types_addr);
+            guest_write_u64(m_ptr + 16, imp_addr);
+        }
+        crate::state(env).objc.methods.insert(
+            m_ptr,
+            MethodHandle {
+                class_name,
+                sel_name: sel,
+                is_class_method,
+                imp_addr,
+            },
+        );
+    }
+    m_ptr
+}
+
+pub fn s_class_getInstanceMethod(env: &mut Environment, regs: &mut Regs) {
+    let m = alloc_method_handle(env, regs.arg_int(0), regs.arg_int(1), Some(false));
+    regs.set_ret_int(m);
+}
+
+pub fn s_class_getClassMethod(env: &mut Environment, regs: &mut Regs) {
+    let m = alloc_method_handle(env, regs.arg_int(0), regs.arg_int(1), Some(true));
+    regs.set_ret_int(m);
+}
+
+pub fn s_class_getMethodImplementation(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let sel_ptr = regs.arg_int(1);
+    let sel = crate::state(env).objc.sel_name(sel_ptr);
+    let (class_name, is_meta) = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .cloned()
+        .unwrap_or_else(|| ("NSObject".to_string(), false));
+    let imp = ensure_callable_imp(env, &class_name, &sel, is_meta);
+    regs.set_ret_int(imp);
+}
+
+pub fn s_method_getImplementation(env: &mut Environment, regs: &mut Regs) {
+    let m = regs.arg_int(0);
+    if let Some(h) = crate::state(env).objc.methods.get(&m) {
+        regs.set_ret_int(h.imp_addr);
+        return;
+    }
+    if m >= 0x10000 && env.memory.is_mapped(m + 16, 8) {
+        regs.set_ret_int(unsafe { guest_read_u64(m + 16) });
+        return;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_method_setImplementation(env: &mut Environment, regs: &mut Regs) {
+    let m = regs.arg_int(0);
+    let new_imp = regs.arg_int(1);
+    if let Some(h) = crate::state(env).objc.methods.get_mut(&m).cloned() {
+        let old = h.imp_addr;
+        if let Some(entry) = crate::state(env).objc.methods.get_mut(&m) {
+            entry.imp_addr = new_imp;
+        }
+        unsafe { guest_write_u64(m + 16, new_imp) };
+        if new_imp != 0 {
+            if h.is_class_method {
+                crate::state(env)
+                    .objc
+                    .add_class_method(&h.class_name, &h.sel_name, MethodImp::Guest(new_imp));
+            } else {
+                crate::state(env)
+                    .objc
+                    .add_instance_method(&h.class_name, &h.sel_name, MethodImp::Guest(new_imp));
+            }
+        }
+        regs.set_ret_int(old);
+        return;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_method_exchangeImplementations(env: &mut Environment, regs: &mut Regs) {
+    let m1 = regs.arg_int(0);
+    let m2 = regs.arg_int(1);
+    if m1 == 0 || m2 == 0 || m1 == m2 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let (h1_opt, h2_opt) = {
+        let objc = &crate::state(env).objc;
+        (objc.methods.get(&m1).cloned(), objc.methods.get(&m2).cloned())
+    };
+    if let (Some(h1), Some(h2)) = (h1_opt, h2_opt) {
+        let objc = &mut crate::state(env).objc;
+        if let Some(e1) = objc.methods.get_mut(&m1) {
+            e1.imp_addr = h2.imp_addr;
+        }
+        if let Some(e2) = objc.methods.get_mut(&m2) {
+            e2.imp_addr = h1.imp_addr;
+        }
+        unsafe {
+            guest_write_u64(m1 + 16, h2.imp_addr);
+            guest_write_u64(m2 + 16, h1.imp_addr);
+        }
+        if h2.imp_addr != 0 {
+            if h1.is_class_method {
+                objc.add_class_method(&h1.class_name, &h1.sel_name, MethodImp::Guest(h2.imp_addr));
+            } else {
+                objc.add_instance_method(&h1.class_name, &h1.sel_name, MethodImp::Guest(h2.imp_addr));
+            }
+        }
+        if h1.imp_addr != 0 {
+            if h2.is_class_method {
+                objc.add_class_method(&h2.class_name, &h2.sel_name, MethodImp::Guest(h1.imp_addr));
+            } else {
+                objc.add_instance_method(&h2.class_name, &h2.sel_name, MethodImp::Guest(h1.imp_addr));
+            }
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_method_getName(env: &mut Environment, regs: &mut Regs) {
+    let m = regs.arg_int(0);
+    if let Some(h) = crate::state(env).objc.methods.get(&m).cloned() {
+        let sel = crate::state(env).objc.intern_sel(&h.sel_name);
+        regs.set_ret_int(sel);
+        return;
+    }
+    if m >= 0x10000 && env.memory.is_mapped(m, 8) {
+        regs.set_ret_int(unsafe { guest_read_u64(m) });
+        return;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_method_getTypeEncoding(env: &mut Environment, regs: &mut Regs) {
+    let t = crate::state(env).objc.intern_sel("v16@0:8");
+    regs.set_ret_int(t);
 }
 
 pub fn s_class_getName(env: &mut Environment, regs: &mut Regs) {
@@ -1425,11 +1705,7 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
             "objc_msgSend {sign}[{class_name} {sel_name}] (self={receiver:#x})"
         ));
     }
-    if env.settings.verbose_log {
-        log_info!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
-    } else {
-        log_dbg!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
-    }
+    log_dbg!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
 
     dispatch_method(env, regs, receiver, &class_name, &sel_name, is_class_method);
 }
@@ -1443,9 +1719,12 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let receiver = unsafe { guest_read_u64(super_struct) };
-    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) };
+    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) & 0x0000_7fff_ffff_fff8 };
     regs.x[0] = receiver;
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
+    if cls_ptr >= 0x10000 && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr) {
+        register_guest_objc_class(env, cls_ptr, 0);
+    }
     let (super_name, is_meta) = crate::state(env)
         .objc
         .ptr_to_class
@@ -1472,21 +1751,27 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let receiver = unsafe { guest_read_u64(super_struct) };
-    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) };
+    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) & 0x0000_7fff_ffff_fff8 };
     regs.x[0] = receiver;
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
+    if cls_ptr >= 0x10000 && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr) {
+        register_guest_objc_class(env, cls_ptr, 0);
+    }
     let (cur_name, is_meta) = crate::state(env)
         .objc
         .ptr_to_class
         .get(&cls_ptr)
         .cloned()
         .unwrap_or_else(|| ("NSObject".to_string(), false));
-    let parent_name = crate::state(env)
+    let mut parent_name = crate::state(env)
         .objc
         .classes
         .get(&cur_name)
         .and_then(|c| c.superclass.clone())
         .unwrap_or_else(|| "NSObject".to_string());
+    if parent_name == cur_name && cur_name != "NSObject" {
+        parent_name = "NSObject".to_string();
+    }
     dispatch_method(env, regs, receiver, &parent_name, &sel_name, is_meta);
 }
 
@@ -1569,8 +1854,23 @@ fn dispatch_method(
             func(env, regs, receiver, sel_name);
         }
         Some(MethodImp::Guest(addr)) => {
+            let depth = crate::state(env)
+                .objc
+                .active_guest_dispatches
+                .iter()
+                .filter(|&&(r, a)| r == receiver && a == addr)
+                .count();
+            if depth >= 6 {
+                regs.x[0] = if sel_name.starts_with("init") { receiver } else { 0 };
+                return;
+            }
+            crate::state(env)
+                .objc
+                .active_guest_dispatches
+                .push((receiver, addr));
             let stack_top = env.threads.current_stack_top();
             let _ = abi::call_guest_function(env, addr, regs, &[], stack_top);
+            crate::state(env).objc.active_guest_dispatches.pop();
         }
         None => {
             // Dynamic KVC / property accessor fallback for unknown selectors:
@@ -1977,7 +2277,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_registerClassPair", s_objc_registerClassPair),
         ("objc_disposeClassPair", s_objc_registerClassPair),
         ("class_addMethod", s_class_addMethod),
-        ("class_replaceMethod", s_class_addMethod),
+        ("class_replaceMethod", s_class_replaceMethod),
         ("class_addIvar", s_class_respondsToSelector),
         ("class_addProtocol", s_class_respondsToSelector),
         ("class_addProperty", s_class_respondsToSelector),
@@ -1988,23 +2288,24 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("class_getInstanceSize", s_class_getInstanceSize),
         ("class_respondsToSelector", s_class_respondsToSelector),
         ("class_createInstance", s_class_createInstance),
-        ("class_getInstanceMethod", s_objc_destroyWeak),
-        ("class_getClassMethod", s_objc_destroyWeak),
+        ("class_getInstanceMethod", s_class_getInstanceMethod),
+        ("class_getClassMethod", s_class_getClassMethod),
         ("class_getInstanceVariable", s_objc_destroyWeak),
         ("class_getClassVariable", s_objc_destroyWeak),
         ("class_getProperty", s_objc_destroyWeak),
-        ("class_getMethodImplementation", s_objc_destroyWeak),
+        ("class_getMethodImplementation", s_class_getMethodImplementation),
+        ("class_getMethodImplementation_stret", s_class_getMethodImplementation),
         ("class_copyMethodList", s_objc_copyListEmpty),
         ("class_copyPropertyList", s_objc_copyListEmpty),
         ("class_copyIvarList", s_objc_copyListEmpty),
         ("class_copyProtocolList", s_objc_copyListEmpty),
         ("objc_copyClassList", s_objc_copyListEmpty),
         ("objc_getClassList", s_objc_destroyWeak),
-        ("method_exchangeImplementations", s_objc_destroyWeak),
-        ("method_getImplementation", s_objc_destroyWeak),
-        ("method_setImplementation", s_objc_destroyWeak),
-        ("method_getName", s_objc_destroyWeak),
-        ("method_getTypeEncoding", s_objc_destroyWeak),
+        ("method_exchangeImplementations", s_method_exchangeImplementations),
+        ("method_getImplementation", s_method_getImplementation),
+        ("method_setImplementation", s_method_setImplementation),
+        ("method_getName", s_method_getName),
+        ("method_getTypeEncoding", s_method_getTypeEncoding),
         ("property_getName", s_class_getName),
         ("property_getAttributes", s_class_getName),
         ("protocol_getName", s_class_getName),

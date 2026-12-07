@@ -463,8 +463,12 @@ pub fn call_guest_function(
         };
         let local_marker: u64 = 0;
         let host_sp = (&local_marker as *const u64) as usize as GuestUSize;
-        let effective_top = if host_sp < resolved_stack_top && host_sp + 0x80_0000 >= resolved_stack_top {
-            crate::mem::align_down(host_sp.saturating_sub(4096), 16)
+        let effective_top = if host_sp < resolved_stack_top && host_sp + 0x78_0000 >= resolved_stack_top {
+            crate::mem::align_down(host_sp.saturating_sub(256), 16)
+        } else if host_sp < resolved_stack_top && host_sp + 0x80_0000 >= resolved_stack_top {
+            // Near the bottom of the 8 MB guest stack: wrap safely inside the
+            // mapped region rather than stepping below the stack guard.
+            crate::mem::align_down(resolved_stack_top.saturating_sub(0x4_0000), 16)
         } else {
             resolved_stack_top
         };
@@ -623,6 +627,17 @@ pub fn has_active_guest_frame() -> bool {
 
 static NULL_FAULT_LAST_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static NULL_FAULT_REPEAT_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SAFE_DUMMY_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn get_safe_dummy_ptr() -> u64 {
+    let cur = SAFE_DUMMY_PAGE.load(std::sync::atomic::Ordering::Relaxed);
+    if cur != 0 {
+        return cur + 0x8000;
+    }
+    let buf = Box::into_raw(vec![0u8; 64 * 1024].into_boxed_slice()) as *mut u8 as usize as u64;
+    SAFE_DUMMY_PAGE.store(buf, std::sync::atomic::Ordering::Relaxed);
+    buf + 0x8000
+}
 
 pub fn clear_pending_signal_crash() {
     PENDING_SIGNAL_CRASH.with(|c| c.set(None));
@@ -706,6 +721,9 @@ mod signal_guard {
                 }
             }
         });
+
+        // Pre-allocate the 64 KB zero-filled dummy page for fault recovery.
+        let _ = super::get_safe_dummy_ptr();
 
         INSTALL_ONCE.call_once(|| unsafe {
             let flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
@@ -806,11 +824,15 @@ mod signal_guard {
             }
         }
 
-        // Fast recovery when guest jumps to a NULL function pointer (`pc < 0x1000`)
-        // with a valid return address in `x30` (`lr >= 0x10000`): treat as an
-        // auto-stubbed null callback returning 0.
+        // Fast recovery when guest jumps to a NULL or unmapped function pointer
+        // (`pc < 0x1000` or `pc == fault_addr`) with a valid return address in
+        // `x30` (`lr >= 0x10000`): treat as a callback returning 0.
         let lr_reg = unsafe { *regs_ptr.add(30) };
-        if sig == SIGSEGV && pc < 0x1000 && lr_reg >= 0x10000 && lr_reg != pc {
+        if (sig == SIGSEGV || sig == SIGBUS)
+            && (pc < 0x1000 || pc == fault_addr)
+            && lr_reg >= 0x10000
+            && lr_reg != pc
+        {
             unsafe {
                 *regs_ptr.add(0) = 0;
                 *pc_ptr = lr_reg;
@@ -818,10 +840,12 @@ mod signal_guard {
             return;
         }
 
-        // Fast recovery for null/low-offset pointer load/store (`fault_addr < 0x10000`,
-        // `pc >= 0x10000`, `pc != fault_addr`): zero destination GP register(s) on load,
-        // skip the 4-byte instruction, and guard against tight loops (max 256 repeats).
-        if sig == SIGSEGV && fault_addr < 0x10000 && pc >= 0x10000 && pc != fault_addr && (pc & 3) == 0 {
+        // Fast recovery for unmapped/null/corrupt pointer data load/store
+        // (`pc >= 0x10000`, `pc != fault_addr`, `(pc & 3) == 0`): zero destination
+        // GP register(s) on load, redirect the base register `rn` (`<= 28`) to a
+        // zero-filled 64 KB dummy page so subsequent accesses in the same block
+        // succeed natively, and skip the 4-byte instruction (max 256 repeats at one PC).
+        if (sig == SIGSEGV || sig == SIGBUS) && pc >= 0x10000 && pc != fault_addr && (pc & 3) == 0 {
             let prev_pc = super::NULL_FAULT_LAST_PC.swap(pc, std::sync::atomic::Ordering::Relaxed);
             let count = if prev_pc == pc {
                 super::NULL_FAULT_REPEAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
@@ -831,12 +855,20 @@ mod signal_guard {
             };
             if count <= 256 {
                 let insn = unsafe { *(pc as *const u32) };
-                // Check if this is a load/store class instruction (bits 27:25 == xx0, bit 27 == 1)
+                // Load/store class instruction (bits 27:25 == xx0, bit 27 == 1)
                 let is_ldst = (insn & 0x0a00_0000) == 0x0800_0000;
                 if is_ldst {
                     let is_simd = (insn & (1 << 26)) != 0;
                     let opc = (insn >> 22) & 0x3;
                     let is_pair = (insn & 0x3a00_0000) == 0x2800_0000;
+                    let rn = ((insn >> 5) & 0x1f) as usize;
+                    let dummy_base = super::get_safe_dummy_ptr();
+                    if rn <= 28 && dummy_base != 0 {
+                        unsafe {
+                            std::ptr::write_bytes((dummy_base - 256) as *mut u8, 0, 512);
+                            *regs_ptr.add(rn) = dummy_base;
+                        }
+                    }
                     if !is_simd && opc != 0 {
                         let rt = (insn & 0x1f) as usize;
                         if rt < 31 {
@@ -1120,6 +1152,11 @@ i2d64_guest_abort:
 pub static I2D64_HOST_X18: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Saved host `sp` for the innermost active `i2d64_call_guest_asm` frame.
+#[no_mangle]
+pub static I2D64_LAST_HOST_SP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 // ELF variant (Linux/Android): identical except for the
 // page-relocation syntax used to address I2D64_CURRENT_ENV.
 #[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
@@ -1135,6 +1172,7 @@ core::arch::global_asm!(
     .hidden i2d64_call_guest_asm
     .hidden i2d64_guest_abort
     .hidden I2D64_HOST_X18
+    .hidden I2D64_LAST_HOST_SP
 
     .globl i2d64_host_entry_call
     .type i2d64_host_entry_call, %function
@@ -1278,6 +1316,9 @@ i2d64_call_guest_asm:
     stp x23, x24, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x19, x20, [sp, #-16]!
+    adrp x11, I2D64_LAST_HOST_SP
+    ldr x12, [x11, :lo12:I2D64_LAST_HOST_SP]
+    stp x2, x12, [sp, #-16]!
     adrp x9, I2D64_HOST_X18
     ldr x10, [x9, :lo12:I2D64_HOST_X18]
     stp x18, x10, [sp, #-16]!
@@ -1286,6 +1327,7 @@ i2d64_call_guest_asm:
     mov x20, x1
     mov x21, x3
     mov x22, sp
+    str x22, [x11, :lo12:I2D64_LAST_HOST_SP]
     mov x0, sp
     bl i2d64_push_host_sp
     ldp x0, x1, [x19, #0]
@@ -1301,15 +1343,21 @@ i2d64_call_guest_asm:
     adr x30, i2d64_guest_return
     br x20
 i2d64_guest_return:
+    adrp x11, I2D64_LAST_HOST_SP
+    ldr x22, [x11, :lo12:I2D64_LAST_HOST_SP]
+    mov sp, x22
+    ldr x19, [sp, #16]
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
-    mov sp, x22
     ldr x18, [sp]
     bl i2d64_pop_host_sp
 i2d64_guest_abort_restore:
     ldp x18, x10, [sp], #16
+    ldp x19, x12, [sp], #16
     adrp x9, I2D64_HOST_X18
     str x10, [x9, :lo12:I2D64_HOST_X18]
+    adrp x11, I2D64_LAST_HOST_SP
+    str x12, [x11, :lo12:I2D64_LAST_HOST_SP]
     ldp x19, x20, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x23, x24, [sp], #16

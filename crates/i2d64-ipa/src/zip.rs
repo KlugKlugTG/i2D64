@@ -555,7 +555,7 @@ impl FileZipArchive {
     }
 
     /// Extract `entry` to `out_path`, streaming stored (`method == 0`) entries in
-    /// 1 MB chunks so multi-gigabyte game assets do not require contiguous RAM.
+    /// 256 KB chunks so multi-gigabyte game assets do not require contiguous RAM.
     pub fn extract_entry_to_file(
         &mut self,
         entry: &ZipEntryInfo,
@@ -568,7 +568,8 @@ impl FileZipArchive {
             let avail = self.file_len.saturating_sub(data_start);
             let mut remaining = entry.compressed_size.min(avail);
             let mut out = File::create(out_path).map_err(|_| ZipError::Truncated)?;
-            let mut chunk = vec![0u8; 1024 * 1024];
+            let buf_cap = (remaining as usize).clamp(1, 256 * 1024);
+            let mut chunk = vec![0u8; buf_cap];
             while remaining > 0 {
                 let to_read = (remaining as usize).min(chunk.len());
                 self.file
