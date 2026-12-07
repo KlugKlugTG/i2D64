@@ -706,10 +706,10 @@ fn hm_mtlatt_set_clear_color(
     _sel: &str,
 ) {
     // MTLClearColor { double red, green, blue, alpha } in d0..d3
-    let r = (f64::from_bits(regs.v[0] as u64).clamp(0.0, 1.0) * 255.0) as u8;
-    let g = (f64::from_bits(regs.v[1] as u64).clamp(0.0, 1.0) * 255.0) as u8;
-    let b = (f64::from_bits(regs.v[2] as u64).clamp(0.0, 1.0) * 255.0) as u8;
-    let a = (f64::from_bits(regs.v[3] as u64).clamp(0.0, 1.0) * 255.0) as u8;
+    let r = (f64::from_bits(regs.v[0][0]).clamp(0.0, 1.0) * 255.0) as u8;
+    let g = (f64::from_bits(regs.v[1][0]).clamp(0.0, 1.0) * 255.0) as u8;
+    let b = (f64::from_bits(regs.v[2][0]).clamp(0.0, 1.0) * 255.0) as u8;
+    let a = (f64::from_bits(regs.v[3][0]).clamp(0.0, 1.0) * 255.0) as u8;
     let gfx = &mut crate::state(env).graphics;
     gfx.clear_color = [r, g, b, a.max(255)];
     gfx.has_custom_clear = true;
@@ -864,10 +864,10 @@ fn hm_eaglcontext_present(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
 }
 
 pub fn s_glClearColor(env: &mut Environment, regs: &mut Regs) {
-    let r = (f32::from_bits(regs.v[0] as u32).clamp(0.0, 1.0) * 255.0) as u8;
-    let g = (f32::from_bits(regs.v[1] as u32).clamp(0.0, 1.0) * 255.0) as u8;
-    let b = (f32::from_bits(regs.v[2] as u32).clamp(0.0, 1.0) * 255.0) as u8;
-    let a = (f32::from_bits(regs.v[3] as u32).clamp(0.0, 1.0) * 255.0) as u8;
+    let r = (f32::from_bits((regs.v[0][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
+    let g = (f32::from_bits((regs.v[1][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
+    let b = (f32::from_bits((regs.v[2][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
+    let a = (f32::from_bits((regs.v[3][0] as u32)).clamp(0.0, 1.0) * 255.0) as u8;
     let gfx = &mut crate::state(env).graphics;
     gfx.clear_color = [r, g, b, a.max(255)];
     gfx.has_custom_clear = true;
@@ -1026,10 +1026,10 @@ fn hm_uiscreen_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _
 fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let model = env.settings.device_model();
     // CGRect { CGFloat x, y, w, h } in d0..d3
-    regs.v[0] = 0.0f64.to_bits() as u128;
-    regs.v[1] = 0.0f64.to_bits() as u128;
-    regs.v[2] = (model.screen_points.0 as f64).to_bits() as u128;
-    regs.v[3] = (model.screen_points.1 as f64).to_bits() as u128;
+    regs.v[0] = [0.0f64.to_bits(), 0];
+    regs.v[1] = [0.0f64.to_bits(), 0];
+    regs.v[2] = [(model.screen_points.0 as f64).to_bits(), 0];
+    regs.v[3] = [(model.screen_points.1 as f64).to_bits(), 0];
 }
 
 fn hm_uiscreen_scale(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -1053,10 +1053,10 @@ fn hm_uiapp_shared(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _s
 }
 
 fn hm_uiview_init_frame(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
-    let x = f64::from_bits(regs.v[0] as u64) as f32;
-    let y = f64::from_bits(regs.v[1] as u64) as f32;
-    let w = f64::from_bits(regs.v[2] as u64) as f32;
-    let h = f64::from_bits(regs.v[3] as u64) as f32;
+    let x = f64::from_bits(regs.v[0][0]) as f32;
+    let y = f64::from_bits(regs.v[1][0]) as f32;
+    let w = f64::from_bits(regs.v[2][0]) as f32;
+    let h = f64::from_bits(regs.v[3][0]) as f32;
     let cls = crate::state(env)
         .objc
         .objects
@@ -1229,10 +1229,10 @@ fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: 
 }
 
 fn hm_uicolor_rgba(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let r = (f64::from_bits(regs.v[0] as u64).clamp(0.0, 1.0) * 255.0) as u32;
-    let g = (f64::from_bits(regs.v[1] as u64).clamp(0.0, 1.0) * 255.0) as u32;
-    let b = (f64::from_bits(regs.v[2] as u64).clamp(0.0, 1.0) * 255.0) as u32;
-    let a = (f64::from_bits(regs.v[3] as u64).clamp(0.0, 1.0) * 255.0) as u32;
+    let r = (f64::from_bits(regs.v[0][0]).clamp(0.0, 1.0) * 255.0) as u32;
+    let g = (f64::from_bits(regs.v[1][0]).clamp(0.0, 1.0) * 255.0) as u32;
+    let b = (f64::from_bits(regs.v[2][0]).clamp(0.0, 1.0) * 255.0) as u32;
+    let a = (f64::from_bits(regs.v[3][0]).clamp(0.0, 1.0) * 255.0) as u32;
     let packed = ((r << 24) | (g << 16) | (b << 8) | a) as u64;
     let c = crate::state(env).objc.alloc_object("UIColor");
     if let Some(o) = crate::state(env).objc.objects.get_mut(&c) {
@@ -1502,10 +1502,11 @@ pub fn composite_frame(env: &mut Environment) {
                 1,
                 [160, 174, 198, 255],
             );
+            let fnum = fb.frame_number;
             fb.draw_text(
                 28,
                 160,
-                &format!("FRAME: {}  DRAW CALLS: {}", fb.frame_number, draw_calls),
+                &format!("FRAME: {}  DRAW CALLS: {}", fnum, draw_calls),
                 1,
                 [16, 185, 129, 255],
             );

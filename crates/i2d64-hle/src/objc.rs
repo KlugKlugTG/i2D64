@@ -635,12 +635,13 @@ pub fn s_class_getName(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_class_getSuperclass(env: &mut Environment, regs: &mut Regs) {
     let cls_ptr = regs.arg_int(0);
-    let super_name = crate::state(env)
-        .objc
-        .ptr_to_class
-        .get(&cls_ptr)
-        .and_then(|(n, _)| crate::state(env).objc.classes.get(n))
-        .and_then(|c| c.superclass.clone());
+    let super_name = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&cls_ptr)
+            .and_then(|(n, _)| objc.classes.get(n))
+            .and_then(|c| c.superclass.clone())
+    };
     if let Some(sn) = super_name {
         let sptr = crate::state(env).objc.ensure_class(&sn, None);
         regs.set_ret_int(sptr);
@@ -651,13 +652,14 @@ pub fn s_class_getSuperclass(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_class_getInstanceSize(env: &mut Environment, regs: &mut Regs) {
     let cls_ptr = regs.arg_int(0);
-    let size = crate::state(env)
-        .objc
-        .ptr_to_class
-        .get(&cls_ptr)
-        .and_then(|(n, _)| crate::state(env).objc.classes.get(n))
-        .map(|c| c.instance_size)
-        .unwrap_or(128);
+    let size = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&cls_ptr)
+            .and_then(|(n, _)| objc.classes.get(n))
+            .map(|c| c.instance_size)
+            .unwrap_or(128)
+    };
     regs.set_ret_int(size as u64);
 }
 
@@ -954,10 +956,10 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
         regs.x[1] = 0;
         regs.x[2] = 0;
         regs.x[3] = 0;
-        regs.v[0] = 0;
-        regs.v[1] = 0;
-        regs.v[2] = 0;
-        regs.v[3] = 0;
+        regs.v[0] = [0, 0];
+        regs.v[1] = [0, 0];
+        regs.v[2] = [0, 0];
+        regs.v[3] = [0, 0];
         return;
     }
 

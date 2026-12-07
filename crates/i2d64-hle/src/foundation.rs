@@ -431,7 +431,7 @@ fn hm_nsnumber_int(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _s
 }
 
 fn hm_nsnumber_float(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let f = f32::from_bits(regs.v[0] as u32) as f64;
+    let f = f32::from_bits(regs.v[0][0] as u32) as f64;
     let n = crate::state(env).objc.alloc_object("NSNumber");
     if let Some(o) = crate::state(env).objc.objects.get_mut(&n) {
         o.props.insert("int".to_string(), f as i64 as u64);
@@ -441,7 +441,7 @@ fn hm_nsnumber_float(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 fn hm_nsnumber_double(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let d = f64::from_bits(regs.v[0] as u64);
+    let d = f64::from_bits(regs.v[0][0]);
     let n = crate::state(env).objc.alloc_object("NSNumber");
     if let Some(o) = crate::state(env).objc.objects.get_mut(&n) {
         o.props.insert("int".to_string(), d as i64 as u64);
@@ -503,11 +503,10 @@ fn hm_nsbundle_id(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
 }
 
 fn hm_nsbundle_exec_path(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let p = format!(
-        "{}/{}",
-        crate::state(env).foundation.bundle_path,
-        crate::state(env).foundation.executable_name
-    );
+    let p = {
+        let f = &crate::state(env).foundation;
+        format!("{}/{}", f.bundle_path, f.executable_name)
+    };
     let ns = crate::state(env).objc.alloc_nsstring(&p);
     regs.set_ret_int(ns);
 }
@@ -661,7 +660,7 @@ fn hm_nsrunloop_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 fn hm_nstimer_scheduled(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let interval = f64::from_bits(regs.v[0] as u64);
+    let interval = f64::from_bits(regs.v[0][0]);
     let target = regs.x[2];
     let sel_ptr = regs.x[3];
     let repeats = regs.x[5] != 0;
