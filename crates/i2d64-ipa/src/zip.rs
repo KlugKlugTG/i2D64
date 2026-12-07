@@ -134,21 +134,44 @@ fn apply_zip64_extra(
         if header_id == 0x0001 {
             let mut fpos = pos;
             let end = pos + data_size;
-            if *uncomp_size == 0xffff_ffff && fpos + 8 <= end {
-                if let Ok(v) = rd64(extra, fpos) {
-                    *uncomp_size = v;
+            let need_u = *uncomp_size == 0xffff_ffff;
+            let need_c = *comp_size == 0xffff_ffff;
+            let need_o = *local_offset == 0xffff_ffff;
+            let needed_bytes = (need_u as usize + need_c as usize + need_o as usize) * 8;
+            if data_size >= 24 && needed_bytes < 24 {
+                // Tool wrote all three 8-byte fields unconditionally.
+                if need_u {
+                    if let Ok(v) = rd64(extra, pos) {
+                        *uncomp_size = v;
+                    }
                 }
-                fpos += 8;
-            }
-            if *comp_size == 0xffff_ffff && fpos + 8 <= end {
-                if let Ok(v) = rd64(extra, fpos) {
-                    *comp_size = v;
+                if need_c {
+                    if let Ok(v) = rd64(extra, pos + 8) {
+                        *comp_size = v;
+                    }
                 }
-                fpos += 8;
-            }
-            if *local_offset == 0xffff_ffff && fpos + 8 <= end {
-                if let Ok(v) = rd64(extra, fpos) {
-                    *local_offset = v;
+                if need_o {
+                    if let Ok(v) = rd64(extra, pos + 16) {
+                        *local_offset = v;
+                    }
+                }
+            } else {
+                if need_u && fpos + 8 <= end {
+                    if let Ok(v) = rd64(extra, fpos) {
+                        *uncomp_size = v;
+                    }
+                    fpos += 8;
+                }
+                if need_c && fpos + 8 <= end {
+                    if let Ok(v) = rd64(extra, fpos) {
+                        *comp_size = v;
+                    }
+                    fpos += 8;
+                }
+                if need_o && fpos + 8 <= end {
+                    if let Ok(v) = rd64(extra, fpos) {
+                        *local_offset = v;
+                    }
                 }
             }
             break;

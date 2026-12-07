@@ -168,7 +168,11 @@ public final class MainActivity extends Activity {
         return navWrap;
     }
 
-    private void selectTab(int index) {
+    public void openLogsTab() {
+        selectTab(2);
+    }
+
+    public void selectTab(int index) {
         activeTab = index;
         for (int i = 0; i < tabLabels.length; i++) {
             boolean sel = (i == index);

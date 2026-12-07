@@ -468,6 +468,9 @@ fn decode_scan(
                         planes: &mut Vec<Plane>|
      -> Result<(), JpegError> {
         let comp = &components[comp_idx];
+        if comp.dc_table >= 4 || comp.ac_table >= 4 || comp.quant >= 4 {
+            return Err(JpegError::BadHuffman);
+        }
         let dc_table = dc_tables[comp.dc_table]
             .as_ref()
             .ok_or(JpegError::BadHuffman)?;
