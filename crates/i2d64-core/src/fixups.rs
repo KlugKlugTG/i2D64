@@ -386,10 +386,16 @@ pub fn apply_bind_with_slide(
                                     entry.weak,
                                 ));
                             } else {
-                                // Threaded rebase inside the chain: low 51 bits hold
-                                // target vmaddr (with optional high8 in bits 43..51).
+                                // Threaded rebase inside the chain: in Apple's ld64/dyld,
+                                // low 51 bits hold the runtime offset from the image's
+                                // mach_header (`segment_bases[0]`), or a preferred vmaddr.
                                 let target = threaded & 0x0007_ffff_ffff_ffff;
-                                let value = target.wrapping_add(slide as u64);
+                                let image_base = segment_bases.first().copied().unwrap_or(0);
+                                let value = if target < 0x1_0000_0000 && image_base >= 0x1_0000_0000 {
+                                    image_base.wrapping_add(target)
+                                } else {
+                                    target.wrapping_add(slide as u64)
+                                };
                                 mem.write_u64(addr, value)?;
                             }
                             if next == 0 {
