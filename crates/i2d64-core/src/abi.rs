@@ -1029,7 +1029,7 @@ mod tests {
         regs.set_ret_bool(true);
         assert_eq!(regs.x[0], 1);
         regs.set_ret_f32(1.5);
-        assert_eq!(regs.v[0][0] as u32 as f32, 1.5f32);
+        assert_eq!(f32::from_bits(regs.v[0][0] as u32), 1.5f32);
     }
 
     #[test]
