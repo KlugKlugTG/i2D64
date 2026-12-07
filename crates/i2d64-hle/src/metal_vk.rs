@@ -1506,14 +1506,15 @@ fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: 
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("view".to_string(), default_v);
     }
-    let has_guest_load_view = crate::state(env)
-        .objc
-        .objects
-        .get(&recv)
-        .and_then(|o| crate::state(env).objc.classes.get(&o.class_name))
-        .and_then(|cls| cls.instance_methods.get("loadView"))
-        .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
-        .unwrap_or(false);
+    let has_guest_load_view = {
+        let objc = &crate::state(env).objc;
+        objc.objects
+            .get(&recv)
+            .and_then(|o| objc.classes.get(&o.class_name))
+            .and_then(|cls| cls.instance_methods.get("loadView"))
+            .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
+            .unwrap_or(false)
+    };
     if has_guest_load_view {
         let _ = msg_send_0(env, recv, "loadView");
     }
