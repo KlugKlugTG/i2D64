@@ -207,7 +207,7 @@ final class LibraryScreen extends LinearLayout {
                 errors += scanOneRoot(sdcard, found);
             }
             // Pre-populate squircle icon bitmaps on the background thread
-            int iconPx = Ui.dp(activity, 64);
+            int iconPx = Ui.dp(activity, 60);
             for (AppEntry app : found) {
                 getOrLoadSquircleIcon(app, iconPx);
             }
@@ -227,6 +227,7 @@ final class LibraryScreen extends LinearLayout {
     }
 
     private int scanOneRoot(File root, List<AppEntry> out) {
+        if (!NativeBridge.isLoaded()) return 0;
         String raw = NativeBridge.nativeScanLibrary(root.getAbsolutePath());
         if (raw == null || raw.isEmpty()) {
             return 0;
@@ -443,6 +444,7 @@ final class LibraryScreen extends LinearLayout {
 
     static Bitmap decodeIcon(String path) {
         try {
+            if (!NativeBridge.isLoaded()) return null;
             String encoded = NativeBridge.nativeLoadIcon(path);
             if (encoded == null || encoded.isEmpty()) {
                 return null;

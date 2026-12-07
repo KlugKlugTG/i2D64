@@ -124,12 +124,17 @@ fn extract_icon_from_assets_car(car: &[u8]) -> Option<Image> {
             }
         }
         // Also check Apple CoreTheme "CELM" ("MLEC" LE) raw/zlib BGRA renditions.
-        if i + 36 <= car.len() && &car[i..i + 4] == b"MLEC" {
-            // CSI header precedes CELM in BOM renditions; check common icon dims.
+        if i >= 184 && i + 36 <= car.len() && &car[i..i + 4] == b"MLEC" {
+            // CSI header starts 184 bytes before CELM ("ISTC" in LE = "CTSI"):
+            // +12: width (u32), +16: height (u32)
+            let csi = i - 184;
+            let csi_w = u32::from_le_bytes([car[csi + 12], car[csi + 13], car[csi + 14], car[csi + 15]]);
+            let csi_h = u32::from_le_bytes([car[csi + 16], car[csi + 17], car[csi + 18], car[csi + 19]]);
+            let looks_like_icon = csi_w == csi_h && (40..=256).contains(&csi_w);
             let comp_type = u32::from_le_bytes([car[i + 8], car[i + 9], car[i + 10], car[i + 11]]);
             let payload_len = u32::from_le_bytes([car[i + 12], car[i + 13], car[i + 14], car[i + 15]]) as usize;
             let payload_start = i + 16;
-            if payload_len > 0 && payload_len <= 4 * 1024 * 1024 && payload_start + payload_len <= car.len() {
+            if looks_like_icon && payload_len > 0 && payload_len <= 512 * 1024 && payload_start + payload_len <= car.len() {
                 let payload = &car[payload_start..payload_start + payload_len];
                 let decoded_raw = if comp_type == 0 {
                     Some(payload.to_vec())

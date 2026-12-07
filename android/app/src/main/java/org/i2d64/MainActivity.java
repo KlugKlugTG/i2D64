@@ -37,43 +37,53 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            SettingsScreen.applyFromPrefs(this);
 
-        SettingsScreen.applyFromPrefs(this);
+            LinearLayout root = new LinearLayout(this);
+            root.setOrientation(LinearLayout.VERTICAL);
+            root.setBackgroundColor(Ui.BG);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Ui.BG);
+            root.addView(buildHeader(), new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        root.addView(buildHeader(), new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+            View topSep = new View(this);
+            topSep.setBackgroundColor(Ui.BORDER);
+            root.addView(topSep, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
 
-        View topSep = new View(this);
-        topSep.setBackgroundColor(Ui.BORDER);
-        root.addView(topSep, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
+            contentArea = new FrameLayout(this);
+            root.addView(contentArea, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        contentArea = new FrameLayout(this);
-        root.addView(contentArea, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+            View botSep = new View(this);
+            botSep.setBackgroundColor(Ui.BORDER);
+            root.addView(botSep, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
 
-        View botSep = new View(this);
-        botSep.setBackgroundColor(Ui.BORDER);
-        root.addView(botSep, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
+            root.addView(buildBottomNav(), new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        root.addView(buildBottomNav(), new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
+            libraryScreen = new LibraryScreen(this, this::showAppDetails);
+            settingsScreen = new SettingsScreen(this);
+            logsScreen = new LogsScreen(this);
+            aboutScreen = new AboutScreen(this);
 
-        libraryScreen = new LibraryScreen(this, this::showAppDetails);
-        settingsScreen = new SettingsScreen(this);
-        logsScreen = new LogsScreen(this);
-        aboutScreen = new AboutScreen(this);
-
-        setContentView(root);
-        switchTab(TAB_LIBRARY);
-        libraryScreen.scan();
+            setContentView(root);
+            switchTab(TAB_LIBRARY);
+            libraryScreen.scan();
+        } catch (Throwable t) {
+            TextView fallback = new TextView(this);
+            fallback.setBackgroundColor(0xFF0A0D12);
+            fallback.setTextColor(0xFFEF4444);
+            fallback.setPadding(40, 80, 40, 40);
+            java.io.StringWriter sw = new java.io.StringWriter();
+            t.printStackTrace(new java.io.PrintWriter(sw));
+            fallback.setText("Startup error:\n" + sw);
+            setContentView(fallback);
+        }
     }
 
     private View buildHeader() {

@@ -5,11 +5,31 @@ package org.i2d64;
  */
 public final class NativeBridge {
 
+    private static final boolean LOADED;
+    private static final String LOAD_ERROR;
+
     static {
-        System.loadLibrary("i2d64_android");
+        boolean ok = false;
+        String err = null;
+        try {
+            System.loadLibrary("i2d64_android");
+            ok = true;
+        } catch (Throwable t) {
+            err = t.toString();
+        }
+        LOADED = ok;
+        LOAD_ERROR = err;
     }
 
     private NativeBridge() {
+    }
+
+    public static boolean isLoaded() {
+        return LOADED;
+    }
+
+    public static String getLoadError() {
+        return LOAD_ERROR;
     }
 
     public static native int nativePing();
