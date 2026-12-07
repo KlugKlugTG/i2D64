@@ -221,45 +221,36 @@ impl LoaderResolver<'_> {
         &mut self,
         lib_ordinal: i64,
         symbol: &str,
-        weak: bool,
+        _weak: bool,
     ) -> Result<GuestUSize, FixupError> {
-        // Guest-defined symbol in the target library?
+        // Guest-defined symbol in the target library (or flat fallback)?
         if let Some(addr) = self.guest_lookup(lib_ordinal, symbol) {
             return Ok(addr);
         }
-        // HLE data symbol (variable address, not a code stub)?
+        // Explicitly registered HLE data symbol (variable address, not a code stub)?
         if let Some(addr) = lookup_symbol(&self.env.hle_variables, symbol).copied() {
             return Ok(addr);
         }
+        // HLE function registry — must be checked BEFORE dynamic variable
+        // synthesis so functions starting with NS/UI/AV/etc. (such as
+        // `NSSetUncaughtExceptionHandler`) resolve to executable host stubs.
+        if let Some(stub) = self.env.host_stub_for_symbol(symbol) {
+            return Ok(stub);
+        }
+        // Dynamic HLE data symbols (_OBJC_CLASS_$_*, _OBJC_METACLASS_$_*,
+        // _OBJC_IVAR_$_*, C++ vtables/typeinfo, and constant NSString keys).
         if let Some(hook) = self.env.on_resolve_hle_variable {
             if let Some(addr) = hook(self.env, symbol) {
                 return Ok(addr);
             }
         }
-        // HLE registry?
-        if let Some(stub) = self.env.host_stub_for_symbol(symbol) {
+        // Route any remaining unresolved symbol through the missing-symbol
+        // handler stub so loading never aborts on an unimplemented import
+        // and the exact symbol + caller are reported if called at runtime.
+        let stub_name = format!("\0missing:{symbol}");
+        let index = self.env.dyld.register(&stub_name, missing_symbol_host_fn);
+        if let Some(stub) = self.env.host_stub_for_index(index) {
             return Ok(stub);
-        }
-        // Missing weak/lazy symbol, or a strong bind into an HLE
-        // library we do not implement yet: route through the
-        // unimplemented handler stub (logs the symbol + caller, then
-        // stops with a crash report or returns 0 per settings). A
-        // strong bind into a *guest* library that lacks the symbol
-        // is a genuine load error, exactly as dyld would fail it.
-        let into_hle_lib = lib_ordinal > 0
-            && matches!(
-                self.env
-                    .images
-                    .get(self.image_index)
-                    .and_then(|img| img.lib_kinds.get((lib_ordinal - 1) as usize)),
-                Some(LibKind::Hle)
-            );
-        if weak || into_hle_lib {
-            let stub_name = format!("\0missing:{symbol}");
-            let index = self.env.dyld.register(&stub_name, missing_symbol_host_fn);
-            if let Some(stub) = self.env.host_stub_for_index(index) {
-                return Ok(stub);
-            }
         }
         Err(FixupError::UnresolvedSymbol(symbol.to_string()))
     }
@@ -267,16 +258,19 @@ impl LoaderResolver<'_> {
     fn guest_lookup(&self, lib_ordinal: i64, symbol: &str) -> Option<GuestUSize> {
         if lib_ordinal > 0 {
             let image = self.env.images.get(self.image_index)?;
-            match image.lib_kinds.get((lib_ordinal - 1) as usize) {
-                Some(LibKind::Guest(idx)) => {
-                    let target = self.env.images.get(*idx)?;
-                    lookup_symbol(&target.exports, symbol).copied()
+            if let Some(LibKind::Guest(idx)) = image.lib_kinds.get((lib_ordinal - 1) as usize) {
+                if let Some(target) = self.env.images.get(*idx) {
+                    if let Some(&addr) = lookup_symbol(&target.exports, symbol) {
+                        return Some(addr);
+                    }
                 }
-                _ => None,
             }
+            lookup_symbol(&self.env.defined_symbols, symbol).copied()
         } else if lib_ordinal == 0 {
             let image = self.env.images.get(self.image_index)?;
-            lookup_symbol(&image.exports, symbol).copied()
+            lookup_symbol(&image.exports, symbol)
+                .copied()
+                .or_else(|| lookup_symbol(&self.env.defined_symbols, symbol).copied())
         } else {
             // Flat namespace (-1, -2, ...): any loaded image, then
             // the flat defined-symbol table.
@@ -410,7 +404,12 @@ fn load_image(
     if span == 0 {
         return Err(LoadError::MachO("image has no mappable segments".to_string()));
     }
-    let runtime_base = env.memory.reserve(span, 0x4000, preferred_base, &image_name)?;
+    let reserve_hint = if preferred_base < 0x1_0000_0000 {
+        0x1_2000_0000u64.wrapping_add((env.images.len() as u64) * 0x0800_0000)
+    } else {
+        preferred_base
+    };
+    let runtime_base = env.memory.reserve(span, 0x4000, reserve_hint, &image_name)?;
     let slide = (runtime_base as i64).wrapping_sub(preferred_base as i64);
     log_info!(
         "loading {image_name} at {runtime_base:#x} (preferred {preferred_base:#x}, slide {slide:#x})"
@@ -712,6 +711,9 @@ fn resolve_dependency(
     }
 
     for candidate in &candidates {
+        if candidate == image_path {
+            continue;
+        }
         if candidate.is_file() {
             let data = std::fs::read(candidate)
                 .map_err(|e| LoadError::Io(format!("reading {candidate:?}: {e}")))?;
@@ -719,16 +721,36 @@ fn resolve_dependency(
             let slice = data
                 .get(off..off + size)
                 .ok_or_else(|| LoadError::MachO("slice out of range".into()))?;
-            let idx = load_image(env, candidate, slice, opts, false)?;
-            return Ok(LibKind::Guest(idx));
+            match load_image(env, candidate, slice, opts, false) {
+                Ok(idx) => return Ok(LibKind::Guest(idx)),
+                Err(e) => {
+                    log_warn!(
+                        "failed to load bundled dependency {candidate:?} ({e}); falling back to HLE"
+                    );
+                    return Ok(LibKind::Hle);
+                }
+            }
         }
     }
 
     if is_hle_library(name)
         || name.starts_with("/System/Library/")
         || name.starts_with("/usr/lib/")
+        || name.starts_with("@rpath/")
+        || name.starts_with("@executable_path/")
+        || name.starts_with("@loader_path/")
         || env.settings.auto_stub
     {
+        if !is_hle_library(name)
+            && !name.starts_with("/System/Library/")
+            && !name.starts_with("/usr/lib/")
+        {
+            log_warn!(
+                "dynamic library {} (required by {:?}) not found on disk; routing to HLE",
+                name,
+                image_path
+            );
+        }
         return Ok(LibKind::Hle);
     }
     Err(LoadError::MissingDylib {

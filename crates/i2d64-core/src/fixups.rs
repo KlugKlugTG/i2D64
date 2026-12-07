@@ -362,7 +362,7 @@ pub fn apply_bind_with_slide(
                             let threaded = mem.read_u64(addr)?;
                             let is_bind = (threaded & (1u64 << 62)) != 0;
                             let next = ((threaded >> 51) & 0x7ff) * 8;
-                            if is_bind || !threaded_table.is_empty() && (threaded & (1u64 << 62) != 0 || threaded < 0x10000) {
+                            if is_bind {
                                 let ordinal = (threaded & 0xffff) as usize;
                                 let entry = threaded_table
                                     .get(ordinal)
@@ -638,7 +638,7 @@ pub fn parse_chained_fixups(data: &[u8]) -> Result<ChainedFixups, FixupError> {
                 let v = rd16(data, cp)?;
                 cp += 2;
                 chain_starts.push(v);
-                if v & CHAINED_START_MULTI != 0 || chain_starts.len() > 4096 {
+                if v & CHAINED_START_MULTI != 0 || chain_starts.len() > 65536 {
                     break;
                 }
             }
@@ -1184,5 +1184,28 @@ mod tests {
         apply_rebase(&mut arena, &[base], &stream, slide).unwrap();
         assert_eq!(arena.get_u64(base + 0x10), 0x1000_5100);
         assert_eq!(arena.get_u64(base + 0x38), 0x1000_5200);
+    }
+
+    #[test]
+    fn threaded_bind_apply_handles_zero_based_dylib_low_offset_rebase() {
+        // In a 0x0-based MH_DYLIB (like UnityFramework), a threaded rebase at the end
+        // of a chain (next = 0, is_bind = 0) targeting offset < 0x10000 has
+        // `threaded < 0x10000` and must be rebased by `runtime_base`, not rejected as a bind ordinal.
+        let runtime_base = 0x1_2000_0000u64;
+        let mut arena = Arena::new(runtime_base, 0x1000);
+        arena.put_u64(runtime_base + 0x20, 0x0180u64); // is_bind=0, next=0, target=0x180 < 0x10000
+        let stream = [
+            BIND_OPCODE_THREADED | BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB,
+            0x00,
+            BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 0,
+            0x20,
+            BIND_OPCODE_THREADED | BIND_SUBOPCODE_THREADED_APPLY,
+            BIND_OPCODE_DONE,
+        ];
+        let mut resolver = FakeResolver {
+            map: HashMap::new(),
+        };
+        apply_bind(&mut arena, &[runtime_base], &stream, &mut resolver, false).unwrap();
+        assert_eq!(arena.get_u64(runtime_base + 0x20), runtime_base + 0x0180);
     }
 }

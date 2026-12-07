@@ -5,12 +5,14 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -77,6 +79,7 @@ public final class EmulatorActivity extends Activity {
             getWindow().setStatusBarColor(0xFF090B10);
             getWindow().setNavigationBarColor(0xFF090B10);
         }
+        configureHighRefreshRateAndVsync();
 
         final String sourcePath = getIntent().getStringExtra(EXTRA_SOURCE_PATH);
         final String title = getIntent().getStringExtra(EXTRA_TITLE);
@@ -306,6 +309,55 @@ public final class EmulatorActivity extends Activity {
             } catch (Throwable ignored) {}
             String fps = cols[5];
             hudStats.setText(String.format(Locale.US, "%s FPS", fps));
+        }
+    }
+
+    private void configureHighRefreshRateAndVsync() {
+        int refreshHz = 60;
+        try {
+            Display display = getWindowManager().getDefaultDisplay();
+            if (display != null) {
+                refreshHz = Math.max(60, Math.round(display.getRefreshRate()));
+                if (Build.VERSION.SDK_INT >= 23) {
+                    Display.Mode[] modes = display.getSupportedModes();
+                    Display.Mode current = display.getMode();
+                    Display.Mode best = current;
+                    if (modes != null && current != null) {
+                        for (Display.Mode m : modes) {
+                            if (m.getPhysicalWidth() == current.getPhysicalWidth()
+                                    && m.getPhysicalHeight() == current.getPhysicalHeight()
+                                    && m.getRefreshRate() > best.getRefreshRate()) {
+                                best = m;
+                            }
+                        }
+                        if (best != null) {
+                            WindowManager.LayoutParams lp = getWindow().getAttributes();
+                            lp.preferredDisplayModeId = best.getModeId();
+                            getWindow().setAttributes(lp);
+                            refreshHz = Math.max(refreshHz, Math.round(best.getRefreshRate()));
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        boolean vsync = SettingsScreen.isVsyncEnabled(this);
+        NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (glView != null) {
+            glView.post(new Runnable() {
+                @Override
+                public void run() {
+                    int w = glView.getWidth();
+                    int h = glView.getHeight();
+                    if (w > 0 && h > 0) {
+                        NativeBridge.glSurfaceChanged(w, h);
+                    }
+                }
+            });
         }
     }
 

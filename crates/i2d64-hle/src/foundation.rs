@@ -507,7 +507,17 @@ fn hm_nsbundle_with_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
     regs.set_ret_int(b);
 }
 
-fn hm_nsbundle_load(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+fn ensure_bundle_loaded(env: &mut Environment, recv: GuestUSize) {
+    let already_loaded = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("loaded").copied())
+        .unwrap_or(0)
+        != 0;
+    if already_loaded {
+        return;
+    }
     let bpath = crate::state(env)
         .objc
         .objects
@@ -520,39 +530,77 @@ fn hm_nsbundle_load(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let candidate = dir.join(&stem);
+        let mut candidate = dir.join(&stem);
+        if !candidate.is_file() {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let fname = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if !fname.ends_with(".plist")
+                            && !fname.ends_with(".nib")
+                            && !fname.ends_with(".png")
+                            && !fname.ends_with(".car")
+                        {
+                            candidate = p;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if candidate.is_file() {
             if let Ok(bytes) = std::fs::read(&candidate) {
                 let opts = i2d64_core::loader::LoadOptions {
                     patch_code: true,
                     app_bundle: env.app_bundle.clone().or_else(|| Some(dir.to_path_buf())),
                 };
-                if let Ok(idx) = i2d64_core::loader::load_dylib(env, &candidate, &bytes, &opts) {
-                    crate::objc::run_pending_objc_loads(env);
-                    let inits = env
-                        .images
-                        .get(idx)
-                        .map(|i| i.init_functions.clone())
-                        .unwrap_or_default();
-                    for func in inits {
-                        let mut iregs = Regs::new();
-                        let stack_top = env.threads.current_stack_top();
-                        let _ = i2d64_core::abi::call_guest_function(
-                            env,
-                            func,
-                            &mut iregs,
-                            &[],
-                            stack_top,
+                match i2d64_core::loader::load_dylib(env, &candidate, &bytes, &opts) {
+                    Ok(idx) => {
+                        crate::objc::run_pending_objc_loads(env);
+                        let inits = env
+                            .images
+                            .get(idx)
+                            .map(|i| i.init_functions.clone())
+                            .unwrap_or_default();
+                        for func in inits {
+                            let mut iregs = Regs::new();
+                            let stack_top = env.threads.current_stack_top();
+                            let _ = i2d64_core::abi::call_guest_function(
+                                env,
+                                func,
+                                &mut iregs,
+                                &[],
+                                stack_top,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        i2d64_log::log_warn!(
+                            "NSBundle load of {:?} failed ({}); using HLE fallback classes",
+                            candidate,
+                            e
                         );
                     }
                 }
             }
         }
     }
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.props.insert("loaded".to_string(), 1);
+    }
+}
+
+fn hm_nsbundle_load(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    ensure_bundle_loaded(env, recv);
     regs.set_ret_int(1);
 }
 
 fn hm_nsbundle_principal_class(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    ensure_bundle_loaded(env, recv);
     let bpath = crate::state(env)
         .objc
         .objects
@@ -607,7 +655,7 @@ fn hm_nsbundle_exec_path(env: &mut Environment, regs: &mut Regs, _recv: GuestUSi
 fn hm_nsbundle_path_for_resource(
     env: &mut Environment,
     regs: &mut Regs,
-    _recv: GuestUSize,
+    recv: GuestUSize,
     sel: &str,
 ) {
     let name_ns = regs.x[2];
@@ -626,8 +674,14 @@ fn hm_nsbundle_path_for_resource(
     } else {
         String::new()
     };
-    let bundle = crate::state(env).foundation.bundle_path.clone();
-    let filename = if ext.is_empty() {
+    let bundle = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.str_val.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::state(env).foundation.bundle_path.clone());
+    let filename = if ext.is_empty() || name.ends_with(&format!(".{ext}")) {
         name.clone()
     } else {
         format!("{name}.{ext}")
@@ -643,6 +697,9 @@ fn hm_nsbundle_path_for_resource(
             full.clone(),
             format!("{base_dir}/{name}@2x.{ext}"),
             format!("{base_dir}/{name}@3x.{ext}"),
+            format!("{base_dir}/{name}-hd.{ext}"),
+            format!("{bundle}/Data/{filename}"),
+            format!("{bundle}/Resources/{filename}"),
             format!("{bundle}/Base.lproj/{filename}"),
             format!("{bundle}/en.lproj/{filename}"),
         ];
@@ -653,6 +710,20 @@ fn hm_nsbundle_path_for_resource(
                 return;
             }
         }
+        // Case-insensitive search inside base_dir
+        let target_lower = filename.to_ascii_lowercase();
+        if let Ok(rd) = std::fs::read_dir(&base_dir) {
+            for entry in rd.flatten() {
+                if entry.file_name().to_string_lossy().to_ascii_lowercase() == target_lower {
+                    let found = entry.path().to_string_lossy().to_string();
+                    let ns = crate::state(env).objc.alloc_nsstring(&found);
+                    regs.set_ret_int(ns);
+                    return;
+                }
+            }
+        }
+        regs.set_ret_int(0);
+        return;
     }
     let ns = crate::state(env).objc.alloc_nsstring(&full);
     regs.set_ret_int(ns);
@@ -1011,9 +1082,270 @@ pub fn s_CFRunLoopRunInMode(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(4);
 }
 
+pub fn s_NSSetUncaughtExceptionHandler(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_NSGetUncaughtExceptionHandler(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_CFUUIDCreate(env: &mut Environment, regs: &mut Regs) {
+    let u = crate::state(env).objc.alloc_object("NSUUID");
+    regs.set_ret_int(u);
+}
+
+pub fn s_CFUUIDCreateString(env: &mut Environment, regs: &mut Regs) {
+    let ns = crate::state(env)
+        .objc
+        .alloc_nsstring("00000000-0000-4000-8000-000000000001");
+    regs.set_ret_int(ns);
+}
+
+pub fn s_CFBooleanGetValue(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let val = if ptr >= 0x10000 {
+        unsafe { crate::guest_read_u32(ptr) != 0 }
+    } else {
+        ptr != 0
+    };
+    regs.set_ret_int(val as u64);
+}
+
+fn hm_nsstring_float_val(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let s = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let v: f32 = s.trim().parse().unwrap_or_else(|_| {
+        s.trim()
+            .split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0.0)
+    });
+    regs.set_ret_f32(v);
+}
+
+fn hm_nsstring_double_val(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let s = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let v: f64 = s.trim().parse().unwrap_or_else(|_| {
+        s.trim()
+            .split(|c: char| !c.is_ascii_digit() && c != '.' && c != '-')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0.0)
+    });
+    regs.set_ret_f64(v);
+}
+
+fn hm_nsstring_int_val(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let s = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let v: i64 = s.trim().parse().unwrap_or_else(|_| {
+        s.trim()
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(0)
+    });
+    regs.set_ret_int(v as u64);
+}
+
+fn hm_nsstring_bool_val(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let s = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let t = s.trim().to_ascii_lowercase();
+    let b = t == "1" || t == "true" || t == "yes" || t == "y";
+    regs.set_ret_int(b as u64);
+}
+
+fn hm_nsstring_has_prefix(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let other = regs.x[2];
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let b = crate::state(env).objc.read_nsstring(other).unwrap_or_default();
+    regs.set_ret_int((!b.is_empty() && a.starts_with(&b)) as u64);
+}
+
+fn hm_nsstring_has_suffix(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let other = regs.x[2];
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let b = crate::state(env).objc.read_nsstring(other).unwrap_or_default();
+    regs.set_ret_int((!b.is_empty() && a.ends_with(&b)) as u64);
+}
+
+fn hm_nsstring_lowercase(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let ns = crate::state(env).objc.alloc_nsstring(&a.to_lowercase());
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsstring_uppercase(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let ns = crate::state(env).objc.alloc_nsstring(&a.to_uppercase());
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsstring_replace(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let target_ns = regs.x[2];
+    let repl_ns = regs.x[3];
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let target = crate::state(env).objc.read_nsstring(target_ns).unwrap_or_default();
+    let repl = crate::state(env).objc.read_nsstring(repl_ns).unwrap_or_default();
+    let out = if target.is_empty() {
+        a
+    } else {
+        a.replace(&target, &repl)
+    };
+    let ns = crate::state(env).objc.alloc_nsstring(&out);
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsstring_components(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let sep_ns = regs.x[2];
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let sep = crate::state(env).objc.read_nsstring(sep_ns).unwrap_or_default();
+    let parts: Vec<String> = if sep.is_empty() {
+        vec![a]
+    } else {
+        a.split(&sep).map(|s| s.to_string()).collect()
+    };
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    for p in parts {
+        let p_ns = crate::state(env).objc.alloc_nsstring(&p);
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+            o.array_val.push(p_ns);
+        }
+    }
+    regs.set_ret_int(arr);
+}
+
+fn hm_nslocale_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let loc = crate::state(env).objc.alloc_object("NSLocale");
+    regs.set_ret_int(loc);
+}
+
+fn hm_nslocale_preferred_langs(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    let en = crate::state(env).objc.alloc_nsstring("en-US");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val.push(en);
+    }
+    regs.set_ret_int(arr);
+}
+
+fn hm_nslocale_id(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+    let val = if sel == "languageCode" {
+        "en"
+    } else if sel == "countryCode" {
+        "US"
+    } else {
+        "en_US"
+    };
+    let ns = crate::state(env).objc.alloc_nsstring(val);
+    regs.set_ret_int(ns);
+}
+
+fn hm_nslocale_obj_for_key(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let key_ns = regs.x[2];
+    let key = crate::state(env).objc.read_nsstring(key_ns).unwrap_or_default();
+    let val = if key.contains("Country") {
+        "US"
+    } else if key.contains("Language") {
+        "en"
+    } else {
+        "en_US"
+    };
+    let ns = crate::state(env).objc.alloc_nsstring(val);
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsdate_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let d = crate::state(env).objc.alloc_object("NSDate");
+    regs.set_ret_int(d);
+}
+
+fn hm_nsdate_interval(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+    if sel == "timeIntervalSinceNow" {
+        regs.set_ret_f64(0.0);
+    } else if sel == "timeIntervalSince1970" {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(1_730_000_000.0);
+        regs.set_ret_f64(secs);
+    } else {
+        s_CFAbsoluteTimeGetCurrent(env, regs);
+    }
+}
+
+fn hm_nsuuid_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let u = if sel == "init" && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSUUID")
+    };
+    regs.set_ret_int(u);
+}
+
+fn hm_nsuuid_string(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let ns = crate::state(env)
+        .objc
+        .alloc_nsstring("00000000-0000-4000-8000-000000000001");
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsuuid_bytes(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let dst = regs.x[2];
+    if dst >= 0x10000 {
+        unsafe { crate::guest_zero(dst, 16) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsprocessinfo_at_least(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let major = regs.x[2] as i64;
+    regs.set_ret_int((major <= 17) as u64);
+}
+
+fn hm_nsprocessinfo_ver_str(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let ns = crate::state(env)
+        .objc
+        .alloc_nsstring("Version 17.0 (Build 21A329)");
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsprocessinfo_uptime(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    regs.set_ret_f64(3600.0);
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("NSLog", s_NSLog),
+        ("NSSetUncaughtExceptionHandler", s_NSSetUncaughtExceptionHandler),
+        ("NSGetUncaughtExceptionHandler", s_NSGetUncaughtExceptionHandler),
         (
             "NSSearchPathForDirectoriesInDomains",
             s_NSSearchPathForDirectoriesInDomains,
@@ -1043,6 +1375,9 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFRunLoopGetMain", s_CFRunLoopGetMain),
         ("CFRunLoopGetCurrent", s_CFRunLoopGetMain),
         ("CFRunLoopRunInMode", s_CFRunLoopRunInMode),
+        ("CFUUIDCreate", s_CFUUIDCreate),
+        ("CFUUIDCreateString", s_CFUUIDCreateString),
+        ("CFBooleanGetValue", s_CFBooleanGetValue),
     ];
     tables.extend_from_slice(entries);
 }
@@ -1089,22 +1424,39 @@ pub fn init(env: &mut Environment) {
     env.register_hle_variable("___CFConstantStringClassReference", nsstr_cls);
     env.register_hle_variable("__CFConstantStringClassReference", nsstr_cls);
 
-    // CoreFoundation constants
+    // CoreFoundation constants: each `extern const CFTypeRef` / `NSString * const`
+    // symbol in ARM64 Mach-O is a global pointer slot dereferenced via `ldr x0, [x8]`.
     let k_true = guest_malloc(16).to_bits();
     let k_false = guest_malloc(16).to_bits();
     let k_default_mode = crate::state(env)
         .objc
         .alloc_nsstring("kCFRunLoopDefaultMode");
+    let k_true_cell = guest_malloc(8).to_bits();
+    let k_false_cell = guest_malloc(8).to_bits();
+    let k_null_cell = guest_malloc(8).to_bits();
+    let k_mode_cell = guest_malloc(8).to_bits();
     unsafe {
         guest_write_u32(k_true, 1);
         guest_write_u32(k_false, 0);
+        guest_write_u64(k_true_cell, k_true);
+        guest_write_u64(k_false_cell, k_false);
+        guest_write_u64(k_null_cell, 0);
+        guest_write_u64(k_mode_cell, k_default_mode);
     }
-    env.register_hle_variable("_kCFBooleanTrue", k_true);
-    env.register_hle_variable("_kCFBooleanFalse", k_false);
-    env.register_hle_variable("_kCFAllocatorDefault", 0);
-    env.register_hle_variable("_kCFRunLoopDefaultMode", k_default_mode);
-    env.register_hle_variable("_NSDefaultRunLoopMode", k_default_mode);
-    env.register_hle_variable("_NSRunLoopCommonModes", k_default_mode);
+    crate::state(env)
+        .objc
+        .cf_constant_strings
+        .insert(k_mode_cell, "kCFRunLoopDefaultMode".to_string());
+    env.register_hle_variable("_kCFBooleanTrue", k_true_cell);
+    env.register_hle_variable("_kCFBooleanFalse", k_false_cell);
+    env.register_hle_variable("_kCFAllocatorDefault", k_null_cell);
+    env.register_hle_variable("_kCFAllocatorSystemDefault", k_null_cell);
+    env.register_hle_variable("_kCFAllocatorMalloc", k_null_cell);
+    env.register_hle_variable("_kCFAllocatorNull", k_null_cell);
+    env.register_hle_variable("_kCFRunLoopDefaultMode", k_mode_cell);
+    env.register_hle_variable("_kCFRunLoopCommonModes", k_mode_cell);
+    env.register_hle_variable("_NSDefaultRunLoopMode", k_mode_cell);
+    env.register_hle_variable("_NSRunLoopCommonModes", k_mode_cell);
 
     // Register NSString methods
     let objc = &mut crate::state(env).objc;
@@ -1112,6 +1464,11 @@ pub fn init(env: &mut Environment) {
         objc.add_class_method(
             cls,
             "stringWithUTF8String:",
+            MethodImp::Host(hm_nsstring_with_utf8),
+        );
+        objc.add_class_method(
+            cls,
+            "stringWithCString:encoding:",
             MethodImp::Host(hm_nsstring_with_utf8),
         );
         objc.add_class_method(cls, "string", MethodImp::Host(hm_nsstring_empty));
@@ -1124,6 +1481,16 @@ pub fn init(env: &mut Environment) {
             cls,
             "initWithUTF8String:",
             MethodImp::Host(hm_nsstring_with_utf8),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithCString:encoding:",
+            MethodImp::Host(hm_nsstring_with_utf8),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithFormat:",
+            MethodImp::Host(hm_nsstring_with_format),
         );
         objc.add_instance_method(cls, "UTF8String", MethodImp::Host(hm_nsstring_utf8));
         objc.add_instance_method(
@@ -1140,6 +1507,11 @@ pub fn init(env: &mut Environment) {
         objc.add_instance_method(
             cls,
             "stringByAppendingString:",
+            MethodImp::Host(hm_nsstring_append),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByAppendingFormat:",
             MethodImp::Host(hm_nsstring_append),
         );
         objc.add_instance_method(
@@ -1161,6 +1533,26 @@ pub fn init(env: &mut Environment) {
             cls,
             "dataUsingEncoding:",
             MethodImp::Host(hm_nsstring_data_using_encoding),
+        );
+        objc.add_instance_method(cls, "floatValue", MethodImp::Host(hm_nsstring_float_val));
+        objc.add_instance_method(cls, "doubleValue", MethodImp::Host(hm_nsstring_double_val));
+        objc.add_instance_method(cls, "intValue", MethodImp::Host(hm_nsstring_int_val));
+        objc.add_instance_method(cls, "integerValue", MethodImp::Host(hm_nsstring_int_val));
+        objc.add_instance_method(cls, "longLongValue", MethodImp::Host(hm_nsstring_int_val));
+        objc.add_instance_method(cls, "boolValue", MethodImp::Host(hm_nsstring_bool_val));
+        objc.add_instance_method(cls, "hasPrefix:", MethodImp::Host(hm_nsstring_has_prefix));
+        objc.add_instance_method(cls, "hasSuffix:", MethodImp::Host(hm_nsstring_has_suffix));
+        objc.add_instance_method(cls, "lowercaseString", MethodImp::Host(hm_nsstring_lowercase));
+        objc.add_instance_method(cls, "uppercaseString", MethodImp::Host(hm_nsstring_uppercase));
+        objc.add_instance_method(
+            cls,
+            "stringByReplacingOccurrencesOfString:withString:",
+            MethodImp::Host(hm_nsstring_replace),
+        );
+        objc.add_instance_method(
+            cls,
+            "componentsSeparatedByString:",
+            MethodImp::Host(hm_nsstring_components),
         );
     }
 
@@ -1481,12 +1873,89 @@ pub fn init(env: &mut Environment) {
         "physicalMemory",
         MethodImp::Host(hm_nsprocessinfo_mem),
     );
-    objc.add_class_method(
-        "NSURL",
-        "fileURLWithPath:",
-        MethodImp::Host(hm_nsurl_file),
+    objc.add_instance_method(
+        "NSProcessInfo",
+        "isOperatingSystemAtLeastVersion:",
+        MethodImp::Host(hm_nsprocessinfo_at_least),
     );
-    objc.add_instance_method("NSURL", "path", MethodImp::Host(hm_nsurl_path));
+    objc.add_instance_method(
+        "NSProcessInfo",
+        "operatingSystemVersionString",
+        MethodImp::Host(hm_nsprocessinfo_ver_str),
+    );
+    objc.add_instance_method(
+        "NSProcessInfo",
+        "processName",
+        MethodImp::Host(hm_nsprocessinfo_ver_str),
+    );
+    objc.add_instance_method(
+        "NSProcessInfo",
+        "systemUptime",
+        MethodImp::Host(hm_nsprocessinfo_uptime),
+    );
+
+    // NSLocale
+    for sel in [
+        "currentLocale",
+        "systemLocale",
+        "autoupdatingCurrentLocale",
+        "localeWithLocaleIdentifier:",
+    ] {
+        objc.add_class_method("NSLocale", sel, MethodImp::Host(hm_nslocale_current));
+    }
+    objc.add_class_method(
+        "NSLocale",
+        "preferredLanguages",
+        MethodImp::Host(hm_nslocale_preferred_langs),
+    );
+    for sel in ["localeIdentifier", "languageCode", "countryCode"] {
+        objc.add_instance_method("NSLocale", sel, MethodImp::Host(hm_nslocale_id));
+    }
+    objc.add_instance_method(
+        "NSLocale",
+        "objectForKey:",
+        MethodImp::Host(hm_nslocale_obj_for_key),
+    );
+
+    // NSDate
+    for sel in [
+        "date",
+        "dateWithTimeIntervalSinceNow:",
+        "dateWithTimeIntervalSince1970:",
+        "dateWithTimeIntervalSinceReferenceDate:",
+        "distantFuture",
+        "distantPast",
+    ] {
+        objc.add_class_method("NSDate", sel, MethodImp::Host(hm_nsdate_new));
+    }
+    for sel in [
+        "timeIntervalSince1970",
+        "timeIntervalSinceReferenceDate",
+        "timeIntervalSinceNow",
+    ] {
+        objc.add_instance_method("NSDate", sel, MethodImp::Host(hm_nsdate_interval));
+    }
+
+    // NSUUID
+    objc.add_class_method("NSUUID", "UUID", MethodImp::Host(hm_nsuuid_new));
+    objc.add_instance_method("NSUUID", "init", MethodImp::Host(hm_nsuuid_new));
+    objc.add_instance_method("NSUUID", "UUIDString", MethodImp::Host(hm_nsuuid_string));
+    objc.add_instance_method("NSUUID", "getUUIDBytes:", MethodImp::Host(hm_nsuuid_bytes));
+
+    // NSURL
+    for sel in [
+        "fileURLWithPath:",
+        "fileURLWithPath:isDirectory:",
+        "URLWithString:",
+    ] {
+        objc.add_class_method("NSURL", sel, MethodImp::Host(hm_nsurl_file));
+    }
+    for sel in ["initFileURLWithPath:", "initWithString:"] {
+        objc.add_instance_method("NSURL", sel, MethodImp::Host(hm_nsurl_file));
+    }
+    for sel in ["path", "relativePath", "absoluteString"] {
+        objc.add_instance_method("NSURL", sel, MethodImp::Host(hm_nsurl_path));
+    }
 
     let mb = crate::state(env).objc.alloc_object("NSBundle");
     let fm = crate::state(env).objc.alloc_object("NSFileManager");

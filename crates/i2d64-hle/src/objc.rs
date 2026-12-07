@@ -419,27 +419,53 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
     }
     // Global NSString / CFStringRef constant symbols (e.g. _NSDefaultRunLoopMode,
     // _UIApplicationDidBecomeActiveNotification, _AVAudioSessionCategoryPlayback, _kCF*).
-    let is_const_key = clean.starts_with("NS")
+    let has_k_prefix = clean.starts_with("kCF")
+        || clean.starts_with("kCA")
+        || clean.starts_with("kCG")
+        || clean.starts_with("kCT")
+        || clean.starts_with("kCI")
+        || clean.starts_with("kCV")
+        || clean.starts_with("kCM")
+        || clean.starts_with("kVT")
+        || clean.starts_with("kSec")
+        || clean.starts_with("kUT")
+        || clean.starts_with("kAudio")
+        || clean.starts_with("kEAGL")
+        || clean.starts_with("kMTL");
+    let has_framework_prefix = clean.starts_with("NS")
         || clean.starts_with("UI")
         || clean.starts_with("AV")
         || clean.starts_with("GC")
         || clean.starts_with("GK")
-        || clean.starts_with("SK")
-        || clean.starts_with("kCF")
-        || clean.starts_with("kCA")
-        || clean.starts_with("kCG")
-        || clean.starts_with("kCT")
-        || clean.starts_with("kSec")
-        || clean.starts_with("kUT")
-        || clean.starts_with("kCM")
-        || clean.starts_with("kCV")
-        || clean.starts_with("kAudio")
-        || clean.starts_with("kEAGL")
-        || clean.starts_with("kMTL");
+        || clean.starts_with("SK");
+    let has_const_suffix = clean.ends_with("Notification")
+        || clean.ends_with("Key")
+        || clean.ends_with("Keys")
+        || clean.ends_with("Mode")
+        || clean.ends_with("Modes")
+        || clean.ends_with("Exception")
+        || clean.ends_with("ErrorDomain")
+        || clean.ends_with("Category")
+        || clean.ends_with("Attribute")
+        || clean.ends_with("AttributeName")
+        || clean.ends_with("Option")
+        || clean.ends_with("Preset")
+        || clean.ends_with("Identifier");
+    let is_const_key = has_k_prefix || (has_framework_prefix && has_const_suffix);
     if is_const_key && !clean.contains('(') {
-        // Make sure we don't intercept a registered function stub!
         if env.host_stub_for_symbol(symbol).is_none() {
             let ns = crate::state(env).objc.alloc_nsstring(clean);
+            let cell = guest_malloc(8).to_bits();
+            if cell != 0 {
+                unsafe { guest_write_u64(cell, ns) };
+                crate::state(env)
+                    .objc
+                    .cf_constant_strings
+                    .insert(cell, clean.to_string());
+                env.hle_variables.insert(symbol.to_string(), cell);
+                env.hle_variables.insert(format!("_{clean}"), cell);
+                return Some(cell);
+            }
             env.hle_variables.insert(format!("_{clean}"), ns);
             return Some(ns);
         }
@@ -583,6 +609,11 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
 pub fn run_pending_objc_loads(env: &mut Environment) {
     let classes: Vec<String> = std::mem::take(&mut crate::state(env).objc.pending_load_classes);
     for cls_name in classes {
+        // Skip Xcode's static `libarclite_iphoneos.a` helper (`__ARCLite__`),
+        // which swizzles internal libobjc tables that HLE already provides.
+        if cls_name.contains("ARCLite") {
+            continue;
+        }
         let Some((cls_ptr, load_imp)) = ({
             let objc = &crate::state(env).objc;
             objc.classes.get(&cls_name).and_then(|c| {
@@ -1579,6 +1610,151 @@ fn hm_nsobject_description(
     regs.set_ret_int(ns);
 }
 
+fn hm_nsobject_perform_selector(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    sel: &str,
+) {
+    let target_sel_ptr = regs.x[2];
+    let arg_obj = regs.x[3];
+    let target_sel = crate::state(env).objc.sel_name(target_sel_ptr);
+    if target_sel.is_empty() || receiver == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    if sel.starts_with("performSelectorOnMainThread:") {
+        let res = msg_send_1(env, receiver, &target_sel, arg_obj);
+        regs.set_ret_int(res);
+    } else if sel == "performSelector:withObject:afterDelay:" {
+        // Schedule or invoke non-recursively when delay <= 0.0
+        let delay = f64::from_bits(regs.v[0][0]);
+        if delay <= 0.001 {
+            let _ = msg_send_1(env, receiver, &target_sel, arg_obj);
+        }
+        regs.set_ret_int(0);
+    } else {
+        let res = msg_send_1(env, receiver, &target_sel, arg_obj);
+        regs.set_ret_int(res);
+    }
+}
+
+fn hm_nsobject_kvc_get(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let key_ns = regs.x[2];
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    let val = crate::state(env)
+        .objc
+        .objects
+        .get(&receiver)
+        .and_then(|o| o.props.get(&key).copied())
+        .unwrap_or(0);
+    regs.set_ret_int(val);
+}
+
+fn hm_nsobject_kvc_set(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let val = regs.x[2];
+    let key_ns = regs.x[3];
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ns)
+        .unwrap_or_default();
+    if !key.is_empty() {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&receiver) {
+            o.props.insert(key, val);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_getProperty(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    let offset = regs.arg_int(2) as i64;
+    if obj >= 0x10000 && offset >= 0 && offset < 65536 {
+        let slot = (obj as i64 + offset) as GuestUSize;
+        if env.memory.is_mapped(slot, 8) {
+            let val = unsafe { guest_read_u64(slot) };
+            regs.set_ret_int(val);
+            return;
+        }
+        if let Some(val) = crate::state(env)
+            .objc
+            .objects
+            .get(&obj)
+            .and_then(|o| o.props.get(&format!("ivar_{offset}")).copied())
+        {
+            regs.set_ret_int(val);
+            return;
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_setProperty(env: &mut Environment, regs: &mut Regs) {
+    // void objc_setProperty(id self, SEL _cmd, ptrdiff_t offset, id newValue, BOOL atomic, signed char shouldCopy)
+    let obj = regs.arg_int(0);
+    let offset = regs.arg_int(2) as i64;
+    let new_val = regs.arg_int(3);
+    if obj >= 0x10000 && offset >= 0 && offset < 65536 {
+        let slot = (obj as i64 + offset) as GuestUSize;
+        if env.memory.is_mapped(slot, 8) {
+            unsafe { guest_write_u64(slot, new_val) };
+        }
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+            o.props.insert(format!("ivar_{offset}"), new_val);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_setProperty_specialized(env: &mut Environment, regs: &mut Regs) {
+    // void objc_setProperty_nonatomic(id self, SEL _cmd, id newValue, ptrdiff_t offset)
+    let obj = regs.arg_int(0);
+    let new_val = regs.arg_int(2);
+    let offset = regs.arg_int(3) as i64;
+    if obj >= 0x10000 && offset >= 0 && offset < 65536 {
+        let slot = (obj as i64 + offset) as GuestUSize;
+        if env.memory.is_mapped(slot, 8) {
+            unsafe { guest_write_u64(slot, new_val) };
+        }
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+            o.props.insert(format!("ivar_{offset}"), new_val);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_copyStruct(env: &mut Environment, regs: &mut Regs) {
+    // void objc_copyStruct(void *dest, const void *src, ptrdiff_t size, BOOL atomic, BOOL hasStrong)
+    let dst = regs.arg_int(0);
+    let src = regs.arg_int(1);
+    let size = (regs.arg_int(2) as usize).min(65536);
+    if dst >= 0x10000
+        && src >= 0x10000
+        && size > 0
+        && env.memory.is_mapped(dst, size as GuestUSize)
+        && env.memory.is_mapped(src, size as GuestUSize)
+    {
+        unsafe {
+            let bytes = crate::guest_read(src, size);
+            crate::guest_write(dst, &bytes);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
 pub fn s_objc_getProtocol(env: &mut Environment, regs: &mut Regs) {
     let name_ptr = regs.arg_int(0);
     let name = unsafe { guest_string(name_ptr) }.unwrap_or_else(|| "NSObject".to_string());
@@ -1709,13 +1885,13 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_begin_catch", s_objc_opt_self),
         ("objc_end_catch", s_objc_destroyWeak),
         ("objc_terminate", s_objc_destroyWeak),
-        ("objc_setProperty", s_objc_destroyWeak),
-        ("objc_setProperty_nonatomic", s_objc_destroyWeak),
-        ("objc_setProperty_nonatomic_copy", s_objc_destroyWeak),
-        ("objc_setProperty_atomic", s_objc_destroyWeak),
-        ("objc_setProperty_atomic_copy", s_objc_destroyWeak),
-        ("objc_getProperty", s_objc_destroyWeak),
-        ("objc_copyStruct", s_objc_destroyWeak),
+        ("objc_setProperty", s_objc_setProperty),
+        ("objc_setProperty_nonatomic", s_objc_setProperty_specialized),
+        ("objc_setProperty_nonatomic_copy", s_objc_setProperty_specialized),
+        ("objc_setProperty_atomic", s_objc_setProperty_specialized),
+        ("objc_setProperty_atomic_copy", s_objc_setProperty_specialized),
+        ("objc_getProperty", s_objc_getProperty),
+        ("objc_copyStruct", s_objc_copyStruct),
         ("ivar_getOffset", s_ivar_getOffset),
         ("NSStringFromClass", s_NSStringFromClass),
         ("NSClassFromString", s_NSClassFromString),
@@ -1763,6 +1939,34 @@ pub fn init(env: &mut Environment) {
         "NSObject",
         "description",
         MethodImp::Host(hm_nsobject_description),
+    );
+    for sel in [
+        "performSelector:",
+        "performSelector:withObject:",
+        "performSelector:withObject:withObject:",
+        "performSelectorOnMainThread:withObject:waitUntilDone:",
+        "performSelectorOnMainThread:withObject:waitUntilDone:modes:",
+        "performSelector:onThread:withObject:waitUntilDone:",
+        "performSelector:onThread:withObject:waitUntilDone:modes:",
+        "performSelector:withObject:afterDelay:",
+    ] {
+        objc.add_instance_method("NSObject", sel, MethodImp::Host(hm_nsobject_perform_selector));
+        objc.add_class_method("NSObject", sel, MethodImp::Host(hm_nsobject_perform_selector));
+    }
+    objc.add_instance_method("NSObject", "valueForKey:", MethodImp::Host(hm_nsobject_kvc_get));
+    objc.add_instance_method("NSObject", "valueForKeyPath:", MethodImp::Host(hm_nsobject_kvc_get));
+    objc.add_instance_method("NSObject", "valueForUndefinedKey:", MethodImp::Host(hm_nsobject_kvc_get));
+    objc.add_instance_method("NSObject", "setValue:forKey:", MethodImp::Host(hm_nsobject_kvc_set));
+    objc.add_instance_method("NSObject", "setValue:forKeyPath:", MethodImp::Host(hm_nsobject_kvc_set));
+    objc.add_class_method(
+        "NSObject",
+        "cancelPreviousPerformRequestsWithTarget:",
+        MethodImp::Host(hm_nsobject_init),
+    );
+    objc.add_class_method(
+        "NSObject",
+        "cancelPreviousPerformRequestsWithTarget:selector:object:",
+        MethodImp::Host(hm_nsobject_init),
     );
 
     env.register_hle_variable("_OBJC_CLASS_$_NSObject", nsobj_cls);

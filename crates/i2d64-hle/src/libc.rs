@@ -270,6 +270,60 @@ impl LibcState {
     }
 }
 
+fn find_case_insensitive_in_dir(base: &Path, rel: &str) -> Option<PathBuf> {
+    let direct = base.join(rel);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let mut cur = base.to_path_buf();
+    for comp in rel.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        let next = cur.join(comp);
+        if next.exists() {
+            cur = next;
+            continue;
+        }
+        let target_lower = comp.to_ascii_lowercase();
+        let mut matched = None;
+        if let Ok(rd) = std::fs::read_dir(&cur) {
+            for entry in rd.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    == target_lower
+                {
+                    matched = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        cur = matched?;
+    }
+    Some(cur)
+}
+
+fn find_in_app_bundles(sandbox: &Path, rel: &str) -> Option<PathBuf> {
+    for search_root in [sandbox.to_path_buf(), sandbox.join("Bundle")] {
+        if let Ok(rd) = std::fs::read_dir(&search_root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && (search_root.ends_with("Bundle")
+                        || p.extension().and_then(|e| e.to_str()) == Some("app"))
+                {
+                    if let Some(found) = find_case_insensitive_in_dir(&p, rel) {
+                        return Some(found);
+                    }
+                    if let Some(found) = find_case_insensitive_in_dir(&p.join("Data"), rel) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Map a guest path into the sandbox. `..` components are clamped at
 /// the sandbox root (a sandboxed app cannot escape), absolute guest
 /// paths are relative to the sandbox root, and relative paths join
@@ -277,24 +331,46 @@ impl LibcState {
 pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> PathBuf {
     let gp = Path::new(guest_path);
     if gp.is_absolute() && gp.starts_with(sandbox) {
+        if gp.exists() {
+            return gp.to_path_buf();
+        }
+        if let Ok(rel) = gp.strip_prefix(sandbox) {
+            if let Some(ci) = find_case_insensitive_in_dir(sandbox, &rel.to_string_lossy()) {
+                return ci;
+            }
+        }
         return gp.to_path_buf();
     }
-    let stripped = guest_path
-        .strip_prefix("/var/containers/Bundle/Application/App.app/")
-        .or_else(|| guest_path.strip_prefix("/var/mobile/Containers/Bundle/Application/App.app/"))
-        .or_else(|| guest_path.strip_prefix("/private/var/containers/Bundle/Application/App.app/"));
-    if let Some(rel_in_bundle) = stripped {
-        let bundle_root = sandbox.join("Bundle");
-        if let Ok(rd) = std::fs::read_dir(&bundle_root) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let cand = p.join(rel_in_bundle);
-                    if cand.exists() {
-                        return cand;
-                    }
-                }
+
+    // Map iOS container/system paths to the app sandbox
+    for prefix in [
+        "/var/containers/Bundle/Application/App.app/",
+        "/var/mobile/Containers/Bundle/Application/App.app/",
+        "/private/var/containers/Bundle/Application/App.app/",
+        "/private/var/mobile/Containers/Bundle/Application/App.app/",
+    ] {
+        if let Some(rel_in_bundle) = guest_path.strip_prefix(prefix) {
+            if let Some(found) = find_in_app_bundles(sandbox, rel_in_bundle) {
+                return found;
             }
+        }
+    }
+    if let Some(idx) = guest_path.find(".app/") {
+        let rel_in_bundle = &guest_path[idx + 5..];
+        if let Some(found) = find_in_app_bundles(sandbox, rel_in_bundle) {
+            return found;
+        }
+    }
+    for (ios_prefix, sandbox_sub) in [
+        ("/private/var/mobile/Documents/", "Documents/"),
+        ("/var/mobile/Documents/", "Documents/"),
+        ("/private/var/mobile/Library/", "Library/"),
+        ("/var/mobile/Library/", "Library/"),
+        ("/private/var/tmp/", "tmp/"),
+        ("/var/tmp/", "tmp/"),
+    ] {
+        if let Some(rest) = guest_path.strip_prefix(ios_prefix) {
+            return sandbox.join(sandbox_sub).join(rest);
         }
     }
 
@@ -319,17 +395,14 @@ pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> 
     for part in &parts {
         out.push(part);
     }
-    if !out.exists() && !guest_path.starts_with('/') {
-        let bundle_root = sandbox.join("Bundle");
-        if let Ok(rd) = std::fs::read_dir(&bundle_root) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    let cand = p.join(guest_path);
-                    if cand.exists() {
-                        return cand;
-                    }
-                }
+    if !out.exists() {
+        let rel_joined = parts.join("/");
+        if let Some(ci) = find_case_insensitive_in_dir(sandbox, &rel_joined) {
+            return ci;
+        }
+        if !guest_path.starts_with('/') {
+            if let Some(found) = find_in_app_bundles(sandbox, guest_path) {
+                return found;
             }
         }
     }
