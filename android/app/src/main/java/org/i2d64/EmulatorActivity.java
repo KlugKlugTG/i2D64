@@ -5,6 +5,7 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.opengl.GLSurfaceView;
@@ -45,6 +46,7 @@ public final class EmulatorActivity extends Activity {
     private TextView hudStats;
     private TextView pauseBtn;
     private boolean paused = false;
+    private boolean autoRotatedToLandscape = false;
     private int guestWidth = 390;
     private int guestHeight = 844;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -306,6 +308,10 @@ public final class EmulatorActivity extends Activity {
             try {
                 guestWidth = Integer.parseInt(cols[2]);
                 guestHeight = Integer.parseInt(cols[3]);
+                if (guestWidth > guestHeight && !autoRotatedToLandscape) {
+                    autoRotatedToLandscape = true;
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+                }
             } catch (Throwable ignored) {}
             String fps = cols[5];
             hudStats.setText(String.format(Locale.US, "%s FPS", fps));

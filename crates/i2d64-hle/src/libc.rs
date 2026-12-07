@@ -7408,11 +7408,11 @@ fn s_mprotect(env: &mut Environment, regs: &mut Regs) {
 // =====================================================================
 
 fn s_NSGetArgc(env: &mut Environment, regs: &mut Regs) {
+    // `int *_NSGetArgc(void)` returns a pointer to the `int argc` cell.
     let argv_ptr = state(env).libc.argv_ptr;
-    let mut argc: i64 = 0;
+    let mut argc: i32 = 0;
     if argv_ptr != 0 {
         loop {
-            // SAFETY: guest argv array, NULL-terminated by init().
             let p = unsafe { crate::guest_read_u64(argv_ptr + (argc as GuestUSize) * 8) };
             if p == 0 {
                 break;
@@ -7423,17 +7423,46 @@ fn s_NSGetArgc(env: &mut Environment, regs: &mut Regs) {
             }
         }
     }
-    regs.set_ret_i64(argc);
+    let cell = guest_malloc(8).to_bits();
+    if cell != 0 {
+        unsafe { crate::guest_write_i32(cell, argc.max(1)) };
+    }
+    regs.set_ret_int(cell);
 }
 
 fn s_NSGetArgv(env: &mut Environment, regs: &mut Regs) {
-    let out = regs.arg_int(0);
+    // `char ***_NSGetArgv(void)` returns a pointer to the `char **argv` cell.
     let argv_ptr = state(env).libc.argv_ptr;
-    if out != 0 {
-        // SAFETY: guest char*** out-param per contract.
-        unsafe { crate::guest_write_u64(out, argv_ptr) };
+    let cell = guest_malloc(8).to_bits();
+    if cell != 0 {
+        unsafe { crate::guest_write_u64(cell, argv_ptr) };
     }
-    regs.set_ret_int(0);
+    regs.set_ret_int(cell);
+}
+
+fn s_NSGetProgname(env: &mut Environment, regs: &mut Regs) {
+    // `char **_NSGetProgname(void)` returns a pointer to the progname C string pointer.
+    let argv_ptr = state(env).libc.argv_ptr;
+    let prog_ptr = if argv_ptr != 0 {
+        unsafe { crate::guest_read_u64(argv_ptr) }
+    } else {
+        0
+    };
+    let cell = guest_malloc(8).to_bits();
+    if cell != 0 {
+        unsafe { crate::guest_write_u64(cell, prog_ptr) };
+    }
+    regs.set_ret_int(cell);
+}
+
+fn s_NSGetMachExecuteHeader(env: &mut Environment, regs: &mut Regs) {
+    let hdr = env
+        .images
+        .iter()
+        .find(|i| i.is_main)
+        .map(|i| i.runtime_base)
+        .unwrap_or(0x1_0000_0000);
+    regs.set_ret_int(hdr);
 }
 
 fn s_getprogname(env: &mut Environment, regs: &mut Regs) {
@@ -8242,7 +8271,13 @@ pub fn syscall_dispatch(env: &mut Environment, regs: &mut Regs) {
 /// underscore (see `dyld::lookup_symbol`).
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("NSGetArgc", s_NSGetArgc));
+    table.push(("_NSGetArgc", s_NSGetArgc));
     table.push(("NSGetArgv", s_NSGetArgv));
+    table.push(("_NSGetArgv", s_NSGetArgv));
+    table.push(("NSGetProgname", s_NSGetProgname));
+    table.push(("_NSGetProgname", s_NSGetProgname));
+    table.push(("NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
+    table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("__error", s___error));
     table.push(("_exit", s__exit));
     table.push(("abort", s_abort));

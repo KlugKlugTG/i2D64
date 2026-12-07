@@ -385,52 +385,72 @@ impl GraphicsState {
     }
 }
 
-/// Discover up to 2 splash screens from the `.app` bundle (`Default*.png`,
-/// `LaunchImage*.png`, `Splash*.png`, or centered app icon fallback) and
-/// immediately blit the first splash screen to `display_buffer()`.
-pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestTexture> {
-    let mut splash_candidates: Vec<std::path::PathBuf> = Vec::new();
-    let mut icon_candidates: Vec<std::path::PathBuf> = Vec::new();
-
-    if let Ok(rd) = std::fs::read_dir(app_dir) {
-        let mut entries: Vec<std::path::PathBuf> =
-            rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        entries.sort_by(|a, b| {
-            let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            let a_hi = an.contains("@3x") || an.contains("@2x") || an.contains("568h");
-            let b_hi = bn.contains("@3x") || bn.contains("@2x") || bn.contains("568h");
-            b_hi.cmp(&a_hi).then_with(|| an.cmp(bn))
-        });
-
-        for path in entries {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            let is_img = lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg");
-            if !is_img {
-                continue;
-            }
-            if lower.starts_with("default")
-                || lower.starts_with("launchimage")
-                || lower.starts_with("launchscreen")
-                || lower.starts_with("splash")
-                || lower.contains("launch")
-                || lower.contains("splash")
-            {
-                splash_candidates.push(path);
-            } else if lower.contains("icon") {
-                icon_candidates.push(path);
-            }
-        }
-    }
-
-    let mut splashes: Vec<GuestTexture> = Vec::new();
 static LAST_SPLASH_TEXTURE: OnceLock<Mutex<Option<GuestTexture>>> = OnceLock::new();
+static BUNDLE_PREFERS_LANDSCAPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn last_splash_texture() -> &'static Mutex<Option<GuestTexture>> {
     LAST_SPLASH_TEXTURE.get_or_init(|| Mutex::new(None))
+}
+
+/// Inspect `Info.plist` in `app_dir` to determine whether the app/game
+/// is a landscape-oriented iOS game (`UIInterfaceOrientation` or
+/// `UISupportedInterfaceOrientations`).
+pub fn detect_bundle_landscape(app_dir: &std::path::Path) -> bool {
+    let plist_path = app_dir.join("Info.plist");
+    if let Ok(bytes) = std::fs::read(&plist_path) {
+        if let Ok(plist) = i2d64_ipa::plist::parse(&bytes) {
+            if let Some(orient) = plist.get("UIInterfaceOrientation").and_then(|v| v.as_str()) {
+                if orient.contains("Landscape") {
+                    return true;
+                }
+            }
+            for key in [
+                "UISupportedInterfaceOrientations",
+                "UISupportedInterfaceOrientations~iphone",
+                "UISupportedInterfaceOrientations~ipad",
+            ] {
+                if let Some(arr) = plist.get(key).and_then(|v| v.as_array()) {
+                    let mut has_landscape = false;
+                    let mut has_portrait = false;
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            if s.contains("Landscape") {
+                                has_landscape = true;
+                            }
+                            if s == "UIInterfaceOrientationPortrait"
+                                || s == "UIInterfaceOrientationPortraitUpsideDown"
+                            {
+                                has_portrait = true;
+                            }
+                        }
+                    }
+                    if has_landscape && !has_portrait {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rotate_rgba_90_cw(rgba: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let nw = h;
+    let nh = w;
+    let mut out = vec![0u8; (nw * nh * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let src_idx = ((y * w + x) * 4) as usize;
+            let dst_x = h - 1 - y;
+            let dst_y = x;
+            let dst_idx = ((dst_y * nw + dst_x) * 4) as usize;
+            if src_idx + 4 <= rgba.len() && dst_idx + 4 <= out.len() {
+                out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+            }
+        }
+    }
+    (nw, nh, out)
 }
 
 /// Blit a splash texture onto `fb`, rotating 90 degrees or aspect-fitting
@@ -481,10 +501,15 @@ pub fn sync_host_orientation(host_w: u32, host_h: u32) {
     if host_w == 0 || host_h == 0 {
         return;
     }
-    let host_landscape = host_w > host_h;
+    let prefers_landscape = BUNDLE_PREFERS_LANDSCAPE.load(Ordering::Relaxed);
+    let target_landscape = if prefers_landscape {
+        true
+    } else {
+        host_w > host_h
+    };
     if let Ok(mut fb) = display_buffer().lock() {
         let fb_landscape = fb.width > fb.height;
-        if host_landscape != fb_landscape {
+        if target_landscape != fb_landscape {
             let (new_w, new_h) = (fb.height, fb.width);
             fb.resize(new_w, new_h);
             if let Ok(guard) = last_splash_texture().lock() {
@@ -497,6 +522,60 @@ pub fn sync_host_orientation(host_w: u32, host_h: u32) {
     }
 }
 
+/// Discover up to 2 splash screens from the `.app` bundle (`Default*.png`,
+/// `LaunchImage*.png`, `Splash*.png`, or centered app icon fallback) and
+/// immediately blit the first splash screen to `display_buffer()`.
+pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestTexture> {
+    let is_landscape_app = detect_bundle_landscape(app_dir);
+    BUNDLE_PREFERS_LANDSCAPE.store(is_landscape_app, Ordering::SeqCst);
+    if is_landscape_app {
+        if let Ok(mut fb) = display_buffer().lock() {
+            let w = fb.width.max(fb.height);
+            let h = fb.width.min(fb.height);
+            if fb.width != w || fb.height != h {
+                fb.resize(w, h);
+            }
+        }
+    }
+
+    let mut splash_candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut icon_candidates: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Ok(rd) = std::fs::read_dir(app_dir) {
+        let mut entries: Vec<std::path::PathBuf> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        entries.sort_by(|a, b| {
+            let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let a_hi = an.contains("@3x") || an.contains("@2x") || an.contains("568h");
+            let b_hi = bn.contains("@3x") || bn.contains("@2x") || bn.contains("568h");
+            b_hi.cmp(&a_hi).then_with(|| an.cmp(bn))
+        });
+
+        for path in entries {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_img = lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg");
+            if !is_img {
+                continue;
+            }
+            if lower.starts_with("default")
+                || lower.starts_with("launchimage")
+                || lower.starts_with("launchscreen")
+                || lower.starts_with("splash")
+                || lower.contains("launch")
+                || lower.contains("splash")
+            {
+                splash_candidates.push(path);
+            } else if lower.contains("icon") {
+                icon_candidates.push(path);
+            }
+        }
+    }
+
+    let mut splashes: Vec<GuestTexture> = Vec::new();
     let mut seen_signatures: Vec<(u32, u32, u8, u8)> = Vec::new();
 
     for path in splash_candidates {
@@ -524,11 +603,16 @@ pub fn sync_host_orientation(host_w: u32, host_h: u32) {
                 continue;
             }
             seen_signatures.push(sig);
+            let (w, h, rgba) = if is_landscape_app && img.width < img.height {
+                rotate_rgba_90_cw(&img.rgba, img.width, img.height)
+            } else {
+                (img.width, img.height, img.rgba)
+            };
             splashes.push(GuestTexture {
-                width: img.width,
-                height: img.height,
+                width: w,
+                height: h,
                 pixel_format: 70,
-                rgba: img.rgba,
+                rgba,
             });
         }
     }
@@ -1444,6 +1528,46 @@ fn hm_uidevice_sysver(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
 fn hm_uiapp_shared(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let a = crate::state(env).graphics.shared_app;
     regs.set_ret_int(a);
+}
+
+fn hm_uiapp_status_bar_orientation(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let is_landscape = display_buffer()
+        .lock()
+        .map(|fb| fb.width > fb.height)
+        .unwrap_or_else(|_| BUNDLE_PREFERS_LANDSCAPE.load(Ordering::Relaxed));
+    // UIInterfaceOrientationLandscapeRight = 4, UIInterfaceOrientationPortrait = 1
+    regs.set_ret_int(if is_landscape { 4 } else { 1 });
+}
+
+fn hm_uiapp_set_status_bar_orientation(
+    _env: &mut Environment,
+    regs: &mut Regs,
+    _recv: GuestUSize,
+    _sel: &str,
+) {
+    let orient = regs.x[2];
+    if orient == 3 || orient == 4 {
+        BUNDLE_PREFERS_LANDSCAPE.store(true, Ordering::SeqCst);
+        if let Ok(mut fb) = display_buffer().lock() {
+            let w = fb.width.max(fb.height);
+            let h = fb.width.min(fb.height);
+            if fb.width != w || fb.height != h {
+                fb.resize(w, h);
+                if let Ok(guard) = last_splash_texture().lock() {
+                    if let Some(ref splash) = *guard {
+                        blit_splash_to_fb(&mut fb, splash);
+                    }
+                }
+                fb.frame_number = fb.frame_number.wrapping_add(1).max(1);
+            }
+        }
+    }
+    regs.set_ret_int(0);
 }
 
 fn hm_uiview_init_frame(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
@@ -3089,6 +3213,26 @@ pub fn init(env: &mut Environment) {
         "sharedApplication",
         MethodImp::Host(hm_uiapp_shared),
     );
+    objc.add_instance_method(
+        "UIApplication",
+        "statusBarOrientation",
+        MethodImp::Host(hm_uiapp_status_bar_orientation),
+    );
+    objc.add_instance_method(
+        "UIApplication",
+        "setStatusBarOrientation:",
+        MethodImp::Host(hm_uiapp_set_status_bar_orientation),
+    );
+    objc.add_instance_method(
+        "UIApplication",
+        "setStatusBarOrientation:animated:",
+        MethodImp::Host(hm_uiapp_set_status_bar_orientation),
+    );
+    objc.add_instance_method(
+        "UIDevice",
+        "orientation",
+        MethodImp::Host(hm_uiapp_status_bar_orientation),
+    );
     objc.add_class_method("UIScreen", "mainScreen", MethodImp::Host(hm_uiscreen_main));
     objc.add_instance_method("UIScreen", "bounds", MethodImp::Host(hm_uiscreen_bounds));
     objc.add_instance_method(
@@ -3280,3 +3424,20 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         _ => [0b00000; 7],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_rgba_90_cw_swaps_dimensions() {
+        let src = vec![
+            10, 20, 30, 255, // (0,0)
+            40, 50, 60, 255, // (0,1)
+        ];
+        let (nw, nh, out) = rotate_rgba_90_cw(&src, 1, 2);
+        assert_eq!((nw, nh), (2, 1));
+        assert_eq!(out.len(), 8);
+    }
+}
+
