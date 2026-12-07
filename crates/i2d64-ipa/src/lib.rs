@@ -20,5 +20,5 @@ pub mod plist;
 pub mod png;
 pub mod zip;
 
-pub use app::{scan_app_dir, scan_directory, scan_ipa, AppInfo};
+pub use app::{ensure_ipa_extracted, scan_app_dir, scan_directory, scan_ipa, AppInfo};
 pub use plist::Value as PlistValue;

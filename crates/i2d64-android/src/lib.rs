@@ -923,8 +923,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     to_jstring(&mut env, "OK")
 }
 
-fn run_game_session(source_path: PathBuf, extract_root: PathBuf, mut settings: Settings) {
-    settings.panic_on_stop = true;
+fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Settings) {
     let info = match load_app_info(&source_path) {
         Ok(i) => i,
         Err(e) => {
@@ -966,6 +965,7 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, mut settings: S
 
     let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut env = Environment::new(settings);
+        env.panic_on_stop = true;
         env.app_bundle = Some(app_dir.clone());
         i2d64_hle::register_all(&mut env);
         i2d64_hle::foundation::configure_bundle(
