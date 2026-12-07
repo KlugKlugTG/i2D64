@@ -46,6 +46,7 @@ final class Ui {
     static final int TEXT_SECONDARY = TEXT_SUB;
     static final int TEXT_MUTED = TEXT_DIM;
     static final int SUCCESS = OK;
+    static final int WARNING = WARN;
     static final int DANGER = FAIL;
 
     private Ui() {
