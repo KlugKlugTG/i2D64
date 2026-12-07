@@ -14,7 +14,8 @@ if [ "$status" -ne 0 ]; then
     grep -E "^[[:space:]]*-->" "$log" | head -n 12
     grep -E "FAILED|failures:$|panicked at" "$log" | head -n 6
     grep -E "^(FAILURE|What went wrong|Could not|Execution failed|> Task .*FAILED)" "$log" | head -n 10
-    tail -n 120 "$log"
+    grep -A 3 -E "\.java:[0-9]+: error" "$log" | head -n 60
+    tail -n 40 "$log"
   } | while IFS= read -r line; do
     echo "::error title=log::$(esc "$line")"
   done

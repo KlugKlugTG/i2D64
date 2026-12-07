@@ -418,6 +418,7 @@ final class LibraryScreen extends LinearLayout {
                 return null;
             }
             ByteBuffer bb = ByteBuffer.wrap(raw);
+            bb.order(java.nio.ByteOrder.LITTLE_ENDIAN);
             int w = bb.getInt(0);
             int h = bb.getInt(4);
             if (w <= 0 || h <= 0 || w > 1024 || h > 1024) {
