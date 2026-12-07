@@ -15,10 +15,9 @@ items = []
 for i, line in enumerate(text):
     if re.match(r"^(error(\[|:)|Error)", line):
         ctx = [line]
-        for j in range(i + 1, min(len(text), i + 5)):
-            if re.match(r"^\s*-->", text[j]):
+        for j in range(i + 1, min(len(text), i + 12)):
+            if re.match(r"^\s*(-->|= note:|ld\.lld:|clang)", text[j]):
                 ctx.append(text[j].strip())
-                break
         items.append(" | ".join(ctx))
     elif re.search(r"\.java:[0-9]+: error", line):
         ctx = [line]

@@ -135,7 +135,28 @@ unsafe extern "C" {
         alignment: usize,
         size: usize,
     ) -> i32;
+    #[cfg(target_os = "android")]
+    fn __errno() -> *mut i32;
+    #[cfg(target_os = "macos")]
+    fn __error() -> *mut i32;
+    #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
     fn __errno_location() -> *mut i32;
+}
+
+#[cfg(unix)]
+unsafe fn host_errno_ptr() -> *mut i32 {
+    #[cfg(target_os = "android")]
+    {
+        unsafe { __errno() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { __error() }
+    }
+    #[cfg(all(unix, not(target_os = "android"), not(target_os = "macos")))]
+    {
+        unsafe { __errno_location() }
+    }
 }
 
 #[cfg(unix)]
@@ -146,16 +167,9 @@ unsafe fn libc_sysconf(name: i32) -> i64 {
 
 /// Host errno of the calling thread (Linux/Android numbering).
 pub fn host_errno() -> i32 {
-    #[cfg(all(unix, target_env = "gnu"))]
+    #[cfg(unix)]
     {
-        // SAFETY: __errno_location always returns a valid pointer.
-        unsafe { *__errno_location() }
-    }
-    #[cfg(all(unix, not(target_env = "gnu")))]
-    {
-        // bionic and musl expose errno through the same symbol; if the
-        // link ever disagrees the call is still a plain TLS read.
-        unsafe { *__errno_location() }
+        unsafe { *host_errno_ptr() }
     }
     #[cfg(not(unix))]
     {
@@ -169,7 +183,7 @@ pub fn set_host_errno(value: i32) {
     #[cfg(unix)]
     {
         // SAFETY: same contract as host_errno.
-        unsafe { *__errno_location() = value };
+        unsafe { *host_errno_ptr() = value };
     }
     #[cfg(not(unix))]
     {

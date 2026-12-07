@@ -45,12 +45,6 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
 
-      - name: Set up Android NDK (r26)
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        with:
-          ndk-version: r26
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

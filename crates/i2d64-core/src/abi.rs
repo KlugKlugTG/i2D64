@@ -531,11 +531,11 @@ pub fn host_entry_patch_addr() -> GuestUSize {
 /// the stub loaded (host-function index, or PATCH_INDEX_TAG | site).
 #[no_mangle]
 pub extern "C-unwind" fn i2d64_dispatch_asm(env: *mut Environment, index: u64, regs: *mut Regs) {
-    // SAFETY: the assembly entry points guarantee both pointers are
-    // valid for the duration of the call and `regs` points at the
-    // saved register file on the stack. dispatch_from_asm takes the
-    // environment lock before forming &mut references, so concurrent
-    // guest threads serialize here.
+    let env = if env.is_null() {
+        current_env_ptr()
+    } else {
+        env
+    };
     unsafe {
         Environment::dispatch_from_asm(env, index as u32, regs);
     }
@@ -737,6 +737,10 @@ core::arch::global_asm!(
     r#"
     .text
     .p2align 4
+    .hidden i2d64_dispatch_asm
+    .hidden i2d64_host_entry_call
+    .hidden i2d64_host_entry_patch
+    .hidden i2d64_call_guest_asm
 
     .globl i2d64_host_entry_call
     .type i2d64_host_entry_call, %function
@@ -767,9 +771,7 @@ i2d64_host_entry_call:
     str x9, [sp, #384]
     str x30, [sp, #392]
     str x30, [sp, #400]
-    adrp x9, I2D64_CURRENT_ENV
-    add x9, x9, :lo12:I2D64_CURRENT_ENV
-    ldr x0, [x9]
+    mov x0, xzr
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
@@ -831,9 +833,7 @@ i2d64_host_entry_patch:
     str x30, [sp, #392]
     ldr x9, [sp, #432]
     str x9, [sp, #400]
-    adrp x9, I2D64_CURRENT_ENV
-    add x9, x9, :lo12:I2D64_CURRENT_ENV
-    ldr x0, [x9]
+    mov x0, xzr
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
