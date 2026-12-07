@@ -883,6 +883,214 @@ pub fn s_libcpp_string_compare_pkc(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ord);
 }
 
+/// `std::__1::basic_string<char>::insert(unsigned long, char const*)`
+pub fn s_libcpp_string_insert_mpkc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let s_ptr = regs.arg_int(2);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    if let Some(s) = unsafe { crate::guest_string(s_ptr) } {
+        let idx = pos.min(bytes.len());
+        bytes.splice(idx..idx, s.as_bytes().iter().copied());
+        unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    }
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::insert(unsigned long, char const*, unsigned long)`
+pub fn s_libcpp_string_insert_mpkcm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let s_ptr = regs.arg_int(2);
+    let n = (regs.arg_int(3) as usize).min(16 * 1024 * 1024);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    if s_ptr >= 0x1000 && n > 0 {
+        let extra = unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) };
+        let idx = pos.min(bytes.len());
+        bytes.splice(idx..idx, extra.iter().copied());
+        unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    }
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::insert(unsigned long, unsigned long, char)`
+pub fn s_libcpp_string_insert_mmc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let n = (regs.arg_int(2) as usize).min(16 * 1024 * 1024);
+    let ch = (regs.arg_int(3) & 0xff) as u8;
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let idx = pos.min(bytes.len());
+    bytes.splice(idx..idx, std::iter::repeat_n(ch, n));
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, char const*, unsigned long)`
+pub fn s_libcpp_string_replace_mm_pkcm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let len1 = regs.arg_int(2) as usize;
+    let s_ptr = regs.arg_int(3);
+    let len2 = (regs.arg_int(4) as usize).min(16 * 1024 * 1024);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let start = pos.min(bytes.len());
+    let end = start.saturating_add(len1).min(bytes.len());
+    let repl: Vec<u8> = if s_ptr >= 0x1000 && len2 > 0 {
+        unsafe { std::slice::from_raw_parts(s_ptr as *const u8, len2).to_vec() }
+    } else {
+        Vec::new()
+    };
+    bytes.splice(start..end, repl);
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, char const*)`
+pub fn s_libcpp_string_replace_mm_pkc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let len1 = regs.arg_int(2) as usize;
+    let s_ptr = regs.arg_int(3);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let start = pos.min(bytes.len());
+    let end = start.saturating_add(len1).min(bytes.len());
+    let repl = unsafe { crate::guest_string(s_ptr) }.unwrap_or_default();
+    bytes.splice(start..end, repl.as_bytes().iter().copied());
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::replace(unsigned long, unsigned long, unsigned long, char)`
+pub fn s_libcpp_string_replace_mm_mc(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let len1 = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(16 * 1024 * 1024);
+    let ch = (regs.arg_int(4) & 0xff) as u8;
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    let start = pos.min(bytes.len());
+    let end = start.saturating_add(len1).min(bytes.len());
+    bytes.splice(start..end, std::iter::repeat_n(ch, n));
+    unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::erase(unsigned long, unsigned long)`
+pub fn s_libcpp_string_erase_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    let n = regs.arg_int(2) as usize;
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    if pos < bytes.len() {
+        let end = pos.saturating_add(n).min(bytes.len());
+        bytes.drain(pos..end);
+        unsafe { libcpp_string_write_bytes(this, &bytes, bytes.len()) };
+    }
+    regs.set_ret_int(this);
+}
+
+/// `std::__1::basic_string<char>::find(char const*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_find_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(16 * 1024 * 1024);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if n == 0 {
+        regs.set_ret_int(if pos <= hay.len() { pos as u64 } else { u64::MAX });
+        return;
+    }
+    if s_ptr >= 0x1000 && pos < hay.len() && n <= hay.len() {
+        let needle = unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) };
+        if let Some(off) = hay[pos..].windows(n).position(|w| w == needle) {
+            regs.set_ret_int((pos + off) as u64);
+            return;
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::find(char, unsigned long) const`
+pub fn s_libcpp_string_find_c_m(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let ch = (regs.arg_int(1) & 0xff) as u8;
+    let pos = regs.arg_int(2) as usize;
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if pos < hay.len() {
+        if let Some(off) = hay[pos..].iter().position(|&b| b == ch) {
+            regs.set_ret_int((pos + off) as u64);
+            return;
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::rfind(char, unsigned long) const`
+pub fn s_libcpp_string_rfind_c_m(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let ch = (regs.arg_int(1) & 0xff) as u8;
+    let pos = regs.arg_int(2) as usize;
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if !hay.is_empty() {
+        let limit = pos.saturating_add(1).min(hay.len());
+        if let Some(idx) = hay[..limit].iter().rposition(|&b| b == ch) {
+            regs.set_ret_int(idx as u64);
+            return;
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::rfind(char const*, unsigned long, unsigned long) const`
+pub fn s_libcpp_string_rfind_pkc_mm(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let s_ptr = regs.arg_int(1);
+    let pos = regs.arg_int(2) as usize;
+    let n = (regs.arg_int(3) as usize).min(16 * 1024 * 1024);
+    let hay = unsafe { libcpp_string_read_bytes(this) };
+    if n == 0 {
+        regs.set_ret_int(pos.min(hay.len()) as u64);
+        return;
+    }
+    if s_ptr >= 0x1000 && n <= hay.len() {
+        let needle = unsafe { std::slice::from_raw_parts(s_ptr as *const u8, n) };
+        let max_start = pos.min(hay.len() - n);
+        for i in (0..=max_start).rev() {
+            if &hay[i..i + n] == needle {
+                regs.set_ret_int(i as u64);
+                return;
+            }
+        }
+    }
+    regs.set_ret_int(u64::MAX);
+}
+
+/// `std::__1::basic_string<char>::at(unsigned long)`
+pub fn s_libcpp_string_at(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.arg_int(0);
+    let pos = regs.arg_int(1) as usize;
+    if this < 0x10000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let tag = unsafe { *((this + 23) as *const u8) };
+    let base = if (tag & 0x80) != 0 {
+        unsafe { crate::guest_read_u64(this) }
+    } else {
+        this
+    };
+    regs.set_ret_int(base.wrapping_add(pos as u64));
+}
+
+pub fn s_libcpp_chrono_now(_env: &mut Environment, regs: &mut Regs) {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1_730_000_000_000_000_000);
+    regs.set_ret_int(ns);
+}
+
 pub fn s_swift_allocObject(_env: &mut Environment, regs: &mut Regs) {
     let metadata = regs.arg_int(0);
     let required_size = regs.arg_int(1).max(64);
@@ -1117,6 +1325,70 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc",
             s_libcpp_string_compare_pkc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc",
+            s_libcpp_string_insert_mpkc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm",
+            s_libcpp_string_insert_mpkcm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmmc",
+            s_libcpp_string_insert_mmc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKcm",
+            s_libcpp_string_replace_mm_pkcm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmPKc",
+            s_libcpp_string_replace_mm_pkc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7replaceEmmmc",
+            s_libcpp_string_replace_mm_mc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm",
+            s_libcpp_string_erase_mm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEmc",
+            s_libcpp_string_init_mc,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEPKcmm",
+            s_libcpp_string_find_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4findEcm",
+            s_libcpp_string_find_c_m,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEPKcmm",
+            s_libcpp_string_rfind_pkc_mm,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5rfindEcm",
+            s_libcpp_string_rfind_c_m,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm",
+            s_libcpp_string_at,
+        ),
+        (
+            "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE2atEm",
+            s_libcpp_string_at,
+        ),
+        (
+            "_ZNSt3__16chrono12steady_clock3nowEv",
+            s_libcpp_chrono_now,
+        ),
+        (
+            "_ZNSt3__16chrono12system_clock3nowEv",
+            s_libcpp_chrono_now,
         ),
         // Darwin libc++ mutex / condition_variable / ios_base / locale / thread
         ("_ZNSt3__15mutex4lockEv", s_pthread_ok),

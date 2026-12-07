@@ -2601,6 +2601,73 @@ pub fn s_alcMakeContextCurrent(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(1);
 }
 
+pub fn s_NewAUGraph(_env: &mut Environment, regs: &mut Regs) {
+    let out_graph = regs.arg_int(0);
+    if out_graph >= 0x1000 {
+        unsafe { guest_write_u64(out_graph, 0x6000_1000) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AUGraphAddNode(_env: &mut Environment, regs: &mut Regs) {
+    let out_node = regs.arg_int(2);
+    if out_node >= 0x1000 {
+        unsafe { guest_write_u32(out_node, 1) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AUGraphNodeInfo(_env: &mut Environment, regs: &mut Regs) {
+    let out_desc = regs.arg_int(2);
+    let out_unit = regs.arg_int(3);
+    if out_desc >= 0x1000 {
+        unsafe { crate::guest_zero(out_desc, 20) };
+    }
+    if out_unit >= 0x1000 {
+        unsafe { guest_write_u64(out_unit, 0x6000_2000) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioComponentInstanceNew(_env: &mut Environment, regs: &mut Regs) {
+    let out_inst = regs.arg_int(1);
+    if out_inst >= 0x1000 {
+        unsafe { guest_write_u64(out_inst, 0x6000_2000) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioSessionGetProperty(_env: &mut Environment, regs: &mut Regs) {
+    let io_size = regs.arg_int(1);
+    let out_data = regs.arg_int(2);
+    let sz = if io_size >= 0x1000 {
+        unsafe { guest_read_u32(io_size) as usize }.min(64)
+    } else {
+        4
+    };
+    if out_data >= 0x1000 && sz > 0 {
+        unsafe { crate::guest_zero(out_data, sz) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioSessionGetPropertySize(_env: &mut Environment, regs: &mut Regs) {
+    let out_size = regs.arg_int(1);
+    if out_size >= 0x1000 {
+        unsafe { guest_write_u32(out_size, 8) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_alGetSourcei(_env: &mut Environment, regs: &mut Regs) {
+    let out_val = regs.arg_int(2);
+    if out_val >= 0x1000 {
+        // AL_STOPPED = 0x1014
+        unsafe { guest_write_u32(out_val, 0x1014) };
+    }
+    regs.set_ret_int(0);
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         // Metal
@@ -2767,38 +2834,254 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("glDisableVertexAttribArray", s_glNoop),
         ("glVertexAttribPointer", s_glNoop),
         ("glUniform1i", s_glNoop),
+        ("glUniform2i", s_glNoop),
+        ("glUniform3i", s_glNoop),
+        ("glUniform4i", s_glNoop),
+        ("glUniform1iv", s_glNoop),
+        ("glUniform2iv", s_glNoop),
+        ("glUniform3iv", s_glNoop),
+        ("glUniform4iv", s_glNoop),
         ("glUniform1f", s_glNoop),
         ("glUniform2f", s_glNoop),
         ("glUniform3f", s_glNoop),
         ("glUniform4f", s_glNoop),
+        ("glUniform1fv", s_glNoop),
+        ("glUniform2fv", s_glNoop),
+        ("glUniform3fv", s_glNoop),
+        ("glUniform4fv", s_glNoop),
+        ("glUniform1ui", s_glNoop),
+        ("glUniform2ui", s_glNoop),
+        ("glUniform3ui", s_glNoop),
+        ("glUniform4ui", s_glNoop),
+        ("glUniform1uiv", s_glNoop),
+        ("glUniform2uiv", s_glNoop),
+        ("glUniform3uiv", s_glNoop),
+        ("glUniform4uiv", s_glNoop),
+        ("glUniformMatrix2fv", s_glNoop),
+        ("glUniformMatrix3fv", s_glNoop),
         ("glUniformMatrix4fv", s_glNoop),
+        ("glUniformMatrix2x3fv", s_glNoop),
+        ("glUniformMatrix3x2fv", s_glNoop),
+        ("glUniformMatrix2x4fv", s_glNoop),
+        ("glUniformMatrix4x2fv", s_glNoop),
+        ("glUniformMatrix3x4fv", s_glNoop),
+        ("glUniformMatrix4x3fv", s_glNoop),
+        ("glVertexAttrib1f", s_glNoop),
+        ("glVertexAttrib2f", s_glNoop),
+        ("glVertexAttrib3f", s_glNoop),
+        ("glVertexAttrib4f", s_glNoop),
+        ("glVertexAttrib1fv", s_glNoop),
+        ("glVertexAttrib2fv", s_glNoop),
+        ("glVertexAttrib3fv", s_glNoop),
+        ("glVertexAttrib4fv", s_glNoop),
+        ("glVertexAttribIPointer", s_glNoop),
+        ("glVertexAttribDivisor", s_glNoop),
+        ("glVertexAttribDivisorEXT", s_glNoop),
         ("glDrawArrays", s_glDraw),
         ("glDrawElements", s_glDraw),
+        ("glDrawArraysInstanced", s_glDraw),
+        ("glDrawElementsInstanced", s_glDraw),
+        ("glDrawArraysInstancedEXT", s_glDraw),
+        ("glDrawElementsInstancedEXT", s_glDraw),
+        ("glDrawRangeElements", s_glDraw),
         ("glFlush", s_glNoop),
         ("glFinish", s_glNoop),
         ("glGetError", s_glNoop),
         ("glGetString", s_glGetString),
+        ("glGetStringi", s_glGetString),
         ("glGetIntegerv", s_glGetIntegerv),
+        ("glGetFloatv", s_glGetIntegerv),
+        ("glGetBooleanv", s_glGetIntegerv),
         ("glPixelStorei", s_glNoop),
+        ("glColorMask", s_glNoop),
+        ("glBlendEquation", s_glNoop),
+        ("glBlendEquationSeparate", s_glNoop),
+        ("glBlendColor", s_glNoop),
+        ("glStencilFunc", s_glNoop),
+        ("glStencilFuncSeparate", s_glNoop),
+        ("glStencilOp", s_glNoop),
+        ("glStencilOpSeparate", s_glNoop),
+        ("glStencilMask", s_glNoop),
+        ("glStencilMaskSeparate", s_glNoop),
+        ("glDepthRangef", s_glNoop),
+        ("glPolygonOffset", s_glNoop),
+        ("glLineWidth", s_glNoop),
+        ("glSampleCoverage", s_glNoop),
+        ("glHint", s_glNoop),
+        ("glCompressedTexImage2D", s_glNoop),
+        ("glCompressedTexSubImage2D", s_glNoop),
+        ("glCopyTexImage2D", s_glNoop),
+        ("glCopyTexSubImage2D", s_glNoop),
+        ("glTexStorage2D", s_glNoop),
+        ("glTexStorage3D", s_glNoop),
+        ("glTexImage3D", s_glNoop),
+        ("glTexSubImage3D", s_glNoop),
+        ("glReadPixels", s_glNoop),
+        ("glReadBuffer", s_glNoop),
+        ("glDrawBuffers", s_glNoop),
+        ("glBlitFramebuffer", s_glNoop),
+        ("glInvalidateFramebuffer", s_glNoop),
+        ("glDiscardFramebufferEXT", s_glNoop),
+        ("glRenderbufferStorageMultisample", s_glNoop),
+        ("glRenderbufferStorageMultisampleAPPLE", s_glNoop),
+        ("glResolveMultisampleFramebufferAPPLE", s_glNoop),
+        ("glDetachShader", s_glNoop),
+        ("glValidateProgram", s_glNoop),
+        ("glReleaseShaderCompiler", s_glNoop),
+        ("glGetActiveAttrib", s_glNoop),
+        ("glGetActiveUniform", s_glNoop),
+        ("glGetUniformBlockIndex", s_glNoop),
+        ("glUniformBlockBinding", s_glNoop),
+        ("glBindBufferBase", s_glNoop),
+        ("glBindBufferRange", s_glNoop),
+        ("glMapBufferRange", s_glNoop),
+        ("glMapBufferOES", s_glNoop),
+        ("glUnmapBuffer", s_glNoop),
+        ("glUnmapBufferOES", s_glNoop),
+        ("glFlushMappedBufferRange", s_glNoop),
+        ("glGenSamplers", s_glGenObjects),
+        ("glDeleteSamplers", s_glNoop),
+        ("glBindSampler", s_glNoop),
+        ("glSamplerParameteri", s_glNoop),
+        ("glSamplerParameterf", s_glNoop),
+        ("glGenQueries", s_glGenObjects),
+        ("glDeleteQueries", s_glNoop),
+        ("glBeginQuery", s_glNoop),
+        ("glEndQuery", s_glNoop),
+        ("glFenceSync", s_alcOpenDevice),
+        ("glDeleteSync", s_glNoop),
+        ("glClientWaitSync", s_glNoop),
+        ("glWaitSync", s_glNoop),
+        ("glPushGroupMarkerEXT", s_glNoop),
+        ("glPopGroupMarkerEXT", s_glNoop),
+        ("glInsertEventMarkerEXT", s_glNoop),
+        ("glLabelObjectEXT", s_glNoop),
         ("glGenVertexArrays", s_glGenObjects),
         ("glBindVertexArray", s_glNoop),
         ("glDeleteVertexArrays", s_glNoop),
         ("glGenVertexArraysOES", s_glGenObjects),
         ("glBindVertexArrayOES", s_glNoop),
         ("glDeleteVertexArraysOES", s_glNoop),
-        // AudioToolbox / OpenAL
+        ("glGenFramebuffersOES", s_glGenObjects),
+        ("glBindFramebufferOES", s_glNoop),
+        ("glDeleteFramebuffersOES", s_glNoop),
+        ("glFramebufferTexture2DOES", s_glNoop),
+        ("glFramebufferRenderbufferOES", s_glNoop),
+        ("glCheckFramebufferStatusOES", s_glCheckFramebufferStatus),
+        ("glGenRenderbuffersOES", s_glGenObjects),
+        ("glBindRenderbufferOES", s_glNoop),
+        ("glDeleteRenderbuffersOES", s_glNoop),
+        ("glRenderbufferStorageOES", s_glNoop),
+        ("glMatrixMode", s_glNoop),
+        ("glLoadIdentity", s_glNoop),
+        ("glLoadMatrixf", s_glNoop),
+        ("glMultMatrixf", s_glNoop),
+        ("glPushMatrix", s_glNoop),
+        ("glPopMatrix", s_glNoop),
+        ("glOrthof", s_glNoop),
+        ("glFrustumf", s_glNoop),
+        ("glTranslatef", s_glNoop),
+        ("glRotatef", s_glNoop),
+        ("glScalef", s_glNoop),
+        ("glColor4f", s_glNoop),
+        ("glColor4ub", s_glNoop),
+        ("glEnableClientState", s_glNoop),
+        ("glDisableClientState", s_glNoop),
+        ("glVertexPointer", s_glNoop),
+        ("glColorPointer", s_glNoop),
+        ("glTexCoordPointer", s_glNoop),
+        ("glNormalPointer", s_glNoop),
+        ("glClientActiveTexture", s_glNoop),
+        ("glTexEnvi", s_glNoop),
+        ("glTexEnvf", s_glNoop),
+        ("glAlphaFunc", s_glNoop),
+        ("glShadeModel", s_glNoop),
+        // AudioToolbox / AUGraph / AudioUnit / AudioSession / OpenAL
+        ("NewAUGraph", s_NewAUGraph),
+        ("DisposeAUGraph", s_glNoop),
+        ("AUGraphOpen", s_glNoop),
+        ("AUGraphClose", s_glNoop),
+        ("AUGraphAddNode", s_AUGraphAddNode),
+        ("AUGraphRemoveNode", s_glNoop),
+        ("AUGraphNodeInfo", s_AUGraphNodeInfo),
+        ("AUGraphConnectNodeInput", s_glNoop),
+        ("AUGraphDisconnectNodeInput", s_glNoop),
+        ("AUGraphClearConnections", s_glNoop),
+        ("AUGraphInitialize", s_glNoop),
+        ("AUGraphUninitialize", s_glNoop),
+        ("AUGraphStart", s_glNoop),
+        ("AUGraphStop", s_glNoop),
+        ("AUGraphIsRunning", s_glNoop),
+        ("AUGraphIsInitialized", s_glNoop),
+        ("AUGraphIsOpen", s_glNoop),
+        ("AUGraphUpdate", s_glNoop),
+        ("AUGraphSetNodeInputCallback", s_glNoop),
+        ("AUGraphAddRenderNotify", s_glNoop),
+        ("AUGraphRemoveRenderNotify", s_glNoop),
         ("AudioServicesPlaySystemSound", s_glNoop),
+        ("AudioServicesPlayAlertSound", s_glNoop),
+        ("AudioServicesCreateSystemSoundID", s_glNoop),
+        ("AudioServicesDisposeSystemSoundID", s_glNoop),
         ("AudioOutputUnitStart", s_glNoop),
         ("AudioOutputUnitStop", s_glNoop),
         ("AudioUnitInitialize", s_glNoop),
+        ("AudioUnitUninitialize", s_glNoop),
+        ("AudioUnitReset", s_glNoop),
         ("AudioUnitSetProperty", s_glNoop),
+        ("AudioUnitGetProperty", s_glNoop),
+        ("AudioUnitGetPropertyInfo", s_glNoop),
+        ("AudioUnitSetParameter", s_glNoop),
+        ("AudioUnitGetParameter", s_glNoop),
+        ("AudioUnitRender", s_glNoop),
+        ("AudioUnitAddRenderNotify", s_glNoop),
+        ("AudioUnitRemoveRenderNotify", s_glNoop),
         ("AudioComponentFindNext", s_alcOpenDevice),
-        ("AudioComponentInstanceNew", s_glNoop),
+        ("AudioComponentInstanceNew", s_AudioComponentInstanceNew),
+        ("AudioComponentInstanceDispose", s_glNoop),
+        ("AudioSessionInitialize", s_glNoop),
+        ("AudioSessionSetActive", s_glNoop),
+        ("AudioSessionSetActiveWithFlags", s_glNoop),
+        ("AudioSessionSetProperty", s_glNoop),
+        ("AudioSessionGetProperty", s_AudioSessionGetProperty),
+        ("AudioSessionGetPropertySize", s_AudioSessionGetPropertySize),
+        ("AudioSessionAddPropertyListener", s_glNoop),
+        (
+            "AudioSessionRemovePropertyListenerWithUserData",
+            s_glNoop,
+        ),
+        ("AudioFileOpenURL", s_glNoop),
+        ("AudioFileOpenWithCallbacks", s_glNoop),
+        ("AudioFileGetPropertyInfo", s_glNoop),
+        ("AudioFileGetProperty", s_glNoop),
+        ("AudioFileReadBytes", s_glNoop),
+        ("AudioFileReadPacketData", s_glNoop),
+        ("AudioFileClose", s_glNoop),
+        ("ExtAudioFileOpenURL", s_glNoop),
+        ("ExtAudioFileWrapAudioFileID", s_glNoop),
+        ("ExtAudioFileGetProperty", s_glNoop),
+        ("ExtAudioFileSetProperty", s_glNoop),
+        ("ExtAudioFileRead", s_glNoop),
+        ("ExtAudioFileSeek", s_glNoop),
+        ("ExtAudioFileDispose", s_glNoop),
+        ("AudioQueueNewOutput", s_glNoop),
+        ("AudioQueueAllocateBuffer", s_glNoop),
+        ("AudioQueueEnqueueBuffer", s_glNoop),
+        ("AudioQueueStart", s_glNoop),
+        ("AudioQueuePause", s_glNoop),
+        ("AudioQueueStop", s_glNoop),
+        ("AudioQueueFlush", s_glNoop),
+        ("AudioQueueReset", s_glNoop),
+        ("AudioQueueDispose", s_glNoop),
         ("alcOpenDevice", s_alcOpenDevice),
         ("alcCreateContext", s_alcCreateContext),
         ("alcMakeContextCurrent", s_alcMakeContextCurrent),
+        ("alcProcessContext", s_glNoop),
+        ("alcSuspendContext", s_glNoop),
+        ("alcGetCurrentContext", s_alcCreateContext),
+        ("alcGetContextsDevice", s_alcOpenDevice),
         ("alcDestroyContext", s_glNoop),
         ("alcCloseDevice", s_glNoop),
+        ("alcGetError", s_glNoop),
         ("alGenBuffers", s_glGenObjects),
         ("alDeleteBuffers", s_glNoop),
         ("alBufferData", s_glNoop),
@@ -2806,10 +3089,22 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("alDeleteSources", s_glNoop),
         ("alSourcei", s_glNoop),
         ("alSourcef", s_glNoop),
+        ("alSource3f", s_glNoop),
         ("alSourcefv", s_glNoop),
+        ("alGetSourcei", s_alGetSourcei),
+        ("alGetSourcef", s_glNoop),
         ("alSourcePlay", s_glNoop),
         ("alSourceStop", s_glNoop),
         ("alSourcePause", s_glNoop),
+        ("alSourceRewind", s_glNoop),
+        ("alSourceQueueBuffers", s_glNoop),
+        ("alSourceUnqueueBuffers", s_glNoop),
+        ("alListenerf", s_glNoop),
+        ("alListener3f", s_glNoop),
+        ("alListenerfv", s_glNoop),
+        ("alDistanceModel", s_glNoop),
+        ("alDopplerFactor", s_glNoop),
+        ("alSpeedOfSound", s_glNoop),
         ("alGetError", s_glNoop),
     ];
     tables.extend_from_slice(entries);

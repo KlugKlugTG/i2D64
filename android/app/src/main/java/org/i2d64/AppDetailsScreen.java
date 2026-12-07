@@ -3,6 +3,7 @@ package org.i2d64;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Intent;
+import android.graphics.Typeface;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
@@ -14,11 +15,14 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Full-screen sheet displaying Mach-O architecture, linked dylibs,
- * launch pre-flight checks, Launch button, and Delete button.
+ * Full-screen sheet displaying game icon, actions, and the unified
+ * Compatibility card (Engine, Minimum iOS Version, 64-bit/32-bit,
+ * Encrypted/Decrypted, Version, and Bundle ID).
  */
 public final class AppDetailsScreen {
     private AppDetailsScreen() {}
@@ -51,7 +55,7 @@ public final class AppDetailsScreen {
         });
         topBar.addView(closeBtn);
 
-        TextView barTitle = Ui.title(a, "App Inspector", 16f);
+        TextView barTitle = Ui.title(a, "Game Compatibility", 16f);
         barTitle.setPadding(Ui.dp(a, 14), 0, 0, 0);
         topBar.addView(barTitle);
         outer.addView(topBar);
@@ -86,7 +90,7 @@ public final class AppDetailsScreen {
 
         int archBg = entry.hasArm64 ? 0xFF143529 : 0xFF3B1D1D;
         int archFg = entry.hasArm64 ? Ui.SUCCESS : Ui.DANGER;
-        heroText.addView(Ui.badge(a, entry.displayArch(), archBg, archFg));
+        heroText.addView(Ui.badge(a, entry.hasArm64 ? "64-bit" : "32-bit", archBg, archFg));
         heroTop.addView(heroText);
         hero.addView(heroTop);
 
@@ -101,7 +105,7 @@ public final class AppDetailsScreen {
         boolean canRun = entry.hasArm64 && !entry.encrypted;
         String launchLabel = entry.encrypted
                 ? "Encrypted IPA"
-                : (!entry.hasArm64 ? "Play (arm32)" : "Play");
+                : (!entry.hasArm64 ? "Play (32-bit)" : "Play");
         TextView launchBtn = Ui.button(a, launchLabel, canRun, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -143,51 +147,44 @@ public final class AppDetailsScreen {
         hero.addView(btnRow, brlp);
         root.addView(hero);
 
-        // Minimal requirements card
-        root.addView(Ui.sectionHeader(a, "MINIMAL REQUIREMENTS"));
-        final LinearLayout checkCard = Ui.card(a);
-        File srcFile = new File(entry.sourcePath);
-        long sizeMb = srcFile.exists() ? Math.max(1L, srcFile.length() / (1024L * 1024L)) : 1L;
-        addReqRow(a, checkCard, entry.hasArm64,
-                "Target Architecture: " + (entry.hasArm64
-                        ? "64-bit ARM64 (Apple A7+ / ARMv8-A) — Supported"
-                        : "32-bit " + entry.displayArch() + " — Requires 64-bit ARM64 slice"));
-        addReqRow(a, checkCard, !entry.encrypted,
-                "Binary Encryption: " + (entry.encrypted
-                        ? "FairPlay DRM Encrypted (cryptid != 0) — Decrypted IPA required"
-                        : "Decrypted Mach-O (cryptid == 0) — Ready"));
-        addReqRow(a, checkCard, true,
-                "Host Requirement: Android 8.0+ (arm64-v8a) · Direct NCE + HLE");
-        addReqRow(a, checkCard, true,
-                "Graphics Pipeline: Metal / OpenGL ES 3.0 → Vulkan & GLES Bridge");
-        addReqRow(a, checkCard, true,
-                String.format(Locale.US, "Storage & Memory: %d MB package · 512 MB+ RAM", sizeMb));
+        // Parse native inspection metadata
+        Map<String, String> meta = parseReport(NativeBridge.inspectApp(entry.sourcePath));
 
-        String checks = NativeBridge.launchCheck(entry.sourcePath);
-        if (checks != null && !checks.trim().isEmpty()) {
-            for (String line : checks.split("\n")) {
-                if (line.trim().isEmpty()) continue;
-                String[] parts = line.split("\t", 2);
-                String level = parts[0];
-                String msg = parts.length > 1 ? parts[1] : line;
-                boolean ok = "OK".equalsIgnoreCase(level);
-                addReqRow(a, checkCard, ok, msg);
-            }
+        String engine = meta.get("engine");
+        if (engine == null || engine.isEmpty()) {
+            engine = detectFallbackEngine(entry);
         }
-        root.addView(checkCard);
 
-        // Mach-O inspection card
-        root.addView(Ui.sectionHeader(a, "MACH-O BINARY REPORT"));
-        LinearLayout inspectCard = Ui.card(a);
-        String report = NativeBridge.inspectApp(entry.sourcePath);
-        String reportText = (report != null) ? report.trim() : "";
-        if (reportText.isEmpty() || reportText.startsWith("error=")) {
-            reportText = buildFallbackMachOReport(entry, srcFile, reportText);
+        String minIos = meta.get("min_ios");
+        if (minIos == null || minIos.isEmpty() || "unspecified".equalsIgnoreCase(minIos)) {
+            minIos = "iOS 8.0+";
+        } else if (!minIos.toLowerCase(Locale.US).startsWith("ios")) {
+            minIos = "iOS " + minIos;
         }
-        TextView mono = Ui.mono(a, reportText);
-        mono.setTextIsSelectable(true);
-        inspectCard.addView(mono);
-        root.addView(inspectCard);
+
+        String bitness = entry.hasArm64 ? "64-bit (ARM64)" : "32-bit (ARMv7)";
+        String encryption = entry.encrypted ? "Encrypted (FairPlay DRM)" : "Decrypted";
+
+        String version = !entry.version.isEmpty() ? entry.version : meta.get("version");
+        if (version == null || version.isEmpty()) {
+            version = "1.0";
+        }
+
+        String bundleId = !entry.bundleId.isEmpty() ? entry.bundleId : meta.get("bundle_id");
+        if (bundleId == null || bundleId.isEmpty()) {
+            bundleId = entry.executable.isEmpty() ? "unknown" : entry.executable;
+        }
+
+        // Single Compatibility card
+        root.addView(Ui.sectionHeader(a, "COMPATIBILITY"));
+        LinearLayout compatCard = Ui.card(a);
+        addCompatRow(a, compatCard, "Engine", engine, Ui.TEXT_PRIMARY);
+        addCompatRow(a, compatCard, "Minimal iOS Version", minIos, Ui.TEXT_PRIMARY);
+        addCompatRow(a, compatCard, "Architecture", bitness, entry.hasArm64 ? Ui.SUCCESS : Ui.DANGER);
+        addCompatRow(a, compatCard, "Encryption", encryption, !entry.encrypted ? Ui.SUCCESS : Ui.DANGER);
+        addCompatRow(a, compatCard, "Game Version", version, Ui.TEXT_PRIMARY);
+        addCompatRow(a, compatCard, "Bundle ID", bundleId, Ui.TEXT_SECONDARY);
+        root.addView(compatCard);
 
         scroll.addView(root);
         outer.addView(scroll, new LinearLayout.LayoutParams(
@@ -197,32 +194,91 @@ public final class AppDetailsScreen {
         dialog.show();
     }
 
-    private static void addReqRow(Activity a, LinearLayout card, boolean ok, String msg) {
-        TextView tv = Ui.body(a, (ok ? "✓  " : "✕  ") + msg);
-        tv.setTextColor(ok ? Ui.SUCCESS : Ui.DANGER);
-        tv.setPadding(0, Ui.dp(a, 3), 0, Ui.dp(a, 3));
-        card.addView(tv);
+    private static void addCompatRow(Activity a, LinearLayout card, String label, String value, int valueColor) {
+        LinearLayout row = new LinearLayout(a);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dp(a, 7), 0, Ui.dp(a, 7));
+
+        TextView k = Ui.body(a, label);
+        k.setTextColor(Ui.TEXT_SECONDARY);
+        LinearLayout.LayoutParams klp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.44f);
+        row.addView(k, klp);
+
+        TextView v = Ui.body(a, value);
+        v.setTextColor(valueColor);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setGravity(Gravity.END);
+        v.setTextIsSelectable(true);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.56f);
+        row.addView(v, vlp);
+
+        card.addView(row);
     }
 
-    private static String buildFallbackMachOReport(AppEntry entry, File srcFile, String nativeNote) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("title=").append(entry.title).append('\n');
-        sb.append("bundle_id=").append(entry.bundleId.isEmpty() ? "unspecified" : entry.bundleId).append('\n');
-        sb.append("version=").append(entry.version.isEmpty() ? "1.0" : entry.version).append('\n');
-        sb.append("executable=").append(entry.executable.isEmpty() ? entry.title : entry.executable).append('\n');
-        sb.append("arch=").append(entry.displayArch()).append('\n');
-        sb.append("encrypted=").append(entry.encrypted ? "yes" : "no").append('\n');
-        sb.append("swift=").append(entry.isSwift ? "yes" : "no").append('\n');
-        sb.append("source=").append(entry.sourcePath).append('\n');
-        if (srcFile != null && srcFile.exists()) {
-            sb.append("package_bytes=").append(srcFile.length()).append('\n');
+    private static Map<String, String> parseReport(String report) {
+        Map<String, String> map = new HashMap<>();
+        if (report == null) return map;
+        for (String line : report.split("\n")) {
+            int eq = line.indexOf('=');
+            if (eq > 0) {
+                String k = line.substring(0, eq).trim();
+                String v = line.substring(eq + 1).trim();
+                if (!map.containsKey(k)) {
+                    map.put(k, v);
+                }
+            }
         }
-        sb.append("file_type=MH_EXECUTE\n");
-        sb.append("execution_engine=").append(entry.hasArm64 ? "ARM64 NCE + HLE" : "Unsupported 32-bit Mach-O").append('\n');
-        if (nativeNote != null && !nativeNote.isEmpty()) {
-            sb.append(nativeNote).append('\n');
+        return map;
+    }
+
+    private static String detectFallbackEngine(AppEntry entry) {
+        String bid = (entry.bundleId != null ? entry.bundleId : "").toLowerCase(Locale.US);
+        String title = (entry.title != null ? entry.title : "").toLowerCase(Locale.US);
+        String exec = (entry.executable != null ? entry.executable : "").toLowerCase(Locale.US);
+
+        if (bid.startsWith("com.rovio.") || title.contains("angry birds")
+                || title.contains("bad piggies") || exec.equals("absw3") || exec.contains("angrybirds")) {
+            return "Rovio Kaftan / Fusion (Box2D + Lua)";
         }
-        return sb.toString().trim();
+        if (bid.contains("scottgames") || bid.contains("clickteam")
+                || title.contains("five nights") || title.contains("fnaf") || exec.startsWith("fnaf")) {
+            return "Clickteam Fusion 2.5 (iOS Runtime)";
+        }
+        if (bid.contains("robtop") || title.contains("geometry dash")
+                || title.contains("geometryjump") || exec.contains("geometryjump")) {
+            return "Cocos2d-x (C++)";
+        }
+        if (bid.contains("mojang") || bid.contains("minecraft")
+                || title.contains("minecraft") || exec.contains("minecraftpe")) {
+            return "Bedrock Engine (C++)";
+        }
+        if (bid.contains("limasky") || title.contains("doodle jump")) {
+            return "Custom Objective-C / OpenGL ES";
+        }
+        if (bid.contains("halfbrick") || title.contains("jetpack joyride") || title.contains("fruit ninja")) {
+            return "Halfbrick Mortar Engine";
+        }
+        if (bid.contains("supercell") || title.contains("clash of clans")
+                || title.contains("clash royale") || title.contains("brawl stars")) {
+            return "Supercell Titan Engine";
+        }
+        if (bid.contains("popcap") || title.contains("plants vs")) {
+            return "PopCap SexyApp / Lawn Engine";
+        }
+        if (bid.contains("kiloo") || title.contains("subway surfers")
+                || bid.contains("ustwo") || bid.contains("fireproof") || bid.contains("innersloth")) {
+            return "Unity Engine (IL2CPP)";
+        }
+        if (bid.contains("epicgames") || title.contains("infinity blade") || title.contains("fortnite")) {
+            return "Unreal Engine";
+        }
+        if (entry.isSwift) {
+            return "Native iOS (Swift / Metal)";
+        }
+        return "Native iOS (Objective-C / C++)";
     }
 
     private static void deleteRecursive(File f) {

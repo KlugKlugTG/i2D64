@@ -8262,6 +8262,100 @@ pub fn syscall_dispatch(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
+fn s_asl_log(env: &mut Environment, regs: &mut Regs) {
+    // int asl_log(aslclient asl, aslmsg msg, int level, const char *format, ...)
+    let fmt_ptr = regs.arg_int(3);
+    if fmt_ptr >= 0x1000 {
+        let mut va = i2d64_core::abi::VariadicArgs::after_named(regs, 0);
+        let text = format_printf(env, fmt_ptr, &mut va);
+        if !text.trim().is_empty() {
+            i2d64_log::log_info!("[guest asl_log] {}", text.trim_end());
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_asl_noop(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+fn s_os_log_create(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0x6000_9000);
+}
+
+fn s_memset_pattern4(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let pat = regs.arg_int(1);
+    let len = (regs.arg_int(2) as usize).min(64 * 1024 * 1024);
+    if dst >= 0x1000 && pat >= 0x1000 && len > 0 {
+        let p = unsafe { crate::guest_read(pat, 4) };
+        if p.len() == 4 {
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                buf.push(p[i & 3]);
+            }
+            unsafe { crate::guest_write(dst, &buf) };
+        }
+    }
+    regs.set_ret_int(dst);
+}
+
+fn s_memset_pattern8(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let pat = regs.arg_int(1);
+    let len = (regs.arg_int(2) as usize).min(64 * 1024 * 1024);
+    if dst >= 0x1000 && pat >= 0x1000 && len > 0 {
+        let p = unsafe { crate::guest_read(pat, 8) };
+        if p.len() == 8 {
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                buf.push(p[i & 7]);
+            }
+            unsafe { crate::guest_write(dst, &buf) };
+        }
+    }
+    regs.set_ret_int(dst);
+}
+
+fn s_memset_pattern16(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let pat = regs.arg_int(1);
+    let len = (regs.arg_int(2) as usize).min(64 * 1024 * 1024);
+    if dst >= 0x1000 && pat >= 0x1000 && len > 0 {
+        let p = unsafe { crate::guest_read(pat, 16) };
+        if p.len() == 16 {
+            let mut buf = Vec::with_capacity(len);
+            for i in 0..len {
+                buf.push(p[i & 15]);
+            }
+            unsafe { crate::guest_write(dst, &buf) };
+        }
+    }
+    regs.set_ret_int(dst);
+}
+
+fn s_host_page_size(_env: &mut Environment, regs: &mut Regs) {
+    let out = regs.arg_int(1);
+    if out >= 0x1000 {
+        unsafe { crate::guest_write_u64(out, 16384) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_task_info(_env: &mut Environment, regs: &mut Regs) {
+    let out_info = regs.arg_int(2);
+    let io_cnt = regs.arg_int(3);
+    if out_info >= 0x1000 {
+        let words = if io_cnt >= 0x1000 {
+            unsafe { crate::guest_read_u32(io_cnt) as usize }.min(128)
+        } else {
+            16
+        };
+        unsafe { crate::guest_zero(out_info, words * 4) };
+    }
+    regs.set_ret_int(0);
+}
+
 // =====================================================================
 // Registration
 // =====================================================================
@@ -8592,4 +8686,40 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("___stack_chk_fail", s___stack_chk_fail));
     table.push(("__assert_rtn", s___assert_rtn));
     table.push(("___assert_rtn", s___assert_rtn));
+    table.push(("asl_log", s_asl_log));
+    table.push(("asl_vlog", s_asl_noop));
+    table.push(("asl_open", s_os_log_create));
+    table.push(("asl_close", s_asl_noop));
+    table.push(("asl_new", s_os_log_create));
+    table.push(("asl_free", s_asl_noop));
+    table.push(("asl_send", s_asl_noop));
+    table.push(("asl_set", s_asl_noop));
+    table.push(("asl_add_log_file", s_asl_noop));
+    table.push(("asl_remove_log_file", s_asl_noop));
+    table.push(("os_log_create", s_os_log_create));
+    table.push(("os_log_type_enabled", s_asl_noop));
+    table.push(("_os_log_impl", s_asl_noop));
+    table.push(("_os_log_error_impl", s_asl_noop));
+    table.push(("_os_log_fault_impl", s_asl_noop));
+    table.push(("_os_log_debug_impl", s_asl_noop));
+    table.push(("memset_pattern4", s_memset_pattern4));
+    table.push(("memset_pattern8", s_memset_pattern8));
+    table.push(("memset_pattern16", s_memset_pattern16));
+    table.push(("bcopy", s_memmove));
+    table.push(("bcmp", s_memcmp));
+    table.push(("host_page_size", s_host_page_size));
+    table.push(("host_statistics", s_task_info));
+    table.push(("host_statistics64", s_task_info));
+    table.push(("task_info", s_task_info));
+    table.push(("thread_info", s_task_info));
+    table.push(("task_threads", s_asl_noop));
+    table.push(("thread_get_state", s_asl_noop));
+    table.push(("thread_suspend", s_asl_noop));
+    table.push(("thread_resume", s_asl_noop));
+    table.push(("mach_vm_region", s_asl_noop));
+    table.push(("vm_region_64", s_asl_noop));
+    table.push(("vm_read_overwrite", s_asl_noop));
+    table.push(("sigaltstack", s_asl_noop));
+    table.push(("backtrace", s_asl_noop));
+    table.push(("backtrace_symbols", s_asl_noop));
 }

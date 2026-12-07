@@ -145,7 +145,7 @@ pub fn guest_string_checked(env: &Environment, ptr: GuestUSize) -> Option<String
 /// # Safety
 /// `[ptr, ptr+len)` must be valid guest memory.
 pub unsafe fn guest_read(ptr: GuestUSize, len: usize) -> Vec<u8> {
-    if ptr == 0 || len == 0 {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) || len == 0 {
         return Vec::new();
     }
     // SAFETY: forwarded from the caller contract above.
@@ -157,7 +157,7 @@ pub unsafe fn guest_read(ptr: GuestUSize, len: usize) -> Vec<u8> {
 /// # Safety
 /// `[ptr, ptr+bytes.len())` must be writable guest memory.
 pub unsafe fn guest_write(ptr: GuestUSize, bytes: &[u8]) {
-    if ptr == 0 || bytes.is_empty() {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) || bytes.is_empty() {
         return;
     }
     // SAFETY: forwarded from the caller contract above.
@@ -182,6 +182,9 @@ pub unsafe fn guest_write_string(ptr: GuestUSize, text: &str) {
 /// # Safety
 /// `ptr` must point to at least 8 readable guest bytes.
 pub unsafe fn guest_read_u64(ptr: GuestUSize) -> u64 {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        return 0;
+    }
     // SAFETY: forwarded from the caller contract above.
     unsafe { std::ptr::read_unaligned(ptr as *const u64) }
 }
@@ -191,6 +194,9 @@ pub unsafe fn guest_read_u64(ptr: GuestUSize) -> u64 {
 /// # Safety
 /// `ptr` must point to at least 8 writable guest bytes.
 pub unsafe fn guest_write_u64(ptr: GuestUSize, value: u64) {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        return;
+    }
     // SAFETY: forwarded from the caller contract above.
     unsafe { std::ptr::write_unaligned(ptr as *mut u64, value) }
 }
@@ -200,6 +206,9 @@ pub unsafe fn guest_write_u64(ptr: GuestUSize, value: u64) {
 /// # Safety
 /// `ptr` must point to at least 4 readable guest bytes.
 pub unsafe fn guest_read_u32(ptr: GuestUSize) -> u32 {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        return 0;
+    }
     // SAFETY: forwarded from the caller contract above.
     unsafe { std::ptr::read_unaligned(ptr as *const u32) }
 }
@@ -209,6 +218,9 @@ pub unsafe fn guest_read_u32(ptr: GuestUSize) -> u32 {
 /// # Safety
 /// `ptr` must point to at least 4 writable guest bytes.
 pub unsafe fn guest_write_u32(ptr: GuestUSize, value: u32) {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) {
+        return;
+    }
     // SAFETY: forwarded from the caller contract above.
     unsafe { std::ptr::write_unaligned(ptr as *mut u32, value) }
 }
@@ -218,7 +230,7 @@ pub unsafe fn guest_write_u32(ptr: GuestUSize, value: u32) {
 /// # Safety
 /// `[ptr, ptr+len)` must be writable guest memory.
 pub unsafe fn guest_zero(ptr: GuestUSize, len: usize) {
-    if ptr == 0 || len == 0 {
+    if !i2d64_core::mem::is_valid_guest_ptr(ptr) || len == 0 {
         return;
     }
     // SAFETY: forwarded from the caller contract above.

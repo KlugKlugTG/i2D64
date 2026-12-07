@@ -553,6 +553,36 @@ impl FileZipArchive {
             other => Err(ZipError::UnsupportedMethod(other)),
         }
     }
+
+    /// Extract `entry` to `out_path`, streaming stored (`method == 0`) entries in
+    /// 1 MB chunks so multi-gigabyte game assets do not require contiguous RAM.
+    pub fn extract_entry_to_file(
+        &mut self,
+        entry: &ZipEntryInfo,
+        out_path: &Path,
+        max_output: usize,
+    ) -> Result<(), ZipError> {
+        use std::io::Write;
+        if entry.method == 0 {
+            let data_start = self.seek_to_entry_data(entry)?;
+            let avail = self.file_len.saturating_sub(data_start);
+            let mut remaining = entry.compressed_size.min(avail);
+            let mut out = File::create(out_path).map_err(|_| ZipError::Truncated)?;
+            let mut chunk = vec![0u8; 1024 * 1024];
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(chunk.len());
+                self.file
+                    .read_exact(&mut chunk[..to_read])
+                    .map_err(|_| ZipError::Truncated)?;
+                out.write_all(&chunk[..to_read])
+                    .map_err(|_| ZipError::Truncated)?;
+                remaining -= to_read as u64;
+            }
+            return Ok(());
+        }
+        let bytes = self.read_entry_info(entry, max_output)?;
+        std::fs::write(out_path, &bytes).map_err(|_| ZipError::Truncated)
+    }
 }
 
 #[cfg(test)]
