@@ -225,7 +225,7 @@ final class SettingsScreen extends LinearLayout {
 
     private void loadDeviceOptions() {
         devices.clear();
-        String raw = NativeBridge.nativeDeviceModels();
+        String raw = NativeBridge.isLoaded() ? NativeBridge.nativeDeviceModels() : null;
         if (raw != null) {
             for (String line : raw.split("\n")) {
                 if (line.isEmpty()) {
@@ -292,7 +292,7 @@ final class SettingsScreen extends LinearLayout {
                 .putString(KEY_LOG_LEVEL, level)
                 .apply();
 
-        String res = NativeBridge.nativeApplySettings(devId, autoStub, traceHle, level);
+        String res = NativeBridge.isLoaded() ? NativeBridge.nativeApplySettings(devId, autoStub, traceHle, level) : devId;
         statusBanner.setText("Applied: " + (res != null ? res.replace('\t', ' ') : devId));
         Toast.makeText(activity, "Settings applied", Toast.LENGTH_SHORT).show();
     }
@@ -309,6 +309,8 @@ final class SettingsScreen extends LinearLayout {
         boolean autoStub = sp.getBoolean(KEY_AUTO_STUB, true);
         boolean traceHle = sp.getBoolean(KEY_TRACE_HLE, false);
         String level = sp.getString(KEY_LOG_LEVEL, DEFAULT_LOG_LEVEL);
-        NativeBridge.nativeApplySettings(devId, autoStub, traceHle, level);
+        if (NativeBridge.isLoaded()) {
+            NativeBridge.nativeApplySettings(devId, autoStub, traceHle, level);
+        }
     }
 }

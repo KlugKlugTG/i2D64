@@ -45,7 +45,7 @@ final class LogsScreen extends LinearLayout {
 
         TextView clearBtn = Ui.secondaryButton(activity, "CLEAR");
         clearBtn.setOnClickListener(v -> {
-            NativeBridge.nativeClearLogs();
+            if (NativeBridge.isLoaded()) NativeBridge.nativeClearLogs();
             refresh();
         });
         LayoutParams b3 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
@@ -63,7 +63,7 @@ final class LogsScreen extends LinearLayout {
     }
 
     void refresh() {
-        String raw = NativeBridge.nativeGetLogs();
+        String raw = NativeBridge.isLoaded() ? NativeBridge.nativeGetLogs() : ("Native library error: " + NativeBridge.getLoadError());
         logText.setText(raw != null ? raw : "");
     }
 

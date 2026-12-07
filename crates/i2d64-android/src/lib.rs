@@ -605,40 +605,44 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeScanLibrary(
 ) -> jstring {
     ensure_logger();
     let root = from_jstring(&mut env, &root);
-    let (apps, errors) = i2d64_ipa::scan_directory(Path::new(&root));
-    i2d64_log::log_info!(
-        "library scan of {}: {} app(s), {} error(s)",
-        root,
-        apps.len(),
-        errors.len()
-    );
-    let mut out = format!("#errors={}\n", errors.len());
-    let mut cache = icon_cache().lock().unwrap_or_else(|e| e.into_inner());
-    for app in &apps {
-        let key = app.source_path.to_string_lossy().to_string();
-        let (icon_w, icon_h, has_icon) = match &app.icon {
-            Some(img) => {
-                cache.insert(key, encode_icon_b64(img));
-                (img.width, img.height, 1)
-            }
-            None => (0, 0, 0),
-        };
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            sanitize(&app.title),
-            sanitize(&app.bundle_id),
-            sanitize(&app.version),
-            sanitize(&app.executable_name),
-            sanitize(&app.arch_badge),
-            app.encrypted as u8,
-            app.is_swift as u8,
-            has_icon,
-            icon_w,
-            icon_h,
-            sanitize(&app.source_path.to_string_lossy()),
-            sanitize(&app.bundle_rel_path),
-        ));
-    }
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (apps, errors) = i2d64_ipa::scan_directory(Path::new(&root));
+        i2d64_log::log_info!(
+            "library scan of {}: {} app(s), {} error(s)",
+            root,
+            apps.len(),
+            errors.len()
+        );
+        let mut out = format!("#errors={}\n", errors.len());
+        let mut cache = icon_cache().lock().unwrap_or_else(|e| e.into_inner());
+        for app in &apps {
+            let key = app.source_path.to_string_lossy().to_string();
+            let (icon_w, icon_h, has_icon) = match &app.icon {
+                Some(img) => {
+                    cache.insert(key, encode_icon_b64(img));
+                    (img.width, img.height, 1)
+                }
+                None => (0, 0, 0),
+            };
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                sanitize(&app.title),
+                sanitize(&app.bundle_id),
+                sanitize(&app.version),
+                sanitize(&app.executable_name),
+                sanitize(&app.arch_badge),
+                app.encrypted as u8,
+                app.is_swift as u8,
+                has_icon,
+                icon_w,
+                icon_h,
+                sanitize(&app.source_path.to_string_lossy()),
+                sanitize(&app.bundle_rel_path),
+            ));
+        }
+        out
+    }))
+    .unwrap_or_else(|_| "#errors=1\n".to_string());
     to_jstring(&mut env, &out)
 }
 

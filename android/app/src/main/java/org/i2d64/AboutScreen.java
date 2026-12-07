@@ -54,14 +54,12 @@ final class AboutScreen extends LinearLayout {
         subCard.addView(Ui.keyValueRow(activity, "System & Audio",
                 "libSystem.B.dylib (282 C functions), libdispatch (GCD), libsystem_pthread, libc++abi, OpenAL/AudioToolbox"));
         body.addView(subCard);
-
-        refresh();
     }
 
     void refresh() {
         statsCard.removeAllViews();
         Map<String, String> kv = new LinkedHashMap<>();
-        String raw = NativeBridge.nativeCoreInfo();
+        String raw = NativeBridge.isLoaded() ? NativeBridge.nativeCoreInfo() : null;
         if (raw != null) {
             for (String line : raw.split("\n")) {
                 int eq = line.indexOf('=');

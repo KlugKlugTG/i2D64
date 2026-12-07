@@ -45,6 +45,12 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
 
+      - name: Set up Android NDK (r26)
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -55,7 +61,7 @@ jobs:
 
       - name: Build native library (aarch64-linux-android)
         run: |
-          NDK_DIR="${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | head -n 1)}"
+          NDK_DIR="${ANDROID_NDK_HOME:-$(ls -d "$ANDROID_HOME"/ndk/26* "$ANDROID_HOME"/ndk/* 2>/dev/null | head -n 1)}"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
           bash .github/scripts/cargo-annotated.sh cargo build --release --target aarch64-linux-android -p i2d64-android
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
@@ -64,7 +70,8 @@ jobs:
       - name: Build APK
         run: |
           cd android
-          bash ../.github/scripts/cargo-annotated.sh gradle assembleDebug --parallel --build-cache --stacktrace
+          gradle wrapper --gradle-version 8.10.2 --distribution-type bin
+          bash ../.github/scripts/cargo-annotated.sh ./gradlew assembleDebug --parallel --build-cache --stacktrace
 
       - name: Prepare APK
         run: |

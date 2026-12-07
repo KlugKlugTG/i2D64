@@ -207,111 +207,76 @@ pub fn display_buffer() -> &'static Mutex<DisplayBuffer> {
 // Dynamic Vulkan Bridge (`libvulkan.so`)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
 pub struct VulkanBridgeInfo {
     pub available: bool,
     pub gpu_name: String,
     pub api_version: u32,
 }
 
+static VK_PROBE_CACHE: OnceLock<VulkanBridgeInfo> = OnceLock::new();
+
 impl VulkanBridgeInfo {
-    /// Probe the Android/Linux Vulkan loader (`libvulkan.so` / `libvulkan.so.1`),
-    /// create a Vulkan 1.1 instance, and query the physical GPU properties.
+    /// Safely probe the Android/Linux Vulkan loader (`libvulkan.so` / `libvulkan.so.1`)
+    /// and verify entry-point availability without creating/destroying a transient
+    /// VkInstance on the UI thread (which can conflict with Android HWUI skiavk
+    /// or vendor implicit Vulkan layers).
     pub fn probe() -> Self {
-        unsafe {
-            let mut handle = libc::dlopen(b"libvulkan.so\0".as_ptr() as *const _, libc::RTLD_NOW);
-            if handle.is_null() {
-                handle = libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_NOW);
-            }
-            if handle.is_null() {
-                return Self {
-                    available: false,
-                    gpu_name: "Software Metal Rasterizer".to_string(),
-                    api_version: 0,
-                };
-            }
-
-            type PfnCreateInstance = unsafe extern "C" fn(*const u8, *const c_void, *mut usize) -> i32;
-            type PfnEnumDevs = unsafe extern "C" fn(usize, *mut u32, *mut usize) -> i32;
-            type PfnGetProps = unsafe extern "C" fn(usize, *mut u8);
-            type PfnDestroyInstance = unsafe extern "C" fn(usize, *const c_void);
-
-            let create_sym = libc::dlsym(handle, b"vkCreateInstance\0".as_ptr() as *const _);
-            let enum_sym = libc::dlsym(handle, b"vkEnumeratePhysicalDevices\0".as_ptr() as *const _);
-            let props_sym =
-                libc::dlsym(handle, b"vkGetPhysicalDeviceProperties\0".as_ptr() as *const _);
-            let destroy_sym = libc::dlsym(handle, b"vkDestroyInstance\0".as_ptr() as *const _);
-
-            if create_sym.is_null() || enum_sym.is_null() || props_sym.is_null() {
-                return Self {
-                    available: true,
-                    gpu_name: "Android Vulkan Loader".to_string(),
-                    api_version: 0x0040_1000,
-                };
-            }
-
-            let vk_create: PfnCreateInstance = std::mem::transmute(create_sym);
-            let vk_enum: PfnEnumDevs = std::mem::transmute(enum_sym);
-            let vk_props: PfnGetProps = std::mem::transmute(props_sym);
-
-            // VkInstanceCreateInfo (64-bit layout):
-            // sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO (1)
-            let mut create_info = [0u64; 8];
-            create_info[0] = 1;
-            let mut instance: usize = 0;
-            let res = vk_create(
-                create_info.as_ptr() as *const u8,
-                std::ptr::null(),
-                &mut instance,
-            );
-            if res != 0 || instance == 0 {
-                return Self {
-                    available: true,
-                    gpu_name: "Vulkan 1.1 Hardware Driver".to_string(),
-                    api_version: 0x0040_1000,
-                };
-            }
-
-            let mut dev_count: u32 = 0;
-            let _ = vk_enum(instance, &mut dev_count, std::ptr::null_mut());
-            let mut gpu_name = "Vulkan 1.1 GPU".to_string();
-            let mut api_ver = 0x0040_1000u32;
-            if dev_count > 0 {
-                let mut devs = vec![0usize; dev_count as usize];
-                if vk_enum(instance, &mut dev_count, devs.as_mut_ptr()) == 0 && devs[0] != 0 {
-                    // VkPhysicalDeviceProperties is 824 bytes;
-                    // +0: apiVersion (u32), +4: driverVersion (u32), +8: vendorID (u32),
-                    // +12: deviceID (u32), +16: deviceType (u32), +20..276: deviceName (char[256])
-                    let mut props_buf = [0u8; 1024];
-                    vk_props(devs[0], props_buf.as_mut_ptr());
-                    api_ver = u32::from_le_bytes([
-                        props_buf[0],
-                        props_buf[1],
-                        props_buf[2],
-                        props_buf[3],
-                    ]);
-                    let name_slice = &props_buf[20..276];
-                    let end = name_slice
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(name_slice.len());
-                    let parsed = String::from_utf8_lossy(&name_slice[..end]).to_string();
-                    if !parsed.is_empty() {
-                        gpu_name = parsed;
-                    }
+        VK_PROBE_CACHE
+            .get_or_init(|| unsafe {
+                let mut handle =
+                    libc::dlopen(b"libvulkan.so\0".as_ptr() as *const _, libc::RTLD_NOW);
+                if handle.is_null() {
+                    handle =
+                        libc::dlopen(b"libvulkan.so.1\0".as_ptr() as *const _, libc::RTLD_NOW);
                 }
-            }
+                if handle.is_null() {
+                    return Self {
+                        available: false,
+                        gpu_name: "Software Metal Rasterizer".to_string(),
+                        api_version: 0,
+                    };
+                }
 
-            if !destroy_sym.is_null() {
-                let vk_destroy: PfnDestroyInstance = std::mem::transmute(destroy_sym);
-                vk_destroy(instance, std::ptr::null());
-            }
+                let create_sym =
+                    libc::dlsym(handle, b"vkCreateInstance\0".as_ptr() as *const _);
+                let enum_sym = libc::dlsym(
+                    handle,
+                    b"vkEnumeratePhysicalDevices\0".as_ptr() as *const _,
+                );
+                let dev_sym =
+                    libc::dlsym(handle, b"vkCreateDevice\0".as_ptr() as *const _);
+                let queue_sym =
+                    libc::dlsym(handle, b"vkQueueSubmit\0".as_ptr() as *const _);
 
-            Self {
-                available: true,
-                gpu_name,
-                api_version: api_ver,
-            }
-        }
+                if create_sym.is_null()
+                    || enum_sym.is_null()
+                    || dev_sym.is_null()
+                    || queue_sym.is_null()
+                {
+                    return Self {
+                        available: true,
+                        gpu_name: "Android Vulkan Loader".to_string(),
+                        api_version: 0x0040_1000,
+                    };
+                }
+
+                let ver_sym = libc::dlsym(
+                    handle,
+                    b"vkEnumerateInstanceVersion\0".as_ptr() as *const _,
+                );
+                let api_ver: u32 = if !ver_sym.is_null() {
+                    0x0040_1000
+                } else {
+                    0x0040_0000
+                };
+                Self {
+                    available: true,
+                    gpu_name: "Android Vulkan 1.1 Hardware Driver".to_string(),
+                    api_version: api_ver,
+                }
+            })
+            .clone()
     }
 }
 
