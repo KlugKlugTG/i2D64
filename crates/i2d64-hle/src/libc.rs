@@ -8644,7 +8644,7 @@ fn s_socket(env: &mut Environment, regs: &mut Regs) {
         let gfd = state(env).libc.alloc_guest_fd(host_fd);
         regs.set_ret_i64(gfd as i64);
     } else {
-        fail(env, regs, translate_errno(host_errno()));
+        fail(env, regs, host_errno_darwin());
     }
 }
 

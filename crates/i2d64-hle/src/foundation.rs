@@ -1914,7 +1914,9 @@ pub fn s_CFUUIDCreateFromUUIDBytes(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_CFBundleGetIdentifier(env: &mut Environment, regs: &mut Regs) {
-    hm_nsbundle_bundle_id(env, regs, 0, "bundleIdentifier");
+    let id = crate::state(env).foundation.bundle_id.clone();
+    let ns = crate::state(env).objc.alloc_nsstring(&id);
+    regs.set_ret_int(ns);
 }
 
 pub fn s_CFBundleGetInfoDictionary(env: &mut Environment, regs: &mut Regs) {
@@ -1922,33 +1924,32 @@ pub fn s_CFBundleGetInfoDictionary(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_CFBundleGetValueForInfoDictionaryKey(env: &mut Environment, regs: &mut Regs) {
-    regs.x[2] = regs.arg_int(1);
-    hm_nsbundle_obj_for_info_key(env, regs, 0, "objectForInfoDictionaryKey:");
+    let key_cf = regs.arg_int(1);
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_cf)
+        .unwrap_or_default();
+    let val = match key.as_str() {
+        "CFBundleIdentifier" => crate::state(env).foundation.bundle_id.clone(),
+        "CFBundleExecutable" => crate::state(env).foundation.executable_name.clone(),
+        _ => crate::state(env).foundation.bundle_version.clone(),
+    };
+    let ns = crate::state(env).objc.alloc_nsstring(&val);
+    regs.set_ret_int(ns);
 }
 
 pub fn s_CFURLCreateWithFileSystemPath(env: &mut Environment, regs: &mut Regs) {
     let path_cf = regs.arg_int(1);
-    let path = crate::state(env)
-        .objc
-        .get_string(path_cf)
-        .unwrap_or("/")
-        .to_string();
     let u = crate::state(env).objc.alloc_object("NSURL");
     if let Some(o) = crate::state(env).objc.objects.get_mut(&u) {
-        o.string_val = Some(path);
+        o.props.insert("path".to_string(), path_cf);
     }
     regs.set_ret_int(u);
 }
 
 pub fn s_CFURLCopyFileSystemPath(env: &mut Environment, regs: &mut Regs) {
     let u = regs.arg_int(0);
-    let path = crate::state(env)
-        .objc
-        .get_string(u)
-        .unwrap_or("/")
-        .to_string();
-    let s = crate::state(env).objc.alloc_nsstring(&path);
-    regs.set_ret_int(s);
+    hm_nsurl_path(env, regs, u, "path");
 }
 
 pub fn s_CFEqual(env: &mut Environment, regs: &mut Regs) {
@@ -1958,8 +1959,8 @@ pub fn s_CFEqual(env: &mut Environment, regs: &mut Regs) {
         regs.set_ret_int(1);
         return;
     }
-    let sa = crate::state(env).objc.get_string(a).map(|s| s.to_string());
-    let sb = crate::state(env).objc.get_string(b).map(|s| s.to_string());
+    let sa = crate::state(env).objc.read_nsstring(a);
+    let sb = crate::state(env).objc.read_nsstring(b);
     if let (Some(sa), Some(sb)) = (sa, sb) {
         regs.set_ret_int((sa == sb) as u64);
     } else {
@@ -1974,9 +1975,9 @@ pub fn s_CFGetTypeID(_env: &mut Environment, regs: &mut Regs) {
 pub fn s_CFStringCompare(env: &mut Environment, regs: &mut Regs) {
     let a = regs.arg_int(0);
     let b = regs.arg_int(1);
-    let sa = crate::state(env).objc.get_string(a).unwrap_or("");
-    let sb = crate::state(env).objc.get_string(b).unwrap_or("");
-    let ord = match sa.cmp(sb) {
+    let sa = crate::state(env).objc.read_nsstring(a).unwrap_or_default();
+    let sb = crate::state(env).objc.read_nsstring(b).unwrap_or_default();
+    let ord = match sa.cmp(&sb) {
         std::cmp::Ordering::Less => -1i64 as u64,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -1993,9 +1994,8 @@ pub fn s_CFStringGetBytes(env: &mut Environment, regs: &mut Regs) {
     let used_buf_len = regs.arg_int(7);
     let s = crate::state(env)
         .objc
-        .get_string(cf)
-        .unwrap_or("")
-        .to_string();
+        .read_nsstring(cf)
+        .unwrap_or_default();
     let bytes = s.as_bytes();
     let start = range_loc.min(bytes.len());
     let end = start.saturating_add(range_len).min(bytes.len());
