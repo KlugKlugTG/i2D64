@@ -326,14 +326,14 @@ mod tests {
             .dyld
             .lookup("__ZNSt3__16thread20hardware_concurrencyEv")
             .unwrap();
-        let hc = env.dyld.get_fn(hc_idx).unwrap();
+        let hc = env.dyld.entry(hc_idx).unwrap().func;
         let mut regs = Regs::new();
         hc(&mut env, &mut regs);
         assert_eq!(regs.x[0], 4);
 
         // Verify CFUUIDGetUUIDBytes returns non-zero 16-byte UUID in x0, x1
         let uuid_idx = env.dyld.lookup("_CFUUIDGetUUIDBytes").unwrap();
-        let uuid_fn = env.dyld.get_fn(uuid_idx).unwrap();
+        let uuid_fn = env.dyld.entry(uuid_idx).unwrap().func;
         let mut regs = Regs::new();
         uuid_fn(&mut env, &mut regs);
         assert_ne!(regs.x[0], 0);
@@ -341,7 +341,7 @@ mod tests {
 
         // Verify if_nametoindex("en0") returns 1
         let if_idx = env.dyld.lookup("_if_nametoindex").unwrap();
-        let if_fn = env.dyld.get_fn(if_idx).unwrap();
+        let if_fn = env.dyld.entry(if_idx).unwrap().func;
         let en0 = guest_strdup("en0");
         let mut regs = Regs::new();
         regs.x[0] = en0;

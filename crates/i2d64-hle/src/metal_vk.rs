@@ -2757,7 +2757,7 @@ fn hm_uidevice_battery(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSiz
 fn hm_shared_singleton(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     let cls_name = crate::state(env)
         .objc
-        .class_by_ptr
+        .ptr_to_class
         .get(&recv)
         .cloned()
         .unwrap_or_else(|| "NSObject".to_string());
