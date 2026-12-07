@@ -968,7 +968,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Regs, sp), REGS_SP_OFFSET);
         assert_eq!(std::mem::offset_of!(Regs, pc), REGS_PC_OFFSET);
         assert_eq!(std::mem::offset_of!(Regs, guest_lr), REGS_GUEST_LR_OFFSET);
-        assert_eq!(std::mem::size_of::<Regs>(), 400);
+        assert_eq!(std::mem::size_of::<Regs>(), PATCH_ERROR_FLAG_OFFSET);
     }
 
     #[test]
