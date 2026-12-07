@@ -275,6 +275,29 @@ impl LibcState {
 /// paths are relative to the sandbox root, and relative paths join
 /// the guest cwd.
 pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> PathBuf {
+    let gp = Path::new(guest_path);
+    if gp.is_absolute() && gp.starts_with(sandbox) {
+        return gp.to_path_buf();
+    }
+    let stripped = guest_path
+        .strip_prefix("/var/containers/Bundle/Application/App.app/")
+        .or_else(|| guest_path.strip_prefix("/var/mobile/Containers/Bundle/Application/App.app/"))
+        .or_else(|| guest_path.strip_prefix("/private/var/containers/Bundle/Application/App.app/"));
+    if let Some(rel_in_bundle) = stripped {
+        let bundle_root = sandbox.join("Bundle");
+        if let Ok(rd) = std::fs::read_dir(&bundle_root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let cand = p.join(rel_in_bundle);
+                    if cand.exists() {
+                        return cand;
+                    }
+                }
+            }
+        }
+    }
+
     let combined: String = if guest_path.starts_with('/') {
         guest_path.to_string()
     } else if guest_cwd.ends_with('/') {
@@ -293,8 +316,22 @@ pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> 
         }
     }
     let mut out = sandbox.to_path_buf();
-    for part in parts {
+    for part in &parts {
         out.push(part);
+    }
+    if !out.exists() && !guest_path.starts_with('/') {
+        let bundle_root = sandbox.join("Bundle");
+        if let Ok(rd) = std::fs::read_dir(&bundle_root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let cand = p.join(guest_path);
+                    if cand.exists() {
+                        return cand;
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -7859,6 +7896,206 @@ pub fn init(env: &mut Environment) {
             s.libc.argv_ptr = argv_addr;
         }
     }
+
+    // Stack protector canary (`___stack_chk_guard`), multibyte max, and VM page globals.
+    let stack_guard = mkcell(0x000a_0dff_dead_beef);
+    env.register_hle_variable("__stack_chk_guard", stack_guard);
+    env.register_hle_variable("___stack_chk_guard", stack_guard);
+
+    let mb_cur_max = mkcell(4);
+    env.register_hle_variable("__mb_cur_max", mb_cur_max);
+    env.register_hle_variable("___mb_cur_max", mb_cur_max);
+
+    let page_sz = mkcell(0x4000);
+    env.register_hle_variable("vm_page_size", page_sz);
+    env.register_hle_variable("_vm_page_size", page_sz);
+    env.register_hle_variable("vm_kernel_page_size", page_sz);
+    env.register_hle_variable("_vm_kernel_page_size", page_sz);
+
+    let page_mask = mkcell(0x3fff);
+    env.register_hle_variable("vm_page_mask", page_mask);
+    env.register_hle_variable("_vm_page_mask", page_mask);
+
+    let page_shift = mkcell(14);
+    env.register_hle_variable("vm_page_shift", page_shift);
+    env.register_hle_variable("_vm_page_shift", page_shift);
+
+    let mach_self = mkcell(0x103);
+    env.register_hle_variable("mach_task_self_", mach_self);
+    env.register_hle_variable("_mach_task_self_", mach_self);
+
+    let ndr = mkcell(0x0000_0000_0100_0000);
+    env.register_hle_variable("NDR_record", ndr);
+    env.register_hle_variable("_NDR_record", ndr);
+
+    let in6_any = guest_malloc(16).to_bits();
+    let in6_loop = guest_malloc(16).to_bits();
+    if in6_any != 0 && in6_loop != 0 {
+        unsafe {
+            crate::guest_zero(in6_any, 16);
+            crate::guest_zero(in6_loop, 16);
+            *((in6_loop + 15) as *mut u8) = 1;
+        }
+        env.register_hle_variable("in6addr_any", in6_any);
+        env.register_hle_variable("_in6addr_any", in6_any);
+        env.register_hle_variable("in6addr_loopback", in6_loop);
+        env.register_hle_variable("_in6addr_loopback", in6_loop);
+    }
+
+    // Populate 64-bit Darwin `_DefaultRuneLocale` (`<runetype.h>`):
+    // +0..8:    __magic = "RuneMagA"
+    // +8..40:   __encoding = "NONE"
+    // +40..48:  __sgetrune (8-byte ptr)
+    // +48..56:  __sputrune (8-byte ptr)
+    // +56..60:  __invalid_rune (int32)
+    // +60..1084:  __runetype[256] (uint32[256])
+    // +1084..2108: __maplower[256] (int32[256])
+    // +2108..3132: __mapupper[256] (int32[256])
+    let rune_locale = guest_malloc(4096).to_bits();
+    if rune_locale != 0 {
+        unsafe {
+            crate::guest_zero(rune_locale, 4096);
+            guest_write(rune_locale, b"RuneMagA");
+            guest_write(rune_locale + 8, b"NONE\0");
+            for c in 0u32..256 {
+                let flags = darwin_ctype_flags(c as u8);
+                let lower = (c as u8).to_ascii_lowercase() as u32;
+                let upper = (c as u8).to_ascii_uppercase() as u32;
+                crate::guest_write_u32(rune_locale + 60 + (c as GuestUSize) * 4, flags);
+                crate::guest_write_u32(rune_locale + 1084 + (c as GuestUSize) * 4, lower);
+                crate::guest_write_u32(rune_locale + 2108 + (c as GuestUSize) * 4, upper);
+            }
+        }
+        env.register_hle_variable("_DefaultRuneLocale", rune_locale);
+        env.register_hle_variable("__DefaultRuneLocale", rune_locale);
+    }
+}
+
+fn darwin_ctype_flags(b: u8) -> u32 {
+    const CTYPE_A: u32 = 0x0000_0100; // alpha
+    const CTYPE_C: u32 = 0x0000_0200; // control
+    const CTYPE_D: u32 = 0x0000_0400; // digit
+    const CTYPE_G: u32 = 0x0000_0800; // graph
+    const CTYPE_L: u32 = 0x0000_1000; // lower
+    const CTYPE_P: u32 = 0x0000_2000; // punct
+    const CTYPE_S: u32 = 0x0000_4000; // space
+    const CTYPE_U: u32 = 0x0000_8000; // upper
+    const CTYPE_X: u32 = 0x0001_0000; // xdigit
+    const CTYPE_B: u32 = 0x0002_0000; // blank
+    const CTYPE_R: u32 = 0x0004_0000; // print
+    let mut f = 0u32;
+    if b.is_ascii_digit() {
+        f |= (b - b'0') as u32;
+    } else if (b'a'..=b'f').contains(&b) {
+        f |= (10 + (b - b'a')) as u32;
+    } else if (b'A'..=b'F').contains(&b) {
+        f |= (10 + (b - b'A')) as u32;
+    }
+    if b.is_ascii_alphabetic() {
+        f |= CTYPE_A;
+    }
+    if b.is_ascii_control() {
+        f |= CTYPE_C;
+    }
+    if b.is_ascii_digit() {
+        f |= CTYPE_D;
+    }
+    if b.is_ascii_graphic() {
+        f |= CTYPE_G;
+    }
+    if b.is_ascii_lowercase() {
+        f |= CTYPE_L;
+    }
+    if b.is_ascii_punctuation() {
+        f |= CTYPE_P;
+    }
+    if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        f |= CTYPE_S;
+    }
+    if b.is_ascii_uppercase() {
+        f |= CTYPE_U;
+    }
+    if b.is_ascii_hexdigit() {
+        f |= CTYPE_X;
+    }
+    if b == b' ' || b == b'\t' {
+        f |= CTYPE_B;
+    }
+    if b == b' ' || b.is_ascii_graphic() {
+        f |= CTYPE_R;
+    }
+    f
+}
+
+fn s___maskrune(_env: &mut Environment, regs: &mut Regs) {
+    let c = regs.arg_i32(0);
+    let mask = regs.arg_u32(1);
+    let flags = if (0..256).contains(&c) {
+        darwin_ctype_flags(c as u8)
+    } else {
+        0
+    };
+    regs.set_ret_u32(flags & mask);
+}
+
+fn s___istype(_env: &mut Environment, regs: &mut Regs) {
+    let c = regs.arg_i32(0);
+    let mask = regs.arg_u32(1);
+    let flags = if (0..256).contains(&c) {
+        darwin_ctype_flags(c as u8)
+    } else {
+        0
+    };
+    regs.set_ret_u32(((flags & mask) != 0) as u32);
+}
+
+fn s___runetype(_env: &mut Environment, regs: &mut Regs) {
+    let c = regs.arg_i32(0);
+    let flags = if (0..256).contains(&c) {
+        darwin_ctype_flags(c as u8)
+    } else {
+        0
+    };
+    regs.set_ret_u32(flags);
+}
+
+fn s___tolower(_env: &mut Environment, regs: &mut Regs) {
+    let c = regs.arg_i32(0);
+    let out = if (0..256).contains(&c) {
+        (c as u8).to_ascii_lowercase() as i32
+    } else {
+        c
+    };
+    regs.set_ret_i32(out);
+}
+
+fn s___toupper(_env: &mut Environment, regs: &mut Regs) {
+    let c = regs.arg_i32(0);
+    let out = if (0..256).contains(&c) {
+        (c as u8).to_ascii_uppercase() as i32
+    } else {
+        c
+    };
+    regs.set_ret_i32(out);
+}
+
+fn s___mb_cur_max(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_i32(4);
+}
+
+fn s___stack_chk_fail(_env: &mut Environment, regs: &mut Regs) {
+    log_warn!("guest called __stack_chk_fail; continuing");
+    regs.set_ret_int(0);
+}
+
+fn s___assert_rtn(env: &mut Environment, regs: &mut Regs) {
+    let func = unsafe { guest_string(regs.arg_int(0)) }.unwrap_or_default();
+    let file = unsafe { guest_string(regs.arg_int(1)) }.unwrap_or_default();
+    let line = regs.arg_i32(2);
+    let expr = unsafe { guest_string(regs.arg_int(3)) }.unwrap_or_default();
+    let _ = env;
+    log_warn!("guest assertion failed: {expr} in {func} ({file}:{line}); continuing");
+    regs.set_ret_int(0);
 }
 
 // =====================================================================
@@ -8242,4 +8479,23 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("vm_allocate", s_mach_vm_allocate)); // alias
     table.push(("vm_deallocate", s_mach_vm_deallocate)); // alias
     table.push(("vm_protect", s_mach_vm_protect)); // alias
+    table.push(("__maskrune", s___maskrune));
+    table.push(("___maskrune", s___maskrune));
+    table.push(("__istype", s___istype));
+    table.push(("___istype", s___istype));
+    table.push(("__isctype", s___istype));
+    table.push(("___isctype", s___istype));
+    table.push(("__runetype", s___runetype));
+    table.push(("___runetype", s___runetype));
+    table.push(("__tolower", s___tolower));
+    table.push(("___tolower", s___tolower));
+    table.push(("__toupper", s___toupper));
+    table.push(("___toupper", s___toupper));
+    table.push(("__mb_cur_max", s___mb_cur_max));
+    table.push(("___mb_cur_max", s___mb_cur_max));
+    table.push(("___mb_cur_max_l", s___mb_cur_max));
+    table.push(("__stack_chk_fail", s___stack_chk_fail));
+    table.push(("___stack_chk_fail", s___stack_chk_fail));
+    table.push(("__assert_rtn", s___assert_rtn));
+    table.push(("___assert_rtn", s___assert_rtn));
 }

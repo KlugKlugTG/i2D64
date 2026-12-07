@@ -4,13 +4,17 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.util.Base64;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
+import java.util.zip.Inflater;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
@@ -292,7 +296,12 @@ final class AppEntry {
         return "arm64";
     }
 
+    private Bitmap cachedIcon;
+
     Bitmap decodeIcon() {
+        if (cachedIcon != null && !cachedIcon.isRecycled()) {
+            return cachedIcon;
+        }
         if (sourcePath.isEmpty()) {
             return null;
         }
@@ -322,14 +331,175 @@ final class AppEntry {
                                 pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
                                 idx += 4;
                             }
-                            return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+                            cachedIcon = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+                            return cachedIcon;
                         }
                     }
                 }
             }
         } catch (Throwable ignored) {
         }
-        return decodeIconFallback(new File(sourcePath));
+        cachedIcon = decodeIconFallback(new File(sourcePath));
+        return cachedIcon;
+    }
+
+    private static byte[] readStreamBytes(InputStream is, int maxBytes) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) > 0) {
+            if (total + n > maxBytes) {
+                bos.write(buf, 0, maxBytes - total);
+                break;
+            }
+            bos.write(buf, 0, n);
+            total += n;
+        }
+        return bos.toByteArray();
+    }
+
+    private static Bitmap decodeBytesOrCgbi(byte[] data) {
+        if (data == null || data.length < 16) return null;
+        try {
+            Bitmap bm = BitmapFactory.decodeByteArray(data, 0, data.length);
+            if (bm != null && bm.getWidth() > 0 && bm.getHeight() > 0) {
+                return bm;
+            }
+        } catch (Throwable ignored) {
+        }
+        return decodeCgbiPng(data);
+    }
+
+    private static int readBe32(byte[] d, int off) {
+        return ((d[off] & 0xFF) << 24)
+                | ((d[off + 1] & 0xFF) << 16)
+                | ((d[off + 2] & 0xFF) << 8)
+                | (d[off + 3] & 0xFF);
+    }
+
+    private static int paethPredictor(int a, int b, int c) {
+        int p = a + b - c;
+        int pa = Math.abs(p - a);
+        int pb = Math.abs(p - b);
+        int pc = Math.abs(p - c);
+        if (pa <= pb && pa <= pc) return a;
+        if (pb <= pc) return b;
+        return c;
+    }
+
+    /** Pure-Java decoder for Apple CgBI PNGs so fallback icons always work. */
+    private static Bitmap decodeCgbiPng(byte[] data) {
+        try {
+            if (data.length < 32
+                    || (data[0] & 0xFF) != 0x89
+                    || data[1] != 'P' || data[2] != 'N' || data[3] != 'G') {
+                return null;
+            }
+            int pos = 8;
+            boolean isCgbi = false;
+            int width = 0;
+            int height = 0;
+            int bitDepth = 0;
+            int colorType = 0;
+            ByteArrayOutputStream idat = new ByteArrayOutputStream();
+            while (pos + 8 <= data.length) {
+                int len = readBe32(data, pos);
+                if (len < 0 || pos + 12 + len > data.length) break;
+                String type = new String(data, pos + 4, 4, "US-ASCII");
+                int cstart = pos + 8;
+                if ("CgBI".equals(type)) {
+                    isCgbi = true;
+                } else if ("IHDR".equals(type) && len >= 13) {
+                    width = readBe32(data, cstart);
+                    height = readBe32(data, cstart + 4);
+                    bitDepth = data[cstart + 8] & 0xFF;
+                    colorType = data[cstart + 9] & 0xFF;
+                } else if ("IDAT".equals(type)) {
+                    idat.write(data, cstart, len);
+                } else if ("IEND".equals(type)) {
+                    break;
+                }
+                pos += 12 + len;
+            }
+            if (!isCgbi || width <= 0 || height <= 0 || width > 1024 || height > 1024 || bitDepth != 8) {
+                return null;
+            }
+            int bpp = (colorType == 6) ? 4 : (colorType == 2 ? 3 : 0);
+            if (bpp == 0) return null;
+            byte[] compressed = idat.toByteArray();
+            int rowBytes = width * bpp;
+            int expected = (rowBytes + 1) * height;
+            byte[] raw = new byte[expected];
+            Inflater inf = new Inflater(true);
+            inf.setInput(compressed);
+            int got = 0;
+            while (got < expected && !inf.finished() && !inf.needsInput()) {
+                int n = inf.inflate(raw, got, expected - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            inf.end();
+            if (got < expected) return null;
+
+            byte[] unfiltered = new byte[rowBytes * height];
+            for (int y = 0; y < height; y++) {
+                int rstart = y * (rowBytes + 1);
+                int filter = raw[rstart] & 0xFF;
+                int dstart = y * rowBytes;
+                for (int x = 0; x < rowBytes; x++) {
+                    int src = raw[rstart + 1 + x] & 0xFF;
+                    int a = (x >= bpp) ? (unfiltered[dstart + x - bpp] & 0xFF) : 0;
+                    int b = (y > 0) ? (unfiltered[(y - 1) * rowBytes + x] & 0xFF) : 0;
+                    int c = (x >= bpp && y > 0) ? (unfiltered[(y - 1) * rowBytes + x - bpp] & 0xFF) : 0;
+                    int pred = 0;
+                    if (filter == 1) pred = a;
+                    else if (filter == 2) pred = b;
+                    else if (filter == 3) pred = (a + b) >>> 1;
+                    else if (filter == 4) pred = paethPredictor(a, b, c);
+                    unfiltered[dstart + x] = (byte) ((src + pred) & 0xFF);
+                }
+            }
+            int[] pixels = new int[width * height];
+            for (int i = 0; i < width * height; i++) {
+                if (bpp == 4) {
+                    int s = i * 4;
+                    int pb = unfiltered[s] & 0xFF;
+                    int pg = unfiltered[s + 1] & 0xFF;
+                    int pr = unfiltered[s + 2] & 0xFF;
+                    int a = unfiltered[s + 3] & 0xFF;
+                    int r = (a == 0) ? 0 : (a == 255 ? pr : Math.min(255, (pr * 255 + a / 2) / a));
+                    int g = (a == 0) ? 0 : (a == 255 ? pg : Math.min(255, (pg * 255 + a / 2) / a));
+                    int b = (a == 0) ? 0 : (a == 255 ? pb : Math.min(255, (pb * 255 + a / 2) / a));
+                    pixels[i] = (a << 24) | (r << 16) | (g << 8) | b;
+                } else {
+                    int s = i * 3;
+                    int b = unfiltered[s] & 0xFF;
+                    int g = unfiltered[s + 1] & 0xFF;
+                    int r = unfiltered[s + 2] & 0xFF;
+                    pixels[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                }
+            }
+            return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static int scoreIconEntryName(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        String base = lower;
+        int slash = lower.lastIndexOf('/');
+        if (slash >= 0) base = lower.substring(slash + 1);
+        if (base.startsWith("itunesartwork@3x") || base.startsWith("itunesartwork@2x")) return 0;
+        if (base.startsWith("itunesartwork")) return 1;
+        if (base.contains("appicon") && (base.contains("@3x") || base.contains("180") || base.contains("120"))) return 2;
+        if (base.contains("appicon") && (base.contains("@2x") || base.contains("152") || base.contains("76"))) return 3;
+        if (base.contains("appicon")) return 4;
+        if (base.contains("icon") && (base.contains("@3x") || base.contains("@2x") || base.contains("120") || base.contains("114"))) return 5;
+        if (base.contains("icon")) return 6;
+        if (base.contains("logo") || base.contains("artwork")) return 7;
+        return 10;
     }
 
     private static Bitmap decodeIconFallback(File src) {
@@ -340,29 +510,35 @@ final class AppEntry {
             }
             ZipFile zf = new ZipFile(src);
             try {
-                ZipEntry best = null;
+                List<ZipEntry> candidates = new ArrayList<>();
                 Enumeration<? extends ZipEntry> entries = zf.entries();
                 while (entries.hasMoreElements()) {
                     ZipEntry ze = entries.nextElement();
                     if (ze.isDirectory() || ze.getSize() <= 0 || ze.getSize() > 8 * 1024 * 1024) continue;
                     String lower = ze.getName().toLowerCase(Locale.US);
-                    boolean isImg = lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                            || lower.endsWith("itunesartwork") || lower.endsWith("itunesartwork@2x");
+                    String base = lower;
+                    int slash = lower.lastIndexOf('/');
+                    if (slash >= 0) base = lower.substring(slash + 1);
+                    boolean isImg = base.endsWith(".png") || base.endsWith(".jpg") || base.endsWith(".jpeg")
+                            || base.startsWith("itunesartwork");
                     if (!isImg) continue;
-                    if (lower.contains("appicon") || lower.contains("icon") || lower.contains("itunesartwork")) {
-                        best = ze;
-                        if (lower.contains("60x60") || lower.contains("@3x") || lower.contains("@2x")) {
-                            break;
-                        }
-                    } else if (best == null) {
-                        best = ze;
-                    }
+                    candidates.add(ze);
                 }
-                if (best != null) {
-                    InputStream is = zf.getInputStream(best);
+                Collections.sort(candidates, new Comparator<ZipEntry>() {
+                    @Override
+                    public int compare(ZipEntry a, ZipEntry b) {
+                        return Integer.compare(scoreIconEntryName(a.getName()), scoreIconEntryName(b.getName()));
+                    }
+                });
+                int tried = 0;
+                for (ZipEntry ze : candidates) {
+                    if (tried >= 32) break;
+                    tried++;
+                    InputStream is = zf.getInputStream(ze);
                     try {
-                        Bitmap bm = BitmapFactory.decodeStream(is);
-                        if (bm != null && bm.getWidth() > 0 && bm.getHeight() > 0) {
+                        byte[] bytes = readStreamBytes(is, 8 * 1024 * 1024);
+                        Bitmap bm = decodeBytesOrCgbi(bytes);
+                        if (bm != null && bm.getWidth() >= 24 && bm.getHeight() >= 24) {
                             return bm;
                         }
                     } finally {
@@ -385,10 +561,20 @@ final class AppEntry {
         for (File f : files) {
             if (f.isFile()) {
                 String lower = f.getName().toLowerCase(Locale.US);
-                if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+                if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                        || lower.startsWith("itunesartwork")) {
                     if (lower.contains("icon") || lower.contains("artwork")) {
-                        Bitmap bm = BitmapFactory.decodeFile(f.getAbsolutePath());
-                        if (bm != null) return bm;
+                        try {
+                            FileInputStream fis = new FileInputStream(f);
+                            try {
+                                byte[] bytes = readStreamBytes(fis, 8 * 1024 * 1024);
+                                Bitmap bm = decodeBytesOrCgbi(bytes);
+                                if (bm != null) return bm;
+                            } finally {
+                                fis.close();
+                            }
+                        } catch (Throwable ignored) {
+                        }
                     } else if (fallbackImg == null) {
                         fallbackImg = f;
                     }
@@ -396,8 +582,17 @@ final class AppEntry {
             }
         }
         if (fallbackImg != null) {
-            Bitmap bm = BitmapFactory.decodeFile(fallbackImg.getAbsolutePath());
-            if (bm != null) return bm;
+            try {
+                FileInputStream fis = new FileInputStream(fallbackImg);
+                try {
+                    byte[] bytes = readStreamBytes(fis, 8 * 1024 * 1024);
+                    Bitmap bm = decodeBytesOrCgbi(bytes);
+                    if (bm != null) return bm;
+                } finally {
+                    fis.close();
+                }
+            } catch (Throwable ignored) {
+            }
         }
         for (File f : files) {
             if (f.isDirectory()) {

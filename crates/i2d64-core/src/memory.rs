@@ -344,29 +344,94 @@ pub fn guest_aligned_alloc(alignment: GuestUSize, size: GuestUSize) -> MutVoidPt
 }
 
 /// Flush the instruction cache for a range the host just wrote to
-/// (loader copies and the patcher). No-op on non-aarch64 hosts, where
-/// the range is never executed.
+/// (loader copies and the patcher). Implemented directly with ARMv8-A
+/// EL0 cache maintenance instructions (`dc cvau` + `ic ivau`) so the
+/// shared library never depends on an external `__clear_cache` symbol
+/// from `libclang_rt.builtins` (which Bionic `libc.so` does not export).
 pub fn flush_icache(addr: GuestUSize, len: GuestUSize) {
     #[cfg(all(unix, target_arch = "aarch64"))]
     {
-        unsafe extern "C" {
-            fn __clear_cache(start: *mut std::ffi::c_void, end: *mut std::ffi::c_void);
-        }
         if len == 0 {
             return;
         }
-        // SAFETY: __clear_cache takes a valid address range; both
-        // pointers come from a mapped guest region.
+        // SAFETY: `addr..addr+len` is a mapped guest code region in our
+        // address space; `ctr_el0`, `dc cvau`, and `ic ivau` are
+        // unprivileged EL0 instructions mandated by ARMv8-A.
         unsafe {
-            __clear_cache(
-                addr as *mut std::ffi::c_void,
-                (addr + len) as *mut std::ffi::c_void,
-            )
-        };
+            aarch64_clear_cache_range(addr as usize, (addr + len) as usize);
+        }
     }
     #[cfg(not(all(unix, target_arch = "aarch64")))]
     {
         let _ = (addr, len);
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+#[inline]
+unsafe fn aarch64_clear_cache_range(start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    let ctr_el0: u64;
+    // SAFETY: `ctr_el0` is readable from EL0 on Linux/Android/macOS ARM64.
+    unsafe {
+        core::arch::asm!(
+            "mrs {ctr}, ctr_el0",
+            ctr = out(reg) ctr_el0,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    let dminline_shift = ((ctr_el0 >> 16) & 0xf) as usize;
+    let iminline_shift = (ctr_el0 & 0xf) as usize;
+    let dline = (4usize << dminline_shift).clamp(16, 4096);
+    let iline = (4usize << iminline_shift).clamp(16, 4096);
+
+    let mut daddr = start & !(dline - 1);
+    while daddr < end {
+        // SAFETY: `dc cvau` cleans data cache by VA to Point of Unification.
+        unsafe {
+            core::arch::asm!(
+                "dc cvau, {p}",
+                p = in(reg) daddr,
+                options(nostack, preserves_flags),
+            );
+        }
+        daddr = daddr.saturating_add(dline);
+    }
+    unsafe {
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    }
+
+    let mut iaddr = start & !(iline - 1);
+    while iaddr < end {
+        // SAFETY: `ic ivau` invalidates instruction cache by VA to PoU.
+        unsafe {
+            core::arch::asm!(
+                "ic ivau, {p}",
+                p = in(reg) iaddr,
+                options(nostack, preserves_flags),
+            );
+        }
+        iaddr = iaddr.saturating_add(iline);
+    }
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+#[no_mangle]
+pub unsafe extern "C" fn __clear_cache(
+    start: *mut std::ffi::c_void,
+    end: *mut std::ffi::c_void,
+) {
+    unsafe {
+        aarch64_clear_cache_range(start as usize, end as usize);
     }
 }
 
@@ -390,11 +455,17 @@ impl MemoryManager {
     }
 
     pub fn region_containing(&self, addr: GuestUSize) -> Option<&Region> {
-        self.regions.iter().find(|r| r.contains(addr, 1))
+        let untagged = addr & 0x0000_ffff_ffff_ffff;
+        self.regions
+            .iter()
+            .find(|r| r.contains(addr, 1) || r.contains(untagged, 1))
     }
 
     pub fn is_mapped(&self, addr: GuestUSize, len: GuestUSize) -> bool {
-        self.regions.iter().any(|r| r.contains(addr, len))
+        let untagged = addr & 0x0000_ffff_ffff_ffff;
+        self.regions
+            .iter()
+            .any(|r| r.contains(addr, len) || r.contains(untagged, len))
     }
 
     fn record(&mut self, base: GuestUSize, size: GuestUSize, prot: i32, label: &str) {

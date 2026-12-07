@@ -24,6 +24,11 @@ for i, line in enumerate(text):
         for j in range(i + 1, min(len(text), i + 4)):
             ctx.append(text[j])
         items.append(" | ".join(ctx))
+    elif re.search(r"(panicked at|FAILED|test result: FAILED)", line):
+        ctx = [line]
+        for j in range(i + 1, min(len(text), i + 4)):
+            ctx.append(text[j].strip())
+        items.append(" | ".join(ctx))
     elif re.match(r"^(FAILURE|What went wrong|Could not|Execution failed|> Task .*FAILED)", line):
         items.append(line)
 if not items:

@@ -99,14 +99,21 @@ public final class MainActivity extends Activity {
         titleBox.addView(name);
 
         TextView tag = new TextView(this);
-        tag.setText("64-bit iOS Emulator");
+        tag.setText("64-bit iOS Emulator • iPhone 15 Pro (iOS 17.0)");
         tag.setTextColor(Ui.TEXT_SECONDARY);
         tag.setTextSize(11.5f);
         titleBox.addView(tag);
 
         bar.addView(titleBox);
 
-        TextView pill = Ui.badge(this, "ARM64 HLE", 0xFF2E1E0F, Ui.ACCENT);
+        TextView vkPill = Ui.badge(this, "METAL/VK", 0xFF143529, Ui.SUCCESS);
+        LinearLayout.LayoutParams vklp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        vklp.rightMargin = Ui.dp(this, 6);
+        bar.addView(vkPill, vklp);
+
+        TextView pill = Ui.badge(this, "ARM64 NCE", 0xFF2E1E0F, Ui.ACCENT);
         bar.addView(pill);
 
         return bar;

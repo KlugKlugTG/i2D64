@@ -867,9 +867,13 @@ pub fn s_glTexImage2D(env: &mut Environment, regs: &mut Regs) {
     let h = (regs.arg_int(4) as u32).clamp(1, 2048);
     let pixels_ptr = regs.arg_int(8);
     let bound = crate::state(env).graphics.bound_gl_tex;
-    if bound != 0 && pixels_ptr >= 0x10000 {
+    if bound != 0 {
         let len = (w * h * 4) as usize;
-        let rgba = unsafe { crate::guest_read(pixels_ptr, len) };
+        let rgba = if pixels_ptr >= 0x10000 && env.memory.is_mapped(pixels_ptr, len as GuestUSize) {
+            unsafe { crate::guest_read(pixels_ptr, len) }
+        } else {
+            vec![0u8; len]
+        };
         crate::state(env).graphics.gl_textures.insert(
             bound,
             GuestTexture {
@@ -877,6 +881,53 @@ pub fn s_glTexImage2D(env: &mut Environment, regs: &mut Regs) {
                 height: h,
                 pixel_format: 70,
                 rgba,
+            },
+        );
+    }
+}
+
+pub fn s_glTexSubImage2D(env: &mut Environment, regs: &mut Regs) {
+    let xoff = regs.arg_int(2) as u32;
+    let yoff = regs.arg_int(3) as u32;
+    let w = (regs.arg_int(4) as u32).clamp(1, 2048);
+    let h = (regs.arg_int(5) as u32).clamp(1, 2048);
+    let pixels_ptr = regs.arg_int(8);
+    let bound = crate::state(env).graphics.bound_gl_tex;
+    if bound == 0 || pixels_ptr < 0x10000 {
+        return;
+    }
+    let len = (w * h * 4) as usize;
+    if !env.memory.is_mapped(pixels_ptr, len as GuestUSize) {
+        return;
+    }
+    let sub_rgba = unsafe { crate::guest_read(pixels_ptr, len) };
+    let gfx = &mut crate::state(env).graphics;
+    if let Some(tex) = gfx.gl_textures.get_mut(&bound) {
+        for sy in 0..h {
+            let dy = yoff + sy;
+            if dy >= tex.height {
+                break;
+            }
+            for sx in 0..w {
+                let dx = xoff + sx;
+                if dx >= tex.width {
+                    break;
+                }
+                let s = ((sy * w + sx) * 4) as usize;
+                let d = ((dy * tex.width + dx) * 4) as usize;
+                if s + 4 <= sub_rgba.len() && d + 4 <= tex.rgba.len() {
+                    tex.rgba[d..d + 4].copy_from_slice(&sub_rgba[s..s + 4]);
+                }
+            }
+        }
+    } else {
+        gfx.gl_textures.insert(
+            bound,
+            GuestTexture {
+                width: w,
+                height: h,
+                pixel_format: 70,
+                rgba: sub_rgba,
             },
         );
     }
@@ -1226,37 +1277,113 @@ fn hm_uicolor_preset(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
     regs.set_ret_int(c);
 }
 
+fn decode_and_store_texture(env: &mut Environment, img_obj: GuestUSize, bytes: &[u8]) -> bool {
+    if let Ok(decoded) = i2d64_ipa::png::decode(bytes).or_else(|_| {
+        i2d64_ipa::jpeg::decode(bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng)
+    }) {
+        crate::state(env).graphics.textures.insert(
+            img_obj,
+            GuestTexture {
+                width: decoded.width,
+                height: decoded.height,
+                pixel_format: 70,
+                rgba: decoded.rgba,
+            },
+        );
+        return true;
+    }
+    false
+}
+
+fn load_image_into_obj(env: &mut Environment, img_obj: GuestUSize, name: &str) {
+    let bundle = crate::state(env).foundation.bundle_path.clone();
+    let direct_candidates = [
+        name.to_string(),
+        format!("{bundle}/{name}"),
+        format!("{bundle}/{name}.png"),
+        format!("{bundle}/{name}@2x.png"),
+        format!("{bundle}/{name}@3x.png"),
+        format!("{bundle}/{name}.jpg"),
+        format!("{bundle}/{name}.jpeg"),
+    ];
+    for cand in &direct_candidates {
+        if let Ok(bytes) = std::fs::read(cand) {
+            if decode_and_store_texture(env, img_obj, &bytes) {
+                return;
+            }
+        }
+    }
+    let sandbox_root = env.sandbox_root.clone();
+    let resolved = crate::state(env).libc.resolve_path(&sandbox_root, name);
+    if let Ok(bytes) = std::fs::read(&resolved) {
+        if decode_and_store_texture(env, img_obj, &bytes) {
+            return;
+        }
+    }
+}
+
 fn hm_uiimage_named(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let name_ns = regs.x[2];
     let name = crate::state(env)
         .objc
         .read_nsstring(name_ns)
         .unwrap_or_default();
-    let bundle = crate::state(env).foundation.bundle_path.clone();
     let img_obj = crate::state(env).objc.alloc_object("UIImage");
-    for suffix in ["", ".png", "@2x.png", "@3x.png", ".jpg"] {
-        let candidate = format!("{bundle}/{name}{suffix}");
-        if let Ok(bytes) = std::fs::read(&candidate) {
-            if let Ok(decoded) =
-                i2d64_ipa::png::decode(&bytes).or_else(|_| {
-                    i2d64_ipa::jpeg::decode(&bytes)
-                        .map_err(|_| i2d64_ipa::png::PngError::NotPng)
-                })
-            {
-                crate::state(env).graphics.textures.insert(
-                    img_obj,
-                    GuestTexture {
-                        width: decoded.width,
-                        height: decoded.height,
-                        pixel_format: 70,
-                        rgba: decoded.rgba,
-                    },
-                );
-                break;
-            }
-        }
+    load_image_into_obj(env, img_obj, &name);
+    regs.set_ret_int(img_obj);
+}
+
+fn hm_uiimage_init_file(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let name_ns = regs.x[2];
+    let name = crate::state(env)
+        .objc
+        .read_nsstring(name_ns)
+        .unwrap_or_default();
+    let img_obj = if recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("UIImage")
+    };
+    load_image_into_obj(env, img_obj, &name);
+    regs.set_ret_int(img_obj);
+}
+
+fn hm_uiimage_with_data(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let data_obj = regs.x[2];
+    let img_obj = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("UIImage")
+    };
+    let bytes = crate::state(env)
+        .objc
+        .objects
+        .get(&data_obj)
+        .map(|o| o.bytes_val.clone())
+        .unwrap_or_default();
+    if !bytes.is_empty() {
+        decode_and_store_texture(env, img_obj, &bytes);
     }
     regs.set_ret_int(img_obj);
+}
+
+fn hm_uiimage_cgimage(_env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(recv);
+}
+
+fn hm_uiimage_size(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let (w, h) = crate::state(env)
+        .graphics
+        .textures
+        .get(&recv)
+        .map(|t| (t.width as f64, t.height as f64))
+        .unwrap_or((128.0, 128.0));
+    regs.v[0] = [w.to_bits(), 0];
+    regs.v[1] = [h.to_bits(), 0];
+}
+
+fn hm_uiimage_scale(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_f64(1.0);
 }
 
 /// `UIApplicationMain(argc, argv, principalClassName, delegateClassName)`
@@ -1299,6 +1426,25 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
     crate::state(env).graphics.app_delegate = delegate;
     let _ = msg_send_0(env, delegate, "init");
 
+    // Pre-create a default UIWindow in case the app uses a Storyboard/NIB.
+    let default_win = crate::state(env).objc.alloc_object("UIWindow");
+    crate::state(env).graphics.key_window = default_win;
+    let _ = msg_send_1(env, delegate, "setWindow:", default_win);
+
+    // If there is a guest UIViewController subclass (from Storyboard/NIB), instantiate it.
+    let guest_vc_cls = crate::state(env)
+        .objc
+        .classes
+        .values()
+        .find(|c| {
+            c.name != "UIViewController"
+                && c.name != "UINavigationController"
+                && (c.superclass.as_deref() == Some("UIViewController")
+                    || c.superclass.as_deref() == Some("GLKViewController")
+                    || c.instance_methods.contains_key("viewDidLoad"))
+        })
+        .map(|c| c.name.clone());
+
     let opts_dict = crate::state(env).objc.alloc_object("NSMutableDictionary");
     let _ = msg_send_2(
         env,
@@ -1315,6 +1461,15 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         opts_dict,
     );
     let _ = msg_send_1(env, delegate, "applicationDidFinishLaunching:", app);
+
+    if let Some(vc_name) = guest_vc_cls {
+        let vc = crate::state(env).objc.alloc_object(&vc_name);
+        let _ = msg_send_0(env, vc, "init");
+        let _ = msg_send_0(env, vc, "view");
+        let _ = msg_send_1(env, vc, "viewWillAppear:", 0);
+        let _ = msg_send_1(env, vc, "viewDidAppear:", 0);
+    }
+
     let _ = msg_send_1(env, delegate, "applicationDidBecomeActive:", app);
 
     run_interactive_loop(env);
@@ -1384,8 +1539,8 @@ pub fn run_interactive_loop(env: &mut Environment) {
 }
 
 fn deliver_touch(env: &mut Environment, t: TouchInput) {
-    // Check if a UIButton or interactive view was tapped on Ended phase.
-    if t.phase == 2 {
+    // Check if a UIButton or interactive view was tapped on Ended phase (2 or 3).
+    if t.phase == 2 || t.phase == 3 {
         let buttons: Vec<(GuestUSize, GuestUSize, String)> = crate::state(env)
             .graphics
             .views
@@ -1416,7 +1571,7 @@ fn deliver_touch(env: &mut Environment, t: TouchInput) {
     let sel = match t.phase {
         0 => "touchesBegan:withEvent:",
         1 => "touchesMoved:withEvent:",
-        2 => "touchesEnded:withEvent:",
+        2 | 3 => "touchesEnded:withEvent:",
         _ => "touchesCancelled:withEvent:",
     };
     let key_win = crate::state(env).graphics.key_window;
@@ -1539,16 +1694,18 @@ pub fn s_CGBitmapContextCreate(env: &mut Environment, regs: &mut Regs) {
     let data_ptr = regs.arg_int(0);
     let w = regs.arg_int(1).clamp(1, 2048);
     let h = regs.arg_int(2).clamp(1, 2048);
+    let bpr = regs.arg_int(4).max(w * 4);
     let ctx = crate::state(env).objc.alloc_object("CGContext");
     let buf = if data_ptr != 0 {
         data_ptr
     } else {
-        guest_malloc((w * h * 4) as GuestUSize).to_bits()
+        guest_malloc((bpr * h) as GuestUSize).to_bits()
     };
     if let Some(o) = crate::state(env).objc.objects.get_mut(&ctx) {
         o.props.insert("data".to_string(), buf);
         o.props.insert("width".to_string(), w);
         o.props.insert("height".to_string(), h);
+        o.props.insert("bpr".to_string(), bpr);
     }
     regs.set_ret_int(ctx);
 }
@@ -1562,6 +1719,272 @@ pub fn s_CGBitmapContextGetData(env: &mut Environment, regs: &mut Regs) {
         .and_then(|o| o.props.get("data").copied())
         .unwrap_or(0);
     regs.set_ret_int(ptr);
+}
+
+pub fn s_CGBitmapContextGetWidth(env: &mut Environment, regs: &mut Regs) {
+    let ctx = regs.arg_int(0);
+    let w = crate::state(env)
+        .objc
+        .objects
+        .get(&ctx)
+        .and_then(|o| o.props.get("width").copied())
+        .unwrap_or(256);
+    regs.set_ret_int(w);
+}
+
+pub fn s_CGBitmapContextGetHeight(env: &mut Environment, regs: &mut Regs) {
+    let ctx = regs.arg_int(0);
+    let h = crate::state(env)
+        .objc
+        .objects
+        .get(&ctx)
+        .and_then(|o| o.props.get("height").copied())
+        .unwrap_or(256);
+    regs.set_ret_int(h);
+}
+
+pub fn s_CGBitmapContextGetBytesPerRow(env: &mut Environment, regs: &mut Regs) {
+    let ctx = regs.arg_int(0);
+    let bpr = crate::state(env)
+        .objc
+        .objects
+        .get(&ctx)
+        .and_then(|o| o.props.get("bpr").copied())
+        .unwrap_or(1024);
+    regs.set_ret_int(bpr);
+}
+
+pub fn s_CGBitmapContextCreateImage(env: &mut Environment, regs: &mut Regs) {
+    let ctx = regs.arg_int(0);
+    let (data_ptr, w, h) = crate::state(env)
+        .objc
+        .objects
+        .get(&ctx)
+        .map(|o| {
+            (
+                o.props.get("data").copied().unwrap_or(0),
+                o.props.get("width").copied().unwrap_or(256) as u32,
+                o.props.get("height").copied().unwrap_or(256) as u32,
+            )
+        })
+        .unwrap_or((0, 256, 256));
+    let img_obj = crate::state(env).objc.alloc_object("UIImage");
+    let len = (w * h * 4) as usize;
+    let rgba = if data_ptr >= 0x10000 && env.memory.is_mapped(data_ptr, len as GuestUSize) {
+        unsafe { crate::guest_read(data_ptr, len) }
+    } else {
+        vec![0u8; len]
+    };
+    crate::state(env).graphics.textures.insert(
+        img_obj,
+        GuestTexture {
+            width: w,
+            height: h,
+            pixel_format: 70,
+            rgba,
+        },
+    );
+    regs.set_ret_int(img_obj);
+}
+
+pub fn s_CGContextDrawImage(env: &mut Environment, regs: &mut Regs) {
+    // CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image)
+    // x0 = c, d0..d3 = rect (x, y, w, h), x1 = image
+    let ctx = regs.arg_int(0);
+    let image = regs.arg_int(1);
+    let (data_ptr, cw, ch, bpr) = crate::state(env)
+        .objc
+        .objects
+        .get(&ctx)
+        .map(|o| {
+            (
+                o.props.get("data").copied().unwrap_or(0),
+                o.props.get("width").copied().unwrap_or(0) as u32,
+                o.props.get("height").copied().unwrap_or(0) as u32,
+                o.props.get("bpr").copied().unwrap_or(0) as u32,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0));
+    let Some(tex) = crate::state(env).graphics.textures.get(&image).cloned() else {
+        return;
+    };
+    if data_ptr >= 0x10000 && cw > 0 && ch > 0 && tex.width > 0 && tex.height > 0 {
+        let stride = bpr.max(cw * 4) as usize;
+        let total = stride * (ch as usize);
+        if env.memory.is_mapped(data_ptr, total as GuestUSize) {
+            let mut out = vec![0u8; total];
+            for y in 0..ch {
+                let sy = ((y as u64 * tex.height as u64) / ch as u64).min((tex.height - 1) as u64)
+                    as u32;
+                for x in 0..cw {
+                    let sx = ((x as u64 * tex.width as u64) / cw as u64)
+                        .min((tex.width - 1) as u64) as u32;
+                    let s = ((sy * tex.width + sx) * 4) as usize;
+                    let d = (y as usize) * stride + (x as usize) * 4;
+                    if s + 4 <= tex.rgba.len() && d + 4 <= out.len() {
+                        out[d..d + 4].copy_from_slice(&tex.rgba[s..s + 4]);
+                    }
+                }
+            }
+            unsafe { crate::guest_write(data_ptr, &out) };
+        }
+    }
+}
+
+pub fn s_CGImageGetWidth(env: &mut Environment, regs: &mut Regs) {
+    let img = regs.arg_int(0);
+    let w = crate::state(env)
+        .graphics
+        .textures
+        .get(&img)
+        .map(|t| t.width as u64)
+        .unwrap_or(256);
+    regs.set_ret_int(w);
+}
+
+pub fn s_CGImageGetHeight(env: &mut Environment, regs: &mut Regs) {
+    let img = regs.arg_int(0);
+    let h = crate::state(env)
+        .graphics
+        .textures
+        .get(&img)
+        .map(|t| t.height as u64)
+        .unwrap_or(256);
+    regs.set_ret_int(h);
+}
+
+pub fn s_CGImageGetBitsPerComponent(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(8);
+}
+
+pub fn s_CGImageGetBitsPerPixel(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(32);
+}
+
+pub fn s_CGImageGetBytesPerRow(env: &mut Environment, regs: &mut Regs) {
+    let img = regs.arg_int(0);
+    let w = crate::state(env)
+        .graphics
+        .textures
+        .get(&img)
+        .map(|t| t.width as u64)
+        .unwrap_or(256);
+    regs.set_ret_int(w * 4);
+}
+
+pub fn s_CGImageGetAlphaInfo(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(1); // kCGImageAlphaPremultipliedLast
+}
+
+pub fn s_CGImageGetDataProvider(_env: &mut Environment, regs: &mut Regs) {
+    let img = regs.arg_int(0);
+    regs.set_ret_int(img);
+}
+
+pub fn s_CGDataProviderCopyData(env: &mut Environment, regs: &mut Regs) {
+    let img = regs.arg_int(0);
+    let rgba = crate::state(env)
+        .graphics
+        .textures
+        .get(&img)
+        .map(|t| t.rgba.clone())
+        .unwrap_or_else(|| vec![255u8; 64 * 64 * 4]);
+    let data_obj = crate::state(env).objc.alloc_object("NSData");
+    let guest_buf = guest_malloc(rgba.len().max(1) as GuestUSize).to_bits();
+    if guest_buf != 0 && !rgba.is_empty() {
+        unsafe { crate::guest_write(guest_buf, &rgba) };
+    }
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&data_obj) {
+        o.bytes_val = rgba;
+        o.props.insert("bytes_ptr".to_string(), guest_buf);
+    }
+    regs.set_ret_int(data_obj);
+}
+
+pub fn s_CGDataProviderCreateWithFilename(env: &mut Environment, regs: &mut Regs) {
+    let path_ptr = regs.arg_int(0);
+    let path = unsafe { crate::guest_string(path_ptr) }.unwrap_or_default();
+    let img_obj = crate::state(env).objc.alloc_object("UIImage");
+    load_image_into_obj(env, img_obj, &path);
+    regs.set_ret_int(img_obj);
+}
+
+pub fn s_CGDataProviderCreateWithURL(env: &mut Environment, regs: &mut Regs) {
+    let url = regs.arg_int(0);
+    let path = crate::state(env).objc.read_nsstring(url).unwrap_or_default();
+    let img_obj = crate::state(env).objc.alloc_object("UIImage");
+    load_image_into_obj(env, img_obj, &path);
+    regs.set_ret_int(img_obj);
+}
+
+pub fn s_CGDataProviderCreateWithCFData(env: &mut Environment, regs: &mut Regs) {
+    let cfdata = regs.arg_int(0);
+    let bytes = crate::state(env)
+        .objc
+        .objects
+        .get(&cfdata)
+        .map(|o| o.bytes_val.clone())
+        .unwrap_or_default();
+    let img_obj = crate::state(env).objc.alloc_object("UIImage");
+    if !bytes.is_empty() {
+        decode_and_store_texture(env, img_obj, &bytes);
+    }
+    regs.set_ret_int(img_obj);
+}
+
+pub fn s_CGDataProviderCreateWithData(env: &mut Environment, regs: &mut Regs) {
+    let _info = regs.arg_int(0);
+    let ptr = regs.arg_int(1);
+    let size = (regs.arg_int(2) as usize).min(32 * 1024 * 1024);
+    let img_obj = crate::state(env).objc.alloc_object("UIImage");
+    if ptr >= 0x10000 && size > 0 && env.memory.is_mapped(ptr, size as GuestUSize) {
+        let bytes = unsafe { crate::guest_read(ptr, size) };
+        if !decode_and_store_texture(env, img_obj, &bytes) {
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&img_obj) {
+                o.bytes_val = bytes;
+            }
+        }
+    }
+    regs.set_ret_int(img_obj);
+}
+
+pub fn s_CGImageCreateFromProvider(_env: &mut Environment, regs: &mut Regs) {
+    let provider = regs.arg_int(0);
+    regs.set_ret_int(provider);
+}
+
+pub fn s_CGImageSourceCreateImageAtIndex(_env: &mut Environment, regs: &mut Regs) {
+    let src = regs.arg_int(0);
+    regs.set_ret_int(src);
+}
+
+pub fn s_CGImageSourceGetCount(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(1);
+}
+
+pub fn s_UIGraphicsBeginImageContext(env: &mut Environment, regs: &mut Regs) {
+    let w = (f64::from_bits(regs.v[0][0]).max(1.0) as u64).min(2048);
+    let h = (f64::from_bits(regs.v[1][0]).max(1.0) as u64).min(2048);
+    let ctx = crate::state(env).objc.alloc_object("CGContext");
+    let buf = guest_malloc((w * h * 4) as GuestUSize).to_bits();
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&ctx) {
+        o.props.insert("data".to_string(), buf);
+        o.props.insert("width".to_string(), w);
+        o.props.insert("height".to_string(), h);
+        o.props.insert("bpr".to_string(), w * 4);
+    }
+    crate::state(env).graphics.app_delegate = ctx;
+    regs.set_ret_int(ctx);
+}
+
+pub fn s_UIGraphicsGetCurrentContext(env: &mut Environment, regs: &mut Regs) {
+    let ctx = crate::state(env).objc.alloc_object("CGContext");
+    regs.set_ret_int(ctx);
+}
+
+pub fn s_UIGraphicsGetImageFromCurrentImageContext(env: &mut Environment, regs: &mut Regs) {
+    let img = crate::state(env).objc.alloc_object("UIImage");
+    regs.set_ret_int(img);
 }
 
 pub fn s_alcOpenDevice(_env: &mut Environment, regs: &mut Regs) {
@@ -1583,21 +2006,106 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("MTLCopyAllDevices", s_MTLCopyAllDevices),
         // UIKit
         ("UIApplicationMain", s_UIApplicationMain),
+        ("UIGraphicsBeginImageContext", s_UIGraphicsBeginImageContext),
+        (
+            "UIGraphicsBeginImageContextWithOptions",
+            s_UIGraphicsBeginImageContext,
+        ),
+        ("UIGraphicsGetCurrentContext", s_UIGraphicsGetCurrentContext),
+        (
+            "UIGraphicsGetImageFromCurrentImageContext",
+            s_UIGraphicsGetImageFromCurrentImageContext,
+        ),
+        ("UIGraphicsEndImageContext", s_glNoop),
+        ("UIGraphicsPushContext", s_glNoop),
+        ("UIGraphicsPopContext", s_glNoop),
         // QuartzCore
         ("CACurrentMediaTime", s_CACurrentMediaTime),
-        // CoreGraphics
+        // CoreGraphics & ImageIO
         ("CGColorSpaceCreateDeviceRGB", s_CGColorSpaceCreateDeviceRGB),
         ("CGColorSpaceCreateDeviceGray", s_CGColorSpaceCreateDeviceRGB),
+        ("CGColorSpaceCreateWithName", s_CGColorSpaceCreateDeviceRGB),
         ("CGColorSpaceRelease", crate::foundation::s_CFRelease),
+        ("CGColorSpaceRetain", crate::foundation::s_CFRetain),
         ("CGBitmapContextCreate", s_CGBitmapContextCreate),
+        ("CGBitmapContextCreateImage", s_CGBitmapContextCreateImage),
         ("CGBitmapContextGetData", s_CGBitmapContextGetData),
+        ("CGBitmapContextGetWidth", s_CGBitmapContextGetWidth),
+        ("CGBitmapContextGetHeight", s_CGBitmapContextGetHeight),
+        (
+            "CGBitmapContextGetBytesPerRow",
+            s_CGBitmapContextGetBytesPerRow,
+        ),
+        (
+            "CGBitmapContextGetBitsPerComponent",
+            s_CGImageGetBitsPerComponent,
+        ),
+        ("CGBitmapContextGetBitsPerPixel", s_CGImageGetBitsPerPixel),
         ("CGContextRelease", crate::foundation::s_CFRelease),
+        ("CGContextRetain", crate::foundation::s_CFRetain),
         ("CGContextFillRect", s_glNoop),
         ("CGContextClearRect", s_glNoop),
-        ("CGContextDrawImage", s_glNoop),
+        ("CGContextDrawImage", s_CGContextDrawImage),
         ("CGContextSaveGState", s_glNoop),
         ("CGContextRestoreGState", s_glNoop),
+        ("CGContextTranslateCTM", s_glNoop),
+        ("CGContextScaleCTM", s_glNoop),
+        ("CGContextRotateCTM", s_glNoop),
+        ("CGContextConcatCTM", s_glNoop),
+        ("CGContextSetBlendMode", s_glNoop),
+        ("CGContextSetAlpha", s_glNoop),
+        ("CGContextSetRGBFillColor", s_glNoop),
+        ("CGContextSetRGBStrokeColor", s_glNoop),
+        ("CGContextSetFillColorWithColor", s_glNoop),
+        ("CGContextSetStrokeColorWithColor", s_glNoop),
+        ("CGContextSetInterpolationQuality", s_glNoop),
+        ("CGImageGetWidth", s_CGImageGetWidth),
+        ("CGImageGetHeight", s_CGImageGetHeight),
+        ("CGImageGetBitsPerComponent", s_CGImageGetBitsPerComponent),
+        ("CGImageGetBitsPerPixel", s_CGImageGetBitsPerPixel),
+        ("CGImageGetBytesPerRow", s_CGImageGetBytesPerRow),
+        ("CGImageGetAlphaInfo", s_CGImageGetAlphaInfo),
+        ("CGImageGetBitmapInfo", s_CGImageGetAlphaInfo),
+        ("CGImageGetColorSpace", s_CGColorSpaceCreateDeviceRGB),
+        ("CGImageGetDataProvider", s_CGImageGetDataProvider),
+        ("CGImageCreateCopy", s_CGImageCreateFromProvider),
+        ("CGImageCreateWithImageInRect", s_CGImageCreateFromProvider),
+        (
+            "CGImageCreateWithPNGDataProvider",
+            s_CGImageCreateFromProvider,
+        ),
+        (
+            "CGImageCreateWithJPEGDataProvider",
+            s_CGImageCreateFromProvider,
+        ),
         ("CGImageRelease", crate::foundation::s_CFRelease),
+        ("CGImageRetain", crate::foundation::s_CFRetain),
+        ("CGDataProviderCopyData", s_CGDataProviderCopyData),
+        (
+            "CGDataProviderCreateWithFilename",
+            s_CGDataProviderCreateWithFilename,
+        ),
+        ("CGDataProviderCreateWithURL", s_CGDataProviderCreateWithURL),
+        (
+            "CGDataProviderCreateWithCFData",
+            s_CGDataProviderCreateWithCFData,
+        ),
+        (
+            "CGDataProviderCreateWithData",
+            s_CGDataProviderCreateWithData,
+        ),
+        ("CGDataProviderRelease", crate::foundation::s_CFRelease),
+        ("CGDataProviderRetain", crate::foundation::s_CFRetain),
+        (
+            "CGImageSourceCreateWithData",
+            s_CGDataProviderCreateWithCFData,
+        ),
+        ("CGImageSourceCreateWithURL", s_CGDataProviderCreateWithURL),
+        (
+            "CGImageSourceCreateImageAtIndex",
+            s_CGImageSourceCreateImageAtIndex,
+        ),
+        ("CGImageSourceGetCount", s_CGImageSourceGetCount),
         // OpenGL ES 2.0 / 3.0
         ("glClearColor", s_glClearColor),
         ("glClear", s_glClear),
@@ -1618,7 +2126,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("glBindTexture", s_glBindTexture),
         ("glActiveTexture", s_glNoop),
         ("glTexImage2D", s_glTexImage2D),
-        ("glTexSubImage2D", s_glNoop),
+        ("glTexSubImage2D", s_glTexSubImage2D),
         ("glTexParameteri", s_glNoop),
         ("glTexParameterf", s_glNoop),
         ("glGenerateMipmap", s_glNoop),
@@ -2156,6 +2664,36 @@ pub fn init(env: &mut Environment) {
         "UIImage",
         "imageWithContentsOfFile:",
         MethodImp::Host(hm_uiimage_named),
+    );
+    objc.add_instance_method(
+        "UIImage",
+        "initWithContentsOfFile:",
+        MethodImp::Host(hm_uiimage_init_file),
+    );
+    objc.add_class_method(
+        "UIImage",
+        "imageWithData:",
+        MethodImp::Host(hm_uiimage_with_data),
+    );
+    objc.add_instance_method(
+        "UIImage",
+        "initWithData:",
+        MethodImp::Host(hm_uiimage_with_data),
+    );
+    objc.add_instance_method(
+        "UIImage",
+        "CGImage",
+        MethodImp::Host(hm_uiimage_cgimage),
+    );
+    objc.add_instance_method(
+        "UIImage",
+        "size",
+        MethodImp::Host(hm_uiimage_size),
+    );
+    objc.add_instance_method(
+        "UIImage",
+        "scale",
+        MethodImp::Host(hm_uiimage_scale),
     );
 
     let mtl_dev = crate::state(env).objc.alloc_object("MTLDevice");

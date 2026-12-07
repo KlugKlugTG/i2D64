@@ -132,13 +132,19 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
 
     loop {
         if pos + 8 > data.len() {
+            if ihdr.is_some() && !idat.is_empty() {
+                break;
+            }
             return Err(PngError::Truncated);
         }
         let len = be32(data, pos)? as usize;
         let ctype = &data[pos + 4..pos + 8];
         let chunk_data_start = pos + 8;
-        let chunk_data_end = chunk_data_start + len;
+        let chunk_data_end = chunk_data_start.saturating_add(len);
         if chunk_data_end + 4 > data.len() {
+            if ihdr.is_some() && !idat.is_empty() {
+                break;
+            }
             return Err(PngError::Truncated);
         }
         let chunk = &data[chunk_data_start..chunk_data_end];
@@ -153,9 +159,6 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                 ihdr = Some((w, h, chunk[8], chunk[9], chunk[12]));
             }
             b"PLTE" => {
-                if len % 3 != 0 {
-                    return Err(PngError::BadChunk("PLTE length not multiple of 3".into()));
-                }
                 palette = chunk
                     .chunks_exact(3)
                     .map(|c| [c[0], c[1], c[2]])
@@ -178,8 +181,8 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
     if width == 0 || height == 0 {
         return Err(PngError::BadChunk("zero dimension".to_string()));
     }
-    if interlace != 0 {
-        return Err(PngError::Unsupported("interlaced PNG"));
+    if interlace > 1 {
+        return Err(PngError::Unsupported("unknown interlace method"));
     }
     let channels: usize = match color_type {
         0 => 1,
@@ -193,14 +196,11 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
             )))
         }
     };
-    if bit_depth != 8 && bit_depth != 16 {
-        return Err(PngError::Unsupported("bit depth other than 8/16"));
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+        return Err(PngError::Unsupported("unsupported bit depth"));
     }
-    let bytes_per_pixel = if bit_depth == 16 {
-        channels * 2
-    } else {
-        channels
-    };
+    let bits_per_pixel = channels * (bit_depth as usize);
+    let filter_bpp = bits_per_pixel.div_ceil(8).max(1);
     // Sanity cap: refuse absurd dimensions before allocating.
     let pixel_count = (width as usize)
         .checked_mul(height as usize)
@@ -209,10 +209,10 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
         return Err(PngError::Unsupported("image too large"));
     }
 
-    let row_bytes = width as usize * bytes_per_pixel;
+    let row_bytes = (width as usize * bits_per_pixel).div_ceil(8);
     let filtered_len = (row_bytes + 1) * height as usize;
     let raw_row_len = row_bytes * height as usize;
-    let max_decompress = filtered_len + 64;
+    let max_decompress = (filtered_len + 4096).max(65536);
     let raw = if is_cgbi {
         inflate(&idat, max_decompress)
             .or_else(|_| zlib_decompress(&idat, max_decompress))
@@ -223,29 +223,83 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
             .map_err(|e| PngError::Inflate(e.to_string()))?
     };
 
-    // Real Xcode CgBI PNGs have a 1-byte filter prefix per row
-    // (filtered_len bytes); synthetic raw-row CgBI fixtures have
-    // raw_row_len bytes without filter bytes. Support both.
-    let mut unfiltered = vec![0u8; raw_row_len];
-    if raw.len() >= filtered_len {
+    let mut unfiltered = vec![0u8; (width as usize) * (height as usize) * filter_bpp];
+    if interlace == 1 {
+        // Adam7 7-pass deinterlacing into unpacked pixel-stride buffer.
+        const X0: [usize; 7] = [0, 4, 0, 2, 0, 1, 0];
+        const Y0: [usize; 7] = [0, 0, 4, 0, 2, 0, 1];
+        const DX: [usize; 7] = [8, 8, 4, 4, 2, 2, 1];
+        const DY: [usize; 7] = [8, 8, 8, 4, 4, 2, 2];
+        let mut rpos = 0usize;
+        for pass in 0..7 {
+            if X0[pass] >= width as usize || Y0[pass] >= height as usize {
+                continue;
+            }
+            let pw = (width as usize - X0[pass] + DX[pass] - 1) / DX[pass];
+            let ph = (height as usize - Y0[pass] + DY[pass] - 1) / DY[pass];
+            let prow_bytes = (pw * bits_per_pixel).div_ceil(8);
+            let mut prev_row = vec![0u8; prow_bytes];
+            let mut cur_row = vec![0u8; prow_bytes];
+            for py in 0..ph {
+                if rpos + 1 + prow_bytes > raw.len() {
+                    break;
+                }
+                let filter = raw[rpos];
+                let src = &raw[rpos + 1..rpos + 1 + prow_bytes];
+                rpos += 1 + prow_bytes;
+                for x in 0..prow_bytes {
+                    let a = if x >= filter_bpp { cur_row[x - filter_bpp] } else { 0 };
+                    let b = prev_row[x];
+                    let c = if x >= filter_bpp { prev_row[x - filter_bpp] } else { 0 };
+                    let pred = match filter {
+                        0 => 0,
+                        1 => a,
+                        2 => b,
+                        3 => ((a as u16 + b as u16) / 2) as u8,
+                        4 => paeth(a as i32, b as i32, c as i32),
+                        _ => 0,
+                    };
+                    cur_row[x] = src[x].wrapping_add(pred);
+                }
+                let y = Y0[pass] + py * DY[pass];
+                for px in 0..pw {
+                    let x = X0[pass] + px * DX[pass];
+                    let dst_pix = (y * width as usize + x) * filter_bpp;
+                    if bit_depth >= 8 {
+                        let s = px * filter_bpp;
+                        unfiltered[dst_pix..dst_pix + filter_bpp]
+                            .copy_from_slice(&cur_row[s..s + filter_bpp]);
+                    } else {
+                        let bit_off = px * (bit_depth as usize);
+                        let byte = cur_row[bit_off / 8];
+                        let shift = 8 - (bit_depth as usize) - (bit_off % 8);
+                        let mask = (1u8 << bit_depth) - 1;
+                        unfiltered[dst_pix] = (byte >> shift) & mask;
+                    }
+                }
+                prev_row.copy_from_slice(&cur_row);
+            }
+        }
+    } else if raw.len() >= filtered_len {
+        let mut unpacked_rows = vec![0u8; raw_row_len];
         for y in 0..height as usize {
             let row_start = y * (row_bytes + 1);
             let filter = raw[row_start];
             let src = &raw[row_start + 1..row_start + 1 + row_bytes];
             let dst_start = y * row_bytes;
             for x in 0..row_bytes {
-                let a = if x >= bytes_per_pixel {
-                    unfiltered[dst_start + x - bytes_per_pixel]
+                let a = if x >= filter_bpp {
+                    unpacked_rows[dst_start + x - filter_bpp]
                 } else {
                     0
                 };
                 let b = if y > 0 {
-                    unfiltered[(y - 1) * row_bytes + x]
+                    unpacked_rows[(y - 1) * row_bytes + x]
                 } else {
                     0
                 };
-                let c = if x >= bytes_per_pixel && y > 0 {
-                    unfiltered[(y - 1) * row_bytes + x - bytes_per_pixel]
+                let c = if x >= filter_bpp && y > 0 {
+                    unpacked_rows[(y - 1) * row_bytes + x - filter_bpp]
                 } else {
                     0
                 };
@@ -261,11 +315,38 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                         )))
                     }
                 };
-                unfiltered[dst_start + x] = src[x].wrapping_add(predictor);
+                unpacked_rows[dst_start + x] = src[x].wrapping_add(predictor);
+            }
+        }
+        if bit_depth >= 8 {
+            unfiltered = unpacked_rows;
+        } else {
+            let mask = (1u8 << bit_depth) - 1;
+            for y in 0..height as usize {
+                let rstart = y * row_bytes;
+                for x in 0..width as usize {
+                    let bit_off = x * (bit_depth as usize);
+                    let byte = unpacked_rows[rstart + bit_off / 8];
+                    let shift = 8 - (bit_depth as usize) - (bit_off % 8);
+                    unfiltered[y * width as usize + x] = (byte >> shift) & mask;
+                }
             }
         }
     } else if is_cgbi && raw.len() >= raw_row_len {
-        unfiltered.copy_from_slice(&raw[..raw_row_len]);
+        if bit_depth >= 8 {
+            unfiltered.copy_from_slice(&raw[..raw_row_len]);
+        } else {
+            let mask = (1u8 << bit_depth) - 1;
+            for y in 0..height as usize {
+                let rstart = y * row_bytes;
+                for x in 0..width as usize {
+                    let bit_off = x * (bit_depth as usize);
+                    let byte = raw[rstart + bit_off / 8];
+                    let shift = 8 - (bit_depth as usize) - (bit_off % 8);
+                    unfiltered[y * width as usize + x] = (byte >> shift) & mask;
+                }
+            }
+        }
     } else {
         return Err(PngError::Truncated);
     }
@@ -313,7 +394,13 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
             let s = i * channels;
             match color_type {
                 0 => {
-                    let g = unfiltered[s];
+                    let raw_g = unfiltered[s];
+                    let g = match bit_depth {
+                        1 => if raw_g != 0 { 255 } else { 0 },
+                        2 => raw_g * 85,
+                        4 => raw_g * 17,
+                        _ => raw_g,
+                    };
                     [g, g, g, 255]
                 }
                 2 => [unfiltered[s], unfiltered[s + 1], unfiltered[s + 2], 255],
@@ -435,10 +522,13 @@ mod tests {
         assert_eq!((image.width, image.height), (4, 2));
         // Opaque red stored premultiplied -> straight red.
         assert_eq!(image.pixel(0, 0), [255, 0, 0, 255]);
-        // Half-transparent green: premultiplied 64 -> ~128.
+        // Half-transparent green: premultiplied 128 -> 255.
         let p = image.pixel(1, 0);
-        assert_eq!(p[3], 128);
-        assert!((p[1] as i32 - 128).abs() <= 2, "green channel {p:?}");
+        assert_eq!(p, [0, 255, 0, 128]);
+        // Half-transparent grey at (3, 1): premultiplied 64 -> ~128.
+        let p31 = image.pixel(3, 1);
+        assert_eq!(p31[3], 128);
+        assert!((p31[1] as i32 - 128).abs() <= 2, "channel {p31:?}");
         // Fully transparent white -> alpha 0 (channels zeroed).
         assert_eq!(image.pixel(3, 0), [0, 0, 0, 0]);
         // (200,100,50,200) premultiplied in fixture.

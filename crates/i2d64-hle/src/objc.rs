@@ -85,10 +85,16 @@ pub struct ObjCState {
     pub objects: HashMap<GuestUSize, ObjCHeapObject>,
     /// CFConstantString addresses initialized in guest images.
     pub cf_constant_strings: HashMap<GuestUSize, String>,
+    /// Classes whose `+initialize` method has already been checked/invoked.
+    pub initialized_classes: std::collections::HashSet<String>,
+    /// Classes from `__objc_nlclslist` whose `+load` should run before `__mod_init_func`.
+    pub pending_load_classes: Vec<String>,
 }
 
 impl ObjCState {
     pub fn new() -> Self {
+        let mut initialized_classes = std::collections::HashSet::new();
+        initialized_classes.insert("NSObject".to_string());
         Self {
             sel_to_addr: HashMap::new(),
             addr_to_sel: HashMap::new(),
@@ -96,6 +102,8 @@ impl ObjCState {
             ptr_to_class: HashMap::new(),
             objects: HashMap::new(),
             cf_constant_strings: HashMap::new(),
+            initialized_classes,
+            pending_load_classes: Vec::new(),
         }
     }
 
@@ -339,6 +347,76 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
             .insert(format!("_OBJC_METACLASS_$_{cls_name}"), meta_ptr);
         return Some(meta_ptr);
     }
+    // Objective-C non-fragile ivar offset slot (`_OBJC_IVAR_$_ClassName.ivarName`).
+    if clean.starts_with("OBJC_IVAR_$_") {
+        let slot = guest_malloc(8).to_bits();
+        unsafe { crate::guest_write_u32(slot, 32) };
+        env.hle_variables.insert(symbol.to_string(), slot);
+        env.hle_variables.insert(format!("_{clean}"), slot);
+        return Some(slot);
+    }
+    // Itanium C++ ABI vtables (`__ZTV*` / `_ZTV*`).
+    // Guest code adds `+16` to point past `[offset_to_top, rtti_ptr]` and then
+    // indexes 64-bit function pointers `vptr[0..N]` for virtual calls.
+    if clean.starts_with("_ZTV") || symbol.starts_with("__ZTV") {
+        let vtable = guest_malloc(64 * 8).to_bits();
+        let noop_fn = env
+            .host_stub_for_symbol("__cxa_pure_virtual")
+            .or_else(|| env.host_stub_for_symbol("free"))
+            .unwrap_or(0);
+        let rtti_dummy = guest_malloc(32).to_bits();
+        let type_name = guest_strdup(clean);
+        unsafe {
+            guest_write_u64(rtti_dummy, vtable + 16);
+            guest_write_u64(rtti_dummy + 8, type_name);
+            guest_write_u64(vtable, 0);
+            guest_write_u64(vtable + 8, rtti_dummy);
+            for idx in 2..64 {
+                guest_write_u64(vtable + (idx as GuestUSize) * 8, noop_fn);
+            }
+        }
+        env.hle_variables.insert(symbol.to_string(), vtable);
+        env.hle_variables.insert(format!("_{clean}"), vtable);
+        return Some(vtable);
+    }
+    // Itanium C++ ABI RTTI type_info descriptors (`__ZTI*`, `__ZTS*`, `__ZTT*`).
+    if clean.starts_with("_ZTI") || clean.starts_with("_ZTS") || clean.starts_with("_ZTT") {
+        let ti = guest_malloc(64).to_bits();
+        let vtable = resolve_dynamic_hle_variable(env, "__ZTVN10__cxxabiv117__class_type_infoE")
+            .unwrap_or(0);
+        let name_cstr = guest_strdup(clean);
+        unsafe {
+            crate::guest_zero(ti, 64);
+            guest_write_u64(ti, if vtable != 0 { vtable + 16 } else { 0 });
+            guest_write_u64(ti + 8, name_cstr);
+        }
+        env.hle_variables.insert(symbol.to_string(), ti);
+        env.hle_variables.insert(format!("_{clean}"), ti);
+        return Some(ti);
+    }
+    // C++ standard library global objects (`std::cout`, `std::cerr`, `std::cin`, `std::clog`, `locale::id`).
+    if clean.starts_with("_ZNSt3__14coutE")
+        || clean.starts_with("_ZNSt3__14cerrE")
+        || clean.starts_with("_ZNSt3__13cinE")
+        || clean.starts_with("_ZNSt3__14clogE")
+        || clean.starts_with("_ZNSt3__15wcoutE")
+        || clean.starts_with("_ZNSt3__15wcerrE")
+        || clean.ends_with("2idE")
+        || clean.starts_with("_swift_FORCE_LOAD_$_")
+    {
+        let obj = guest_malloc(256).to_bits();
+        let vtable = resolve_dynamic_hle_variable(env, "__ZTVN10__cxxabiv117__class_type_infoE")
+            .unwrap_or(0);
+        unsafe {
+            crate::guest_zero(obj, 256);
+            if vtable != 0 && !clean.ends_with("2idE") {
+                guest_write_u64(obj, vtable + 16);
+            }
+        }
+        env.hle_variables.insert(symbol.to_string(), obj);
+        env.hle_variables.insert(format!("_{clean}"), obj);
+        return Some(obj);
+    }
     // Global NSString / CFStringRef constant symbols (e.g. _NSDefaultRunLoopMode,
     // _UIApplicationDidBecomeActiveNotification, _AVAudioSessionCategoryPlayback, _kCF*).
     let is_const_key = clean.starts_with("NS")
@@ -418,7 +496,7 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
         }
     }
 
-    // 2. Parse __objc_classlist: register guest classes and their method lists.
+    // 2. Parse __objc_classlist & __objc_nlclslist: register guest classes and their method lists.
     for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
         if let Some(sec) = macho_clone.section(seg_name, "__objc_classlist") {
             let base = sec.addr.wrapping_add(slide as u64);
@@ -434,11 +512,7 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
                 }
             }
         }
-    }
-
-    // 3. Populate __objc_classrefs for any guest classes not yet registered.
-    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
-        if let Some(sec) = macho_clone.section(seg_name, "__objc_classrefs") {
+        if let Some(sec) = macho_clone.section(seg_name, "__objc_nlclslist") {
             let base = sec.addr.wrapping_add(slide as u64);
             let count = (sec.size / 8) as usize;
             for i in 0..count {
@@ -446,20 +520,122 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
                 if !env.memory.is_mapped(slot, 8) {
                     continue;
                 }
-                let val = unsafe { guest_read_u64(slot) };
-                if val != 0
-                    && env.host_stub_index(val).is_none()
-                    && !crate::state(env).objc.ptr_to_class.contains_key(&val)
-                {
-                    register_guest_objc_class(env, val, slide);
+                let cls_ptr = unsafe { guest_read_u64(slot) };
+                if cls_ptr != 0 {
+                    register_guest_objc_class(env, cls_ptr, slide);
+                    if let Some((cls_name, _)) =
+                        crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
+                    {
+                        if !crate::state(env).objc.pending_load_classes.contains(&cls_name) {
+                            crate::state(env).objc.pending_load_classes.push(cls_name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Parse __objc_catlist & __objc_nlcatlist: attach guest categories to classes.
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
+        for sec_name in ["__objc_catlist", "__objc_nlcatlist"] {
+            if let Some(sec) = macho_clone.section(seg_name, sec_name) {
+                let base = sec.addr.wrapping_add(slide as u64);
+                let count = (sec.size / 8) as usize;
+                for i in 0..count {
+                    let slot = base + (i as GuestUSize) * 8;
+                    if !env.memory.is_mapped(slot, 8) {
+                        continue;
+                    }
+                    let cat_ptr = unsafe { guest_read_u64(slot) };
+                    if cat_ptr != 0 {
+                        register_guest_objc_category(env, cat_ptr, slide);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Populate __objc_classrefs & __objc_superrefs for any guest classes not yet registered.
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
+        for sec_name in ["__objc_classrefs", "__objc_superrefs"] {
+            if let Some(sec) = macho_clone.section(seg_name, sec_name) {
+                let base = sec.addr.wrapping_add(slide as u64);
+                let count = (sec.size / 8) as usize;
+                for i in 0..count {
+                    let slot = base + (i as GuestUSize) * 8;
+                    if !env.memory.is_mapped(slot, 8) {
+                        continue;
+                    }
+                    let val = unsafe { guest_read_u64(slot) };
+                    if val != 0
+                        && env.host_stub_index(val).is_none()
+                        && !crate::state(env).objc.ptr_to_class.contains_key(&val)
+                    {
+                        register_guest_objc_class(env, val, slide);
+                    }
                 }
             }
         }
     }
 }
 
+/// Invoke `+load` on any non-lazy guest classes registered via `__objc_nlclslist`.
+pub fn run_pending_objc_loads(env: &mut Environment) {
+    let classes: Vec<String> = std::mem::take(&mut crate::state(env).objc.pending_load_classes);
+    for cls_name in classes {
+        let Some((cls_ptr, load_imp)) = ({
+            let objc = &crate::state(env).objc;
+            objc.classes.get(&cls_name).and_then(|c| {
+                c.class_methods
+                    .get("load")
+                    .copied()
+                    .map(|imp| (c.class_ptr, imp))
+            })
+        }) else {
+            continue;
+        };
+        if let MethodImp::Guest(addr) = load_imp {
+            let sel = crate::state(env).objc.intern_sel("load");
+            let mut regs = Regs::new();
+            regs.x[0] = cls_ptr;
+            regs.x[1] = sel;
+            let stack_top = env.threads.current_stack_top();
+            let _ = abi::call_guest_function(env, addr, &mut regs, &[], stack_top);
+        }
+    }
+}
+
+/// Parse an Objective-C 2.0 `category_t` in guest memory and attach its methods.
+fn register_guest_objc_category(env: &mut Environment, cat_ptr: GuestUSize, slide: i64) {
+    if cat_ptr < 0x10000 || !env.memory.is_mapped(cat_ptr, 32) {
+        return;
+    }
+    let (cls_ptr, inst_methods, cls_methods) = unsafe {
+        (
+            guest_read_u64(cat_ptr + 8),
+            guest_read_u64(cat_ptr + 16),
+            guest_read_u64(cat_ptr + 24),
+        )
+    };
+    if cls_ptr == 0 {
+        return;
+    }
+    if !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr) {
+        register_guest_objc_class(env, cls_ptr, slide);
+    }
+    let Some((class_name, _)) = crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned() else {
+        return;
+    };
+    if inst_methods != 0 {
+        parse_guest_method_list(env, &class_name, inst_methods, false);
+    }
+    if cls_methods != 0 {
+        parse_guest_method_list(env, &class_name, cls_methods, true);
+    }
+}
+
 /// Parse an Objective-C 2.0 `objc_class` + `class_ro_t` structure in guest memory.
-fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide: i64) {
+fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: i64) {
     if cls_ptr < 0x10000 || !env.memory.is_mapped(cls_ptr, 40) {
         return;
     }
@@ -488,6 +664,14 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
         return;
     }
 
+    // Recursively register superclass first if it is an unregistered guest class.
+    if super_ptr >= 0x10000
+        && !crate::state(env).objc.ptr_to_class.contains_key(&super_ptr)
+        && env.host_stub_index(super_ptr).is_none()
+    {
+        register_guest_objc_class(env, super_ptr, slide);
+    }
+
     let super_name = if super_ptr != 0 {
         crate::state(env)
             .objc
@@ -498,6 +682,44 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
     } else {
         Some("NSObject".to_string())
     };
+
+    // Reconcile non-fragile ivar offsets (`ro_ptr + 48` = `ivar_list_t *`).
+    let mut computed_instance_size = instance_size.clamp(64, 65536);
+    if env.memory.is_mapped(ro_ptr + 48, 8) {
+        let ivar_list_ptr = unsafe { guest_read_u64(ro_ptr + 48) };
+        if ivar_list_ptr >= 0x10000 && env.memory.is_mapped(ivar_list_ptr, 8) {
+            let (ivar_entsize, ivar_count) = unsafe {
+                (
+                    guest_read_u32(ivar_list_ptr).max(32) as GuestUSize,
+                    guest_read_u32(ivar_list_ptr + 4) as GuestUSize,
+                )
+            };
+            if ivar_count <= 2048 {
+                let mut next_ivar_off: u32 = 32;
+                for idx in 0..ivar_count {
+                    let ivar_entry = ivar_list_ptr + 8 + idx * ivar_entsize;
+                    if !env.memory.is_mapped(ivar_entry, 32) {
+                        break;
+                    }
+                    let offset_ptr = unsafe { guest_read_u64(ivar_entry) };
+                    let ivar_sz = unsafe { guest_read_u32(ivar_entry + 28).clamp(8, 4096) };
+                    if offset_ptr >= 0x10000 && env.memory.is_mapped(offset_ptr, 4) {
+                        let cur_off = unsafe { guest_read_u32(offset_ptr) };
+                        let final_off = if cur_off < 8 {
+                            let aligned = (next_ivar_off + 7) & !7;
+                            unsafe { crate::guest_write_u32(offset_ptr, aligned) };
+                            aligned
+                        } else {
+                            cur_off
+                        };
+                        next_ivar_off = next_ivar_off.max(final_off.saturating_add(ivar_sz));
+                        computed_instance_size =
+                            computed_instance_size.max((next_ivar_off as usize) + 64);
+                    }
+                }
+            }
+        }
+    }
 
     {
         let objc = &mut crate::state(env).objc;
@@ -512,7 +734,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
             class_ptr: cls_ptr,
             metaclass_ptr: meta_ptr,
             superclass: super_name.clone(),
-            instance_size: instance_size.clamp(64, 65536),
+            instance_size: computed_instance_size,
             instance_methods: HashMap::new(),
             class_methods: HashMap::new(),
         });
@@ -520,7 +742,8 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
         if meta_ptr != 0 {
             entry.metaclass_ptr = meta_ptr;
         }
-        entry.instance_size = instance_size.clamp(64, 65536);
+        entry.superclass = super_name;
+        entry.instance_size = computed_instance_size.clamp(64, 65536);
     }
 
     // Parse instance method_list_t at `method_list_ptr`.
@@ -540,7 +763,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
         "registered guest ObjC class {} ({:#x}, size={})",
         class_name,
         cls_ptr,
-        instance_size
+        computed_instance_size
     );
 }
 
@@ -1180,6 +1403,41 @@ fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (Strin
     ("NSObject".to_string(), false)
 }
 
+fn ensure_class_initialized(env: &mut Environment, class_name: &str) {
+    if class_name.is_empty() || crate::state(env).objc.initialized_classes.contains(class_name) {
+        return;
+    }
+    crate::state(env)
+        .objc
+        .initialized_classes
+        .insert(class_name.to_string());
+
+    let (super_name, cls_ptr, init_imp) = {
+        let objc = &crate::state(env).objc;
+        match objc.classes.get(class_name) {
+            Some(c) => (
+                c.superclass.clone(),
+                c.class_ptr,
+                c.class_methods.get("initialize").copied(),
+            ),
+            None => return,
+        }
+    };
+    if let Some(sup) = super_name {
+        ensure_class_initialized(env, &sup);
+    }
+    if let Some(MethodImp::Guest(addr)) = init_imp {
+        if cls_ptr != 0 {
+            let sel = crate::state(env).objc.intern_sel("initialize");
+            let mut init_regs = Regs::new();
+            init_regs.x[0] = cls_ptr;
+            init_regs.x[1] = sel;
+            let stack_top = env.threads.current_stack_top();
+            let _ = abi::call_guest_function(env, addr, &mut init_regs, &[], stack_top);
+        }
+    }
+}
+
 fn dispatch_method(
     env: &mut Environment,
     regs: &mut Regs,
@@ -1188,6 +1446,7 @@ fn dispatch_method(
     sel_name: &str,
     is_class_method: bool,
 ) {
+    ensure_class_initialized(env, class_name);
     let imp = crate::state(env)
         .objc
         .lookup_method(class_name, sel_name, is_class_method);
@@ -1320,11 +1579,47 @@ fn hm_nsobject_description(
     regs.set_ret_int(ns);
 }
 
+pub fn s_objc_getProtocol(env: &mut Environment, regs: &mut Regs) {
+    let name_ptr = regs.arg_int(0);
+    let name = unsafe { guest_string(name_ptr) }.unwrap_or_else(|| "NSObject".to_string());
+    let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
+    regs.set_ret_int(cls);
+}
+
+pub fn s_objc_copyListEmpty(_env: &mut Environment, regs: &mut Regs) {
+    let out_count = regs.arg_int(1);
+    if out_count != 0 {
+        unsafe { crate::guest_write_u32(out_count, 0) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_object_getIndexedIvars(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    regs.set_ret_int(if obj != 0 { obj + 64 } else { 0 });
+}
+
+pub fn s_object_setClass(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    let cls = regs.arg_int(1);
+    if obj != 0 && cls != 0 {
+        unsafe { guest_write_u64(obj, cls) };
+        if let Some((cls_name, _)) = crate::state(env).objc.ptr_to_class.get(&cls).cloned() {
+            if let Some(entry) = crate::state(env).objc.objects.get_mut(&obj) {
+                entry.class_name = cls_name;
+            }
+        }
+    }
+    regs.set_ret_int(cls);
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("objc_msgSend", s_objc_msgSend),
+        ("objc_msgSend_stret", s_objc_msgSend),
         ("objc_msgSendSuper", s_objc_msgSendSuper),
         ("objc_msgSendSuper2", s_objc_msgSendSuper2),
+        ("objc_msgSendSuper2_stret", s_objc_msgSendSuper2),
         ("sel_registerName", s_sel_registerName),
         ("sel_getUid", s_sel_registerName),
         ("sel_getName", s_sel_getName),
@@ -1333,17 +1628,50 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_lookUpClass", s_objc_getClass),
         ("objc_getRequiredClass", s_objc_getClass),
         ("objc_getMetaClass", s_objc_getMetaClass),
+        ("objc_getProtocol", s_objc_getProtocol),
         ("objc_allocateClassPair", s_objc_allocateClassPair),
         ("objc_registerClassPair", s_objc_registerClassPair),
+        ("objc_disposeClassPair", s_objc_registerClassPair),
         ("class_addMethod", s_class_addMethod),
         ("class_replaceMethod", s_class_addMethod),
+        ("class_addIvar", s_class_respondsToSelector),
+        ("class_addProtocol", s_class_respondsToSelector),
+        ("class_addProperty", s_class_respondsToSelector),
+        ("class_conformsToProtocol", s_class_respondsToSelector),
+        ("class_isMetaClass", s_objc_destroyWeak),
         ("class_getName", s_class_getName),
         ("class_getSuperclass", s_class_getSuperclass),
         ("class_getInstanceSize", s_class_getInstanceSize),
         ("class_respondsToSelector", s_class_respondsToSelector),
         ("class_createInstance", s_class_createInstance),
+        ("class_getInstanceMethod", s_objc_destroyWeak),
+        ("class_getClassMethod", s_objc_destroyWeak),
+        ("class_getInstanceVariable", s_objc_destroyWeak),
+        ("class_getClassVariable", s_objc_destroyWeak),
+        ("class_getProperty", s_objc_destroyWeak),
+        ("class_getMethodImplementation", s_objc_destroyWeak),
+        ("class_copyMethodList", s_objc_copyListEmpty),
+        ("class_copyPropertyList", s_objc_copyListEmpty),
+        ("class_copyIvarList", s_objc_copyListEmpty),
+        ("class_copyProtocolList", s_objc_copyListEmpty),
+        ("objc_copyClassList", s_objc_copyListEmpty),
+        ("objc_getClassList", s_objc_destroyWeak),
+        ("method_exchangeImplementations", s_objc_destroyWeak),
+        ("method_getImplementation", s_objc_destroyWeak),
+        ("method_setImplementation", s_objc_destroyWeak),
+        ("method_getName", s_objc_destroyWeak),
+        ("method_getTypeEncoding", s_objc_destroyWeak),
+        ("property_getName", s_class_getName),
+        ("property_getAttributes", s_class_getName),
+        ("protocol_getName", s_class_getName),
+        ("ivar_getName", s_class_getName),
+        ("ivar_getTypeEncoding", s_class_getName),
         ("object_getClass", s_object_getClass),
+        ("object_setClass", s_object_setClass),
         ("object_getClassName", s_object_getClassName),
+        ("object_getIndexedIvars", s_object_getIndexedIvars),
+        ("object_getIvar", s_objc_destroyWeak),
+        ("object_setIvar", s_objc_destroyWeak),
         ("objc_alloc", s_objc_alloc),
         ("objc_allocWithZone", s_objc_alloc),
         ("objc_alloc_init", s_objc_alloc_init),
@@ -1377,11 +1705,24 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_getAssociatedObject", s_objc_getAssociatedObject),
         ("objc_removeAssociatedObjects", s_objc_removeAssociatedObjects),
         ("objc_enumerationMutation", s_objc_enumerationMutation),
+        ("objc_exception_throw", s_objc_destroyWeak),
+        ("objc_begin_catch", s_objc_opt_self),
+        ("objc_end_catch", s_objc_destroyWeak),
+        ("objc_terminate", s_objc_destroyWeak),
+        ("objc_setProperty", s_objc_destroyWeak),
+        ("objc_setProperty_nonatomic", s_objc_destroyWeak),
+        ("objc_setProperty_nonatomic_copy", s_objc_destroyWeak),
+        ("objc_setProperty_atomic", s_objc_destroyWeak),
+        ("objc_setProperty_atomic_copy", s_objc_destroyWeak),
+        ("objc_getProperty", s_objc_destroyWeak),
+        ("objc_copyStruct", s_objc_destroyWeak),
         ("ivar_getOffset", s_ivar_getOffset),
         ("NSStringFromClass", s_NSStringFromClass),
         ("NSClassFromString", s_NSClassFromString),
         ("NSStringFromSelector", s_NSStringFromSelector),
         ("NSSelectorFromString", s_NSSelectorFromString),
+        ("NSProtocolFromString", s_NSClassFromString),
+        ("NSStringFromProtocol", s_NSStringFromClass),
     ];
     tables.extend_from_slice(entries);
 }

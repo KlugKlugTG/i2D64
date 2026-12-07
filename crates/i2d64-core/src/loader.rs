@@ -19,12 +19,13 @@ use crate::abi::{self, GuestCallBuilder, Regs};
 use crate::dyld::{is_hle_library, lookup_symbol};
 use crate::env::{Environment, GuestStop, RunOutcome};
 use crate::fixups::{
-    apply_bind, apply_chained, apply_rebase, parse_chained_fixups, BindResolver,
-    ChainedImport, FixupError, ImportResolver, MemoryAccess,
+    apply_bind, apply_bind_with_slide, apply_chained, apply_rebase, parse_chained_fixups,
+    BindResolver, ChainedImport, FixupError, ImportResolver, MemoryAccess,
 };
 use crate::macho::{
-    export_trie_lookup, MachO, MachOError, S_INIT_FUNC_OFFSETS, S_MOD_INIT_FUNC_POINTERS,
-    S_THREAD_LOCAL_INITIALIZED_VALUES, S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_VARIABLES_INIT,
+    export_trie_lookup, MachO, MachOError, S_INIT_FUNC_OFFSETS, S_LAZY_SYMBOL_POINTERS,
+    S_MOD_INIT_FUNC_POINTERS, S_NON_LAZY_SYMBOL_POINTERS, S_THREAD_LOCAL_INITIALIZED_VALUES,
+    S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_VARIABLES_INIT,
 };
 use crate::mem::{align_up, GuestUSize};
 use crate::memory::{MemError, PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -320,6 +321,21 @@ pub fn load_main(
     load_image(env, path, slice, opts, true)
 }
 
+/// Load a secondary dynamic library or framework at `path` (e.g. via
+/// `dlopen` or `[NSBundle load]`) without replacing `env.main_macho`.
+pub fn load_dylib(
+    env: &mut Environment,
+    path: &Path,
+    data: &[u8],
+    opts: &LoadOptions,
+) -> Result<usize, LoadError> {
+    let (off, size) = select_arm64_slice(data)?;
+    let slice = data
+        .get(off..off + size)
+        .ok_or_else(|| LoadError::MachO("slice out of range".to_string()))?;
+    load_image(env, path, slice, opts, false)
+}
+
 fn load_image(
     env: &mut Environment,
     path: &Path,
@@ -416,12 +432,13 @@ fn load_image(
         let page = crate::memory::page_size();
         let map_addr = crate::mem::align_down(runtime_addr, page);
         let map_size = align_up(segment.vmsize, page);
-        // Map writable for now (copy + fixups + patching); the final
-        // protection is applied below.
+        // Map writable for now (copy + fixups + patching); executable
+        // permission is applied after I-cache flush below so strict
+        // Android SELinux W^X rules are satisfied.
         env.memory.map_fixed(
             map_addr,
             map_size,
-            PROT_READ | PROT_WRITE | PROT_EXEC,
+            PROT_READ | PROT_WRITE,
             &format!("{}:{}", image_name, segment.name),
         )?;
         if segment.filesize > 0 {
@@ -533,7 +550,66 @@ fn load_image(
                     image_index,
                     weak_stream: weak,
                 };
-                apply_bind(&mut access, &segments_runtime, stream, &mut resolver, weak)?;
+                apply_bind_with_slide(
+                    &mut access,
+                    &segments_runtime,
+                    stream,
+                    &mut resolver,
+                    weak,
+                    slide,
+                )?;
+            }
+        }
+        // Fallback / supplemental pass over LC_DYSYMTAB indirect symbol
+        // pointer tables (`__got`, `__nl_symbol_ptr`, `__la_symbol_ptr`):
+        // if any slot was not bound by chained_fixups/dyld_info (or still
+        // points at 0 or inside `__stub_helper`), bind it eagerly now.
+        let stub_helper_range = macho
+            .section("__TEXT", "__stub_helper")
+            .map(|s| {
+                let start = s.addr.wrapping_add(slide as u64);
+                start..start.wrapping_add(s.size)
+            });
+        for section in macho.all_sections() {
+            let st = section.sect_type();
+            if st != S_NON_LAZY_SYMBOL_POINTERS && st != S_LAZY_SYMBOL_POINTERS {
+                continue;
+            }
+            let base = section.addr.wrapping_add(slide as u64);
+            let count = (section.size / 8) as u32;
+            let is_lazy = st == S_LAZY_SYMBOL_POINTERS;
+            for i in 0..count {
+                let slot = base.wrapping_add((i as u64) * 8);
+                let current = access.read_u64(slot).unwrap_or(0);
+                let points_to_stub_helper = stub_helper_range
+                    .as_ref()
+                    .is_some_and(|r| r.contains(&current))
+                    || macho
+                        .section("__TEXT", "__stub_helper")
+                        .is_some_and(|s| current >= s.addr && current < s.addr + s.size);
+                let already_bound = current != 0
+                    && !points_to_stub_helper
+                    && (env.host_stub_index(current).is_some()
+                        || env.hle_variables.values().any(|&v| v == current)
+                        || env.defined_symbols.values().any(|&v| v == current));
+                if already_bound {
+                    continue;
+                }
+                let indirect_idx = section.reserved1.wrapping_add(i);
+                if let Some((sym_name, lib_ordinal, is_weak)) =
+                    macho.indirect_symbol_entry(data, indirect_idx)
+                {
+                    let mut resolver = LoaderResolver {
+                        env,
+                        image_index,
+                        weak_stream: is_lazy || is_weak,
+                    };
+                    if let Ok(resolved) =
+                        resolver.resolve_symbol(lib_ordinal, &sym_name, is_lazy || is_weak)
+                    {
+                        let _ = access.write_u64(slot, resolved);
+                    }
+                }
             }
         }
     }

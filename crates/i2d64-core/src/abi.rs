@@ -924,6 +924,8 @@ i2d64_call_guest_asm:
     mov x20, x1
     mov x21, x3
     mov x22, sp
+    mov x0, sp
+    bl i2d64_push_host_sp
     ldp x0, x1, [x19, #0]
     ldp x2, x3, [x19, #16]
     ldp x4, x5, [x19, #32]
@@ -940,6 +942,8 @@ i2d64_guest_return:
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
     mov sp, x22
+    bl i2d64_pop_host_sp
+i2d64_guest_abort_restore:
     ldp x19, x20, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x23, x24, [sp], #16
@@ -947,6 +951,9 @@ i2d64_guest_return:
     ldp x27, x28, [sp], #16
     ldp x29, x30, [sp], #16
     ret
+i2d64_guest_abort:
+    mov sp, x0
+    b i2d64_guest_abort_restore
     "#
 );
 
@@ -961,7 +968,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Regs, sp), REGS_SP_OFFSET);
         assert_eq!(std::mem::offset_of!(Regs, pc), REGS_PC_OFFSET);
         assert_eq!(std::mem::offset_of!(Regs, guest_lr), REGS_GUEST_LR_OFFSET);
-        assert_eq!(std::mem::size_of::<Regs>(), 400);
+        assert_eq!(std::mem::size_of::<Regs>(), PATCH_ERROR_FLAG_OFFSET);
     }
 
     #[test]
@@ -1022,7 +1029,7 @@ mod tests {
         regs.set_ret_bool(true);
         assert_eq!(regs.x[0], 1);
         regs.set_ret_f32(1.5);
-        assert_eq!(regs.v[0][0] as u32 as f32, 1.5f32);
+        assert_eq!(f32::from_bits(regs.v[0][0] as u32), 1.5f32);
     }
 
     #[test]
