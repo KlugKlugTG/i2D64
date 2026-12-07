@@ -78,8 +78,36 @@ const MAX_ICON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decode an icon image (PNG/CgBI or JPEG) and shrink it for the UI.
 fn decode_icon(data: &[u8]) -> Option<Image> {
-    let image = png::decode(data).ok().or_else(|| jpeg::decode(data).ok())?;
-    Some(image.scaled(256))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let image = png::decode(data).ok().or_else(|| jpeg::decode(data).ok())?;
+        Some(image.scaled(256))
+    }))
+    .ok()
+    .flatten()
+}
+
+fn is_macho_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let m = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    matches!(m, 0xfeed_facf | 0xfeed_face | 0xbeba_feca | 0xcafe_babe)
+}
+
+fn is_non_exec_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    for ext in [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".car", ".plist", ".nib", ".storyboardc",
+        ".strings", ".stringsdict", ".mp3", ".wav", ".ogg", ".m4a", ".aac", ".mp4", ".mov",
+        ".caf", ".bank", ".fsb", ".ttf", ".otf", ".ttc", ".json", ".xml", ".txt", ".html",
+        ".css", ".js", ".lua", ".dat", ".pak", ".bundle", ".lproj", ".metallib", ".momd",
+        ".omo", ". mom", ".sqlite", ".db", ".pem", ".cer", ".der", ".mobileprovision",
+    ] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract embedded PNG/CgBI or JPEG icon from a compiled Xcode `Assets.car`
@@ -414,36 +442,96 @@ pub fn find_bundle_info_plist<'a>(names: impl Iterator<Item = &'a str>) -> Optio
     }
 }
 
+fn find_info_plist_in_dir(dir: &Path) -> Option<PathBuf> {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.eq_ignore_ascii_case("Info.plist") {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Scan an extracted `.app` directory (or an unpacked IPA directory).
 pub fn scan_app_dir(app_dir: &Path) -> Result<AppInfo, AppError> {
-    // If `app_dir` contains `Payload/<Name>.app`, descend into it automatically.
-    let payload_dir = app_dir.join("Payload");
-    if !app_dir.join("Info.plist").is_file() && payload_dir.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(&payload_dir) {
+    // If `app_dir` does not directly contain Info.plist, search Payload/* or direct child dirs.
+    if find_info_plist_in_dir(app_dir).is_none() {
+        let payload_dir = app_dir.join("Payload");
+        if payload_dir.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&payload_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        return scan_app_dir(&p);
+                    }
+                }
+            }
+        }
+        if let Ok(rd) = std::fs::read_dir(app_dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
-                if p.is_dir() && p.join("Info.plist").is_file() {
+                if p.is_dir() && find_info_plist_in_dir(&p).is_some() {
                     return scan_app_dir(&p);
                 }
             }
         }
     }
 
-    let info_bytes = std::fs::read(app_dir.join("Info.plist"))
-        .map_err(|_| AppError::NoInfoPlist)?;
-    let plist = plist::parse(&info_bytes)
-        .map_err(|e| AppError::BadInfoPlist(e.to_string()))?;
     let default_stem = app_dir
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "App".to_string());
-    let executable_name = plist
+
+    let plist = match find_info_plist_in_dir(app_dir).and_then(|p| std::fs::read(p).ok()) {
+        Some(info_bytes) => plist::parse(&info_bytes)
+            .unwrap_or_else(|_| PlistValue::Dict(Vec::new())),
+        None => PlistValue::Dict(Vec::new()),
+    };
+
+    let mut executable_name = plist
         .get("CFBundleExecutable")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| default_stem.clone());
 
-    let exec_path = app_dir.join(&executable_name);
+    let mut exec_path = app_dir.join(&executable_name);
+    if !exec_path.is_file() {
+        // Scan files in app_dir for a Mach-O binary or case-insensitive match.
+        if let Ok(rd) = std::fs::read_dir(app_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let fname = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if fname.eq_ignore_ascii_case(&executable_name) {
+                        executable_name = fname;
+                        exec_path = p;
+                        break;
+                    }
+                    if !is_non_exec_extension(&fname) {
+                        if let Ok(mut f) = std::fs::File::open(&p) {
+                            use std::io::Read;
+                            let mut hdr = [0u8; 4];
+                            if f.read_exact(&mut hdr).is_ok() && is_macho_magic(&hdr) {
+                                executable_name = fname;
+                                exec_path = p;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let (report, encrypted, swift) = match std::fs::read(&exec_path) {
         Ok(exec_data) => analyze_executable(&exec_data).unwrap_or_else(|_| {
             (ArchReport { slices: Vec::new() }, false, false)
@@ -552,22 +640,31 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
     let mut archive =
         FileZipArchive::open(ipa_path).map_err(|e| AppError::BadZip(e.to_string()))?;
     let all_names: Vec<String> = archive.entry_names().map(|s| s.to_string()).collect();
-    let (app_prefix, info_path) =
-        find_bundle_info_plist(all_names.iter().map(|s| s.as_str())).ok_or(AppError::NoAppBundle)?;
+    let file_stem = ipa_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "App".to_string());
+    let (app_prefix, plist) = match find_bundle_info_plist(all_names.iter().map(|s| s.as_str())) {
+        Some((prefix, info_path)) => {
+            let plist_val = archive
+                .read_entry(&info_path, MAX_ICON_BYTES)
+                .ok()
+                .and_then(|b| plist::parse(&b).ok())
+                .unwrap_or_else(|| PlistValue::Dict(Vec::new()));
+            (prefix, plist_val)
+        }
+        None => (String::new(), PlistValue::Dict(Vec::new())),
+    };
 
-    let info_bytes = archive
-        .read_entry(&info_path, MAX_ICON_BYTES)
-        .map_err(|e| AppError::BadZip(e.to_string()))?;
-    let plist = plist::parse(&info_bytes)
-        .map_err(|e| AppError::BadInfoPlist(e.to_string()))?;
-
-    let default_stem = app_prefix
-        .rsplit('/')
-        .next()
-        .unwrap_or("App.app")
-        .strip_suffix(".app")
-        .unwrap_or("App")
-        .to_string();
+    let default_stem = if app_prefix.is_empty() {
+        file_stem
+    } else {
+        let last = app_prefix.rsplit('/').next().unwrap_or(&app_prefix);
+        last.strip_suffix(".app")
+            .or_else(|| last.strip_suffix(".APP"))
+            .unwrap_or(last)
+            .to_string()
+    };
     let executable_name = plist
         .get("CFBundleExecutable")
         .and_then(|v| v.as_str())
@@ -580,10 +677,45 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
         format!("{app_prefix}/{executable_name}")
     };
 
+    // If `exec_path` is not in the archive under that exact name, scan the `.app`
+    // directory entries for the main Mach-O executable.
+    let mut resolved_exec_path = exec_path.clone();
+    if archive.find(&resolved_exec_path).is_none() {
+        let prefix_filter = if app_prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{app_prefix}/")
+        };
+        for cand in &all_names {
+            let rel = if prefix_filter.is_empty() {
+                cand.as_str()
+            } else if let Some(r) = cand.strip_prefix(&prefix_filter) {
+                r
+            } else {
+                continue;
+            };
+            if rel.is_empty() || is_non_exec_extension(rel) {
+                continue;
+            }
+            if !prefix_filter.is_empty() && rel.contains('/') {
+                continue;
+            }
+            if let Ok(hdr) = archive.read_entry_prefix(cand, 16) {
+                if is_macho_magic(&hdr) {
+                    resolved_exec_path = cand.clone();
+                    break;
+                }
+            }
+        }
+    }
+
     // Fast header/load-commands inspection: read the first 256 KB of the executable.
     // If it is a fat binary whose preferred slice starts beyond 256 KB, read up to
     // slice.offset + 256 KB (capped at 64 MB).
-    let (report, encrypted, swift) = match archive.read_entry_prefix(&exec_path, 256 * 1024) {
+    let sample_res = archive
+        .read_entry_prefix(&resolved_exec_path, 256 * 1024)
+        .or_else(|_| archive.read_entry(&resolved_exec_path, 128 * 1024 * 1024));
+    let (report, encrypted, swift) = match sample_res {
         Ok(prefix_bytes) => {
             let need_more = parse_fat_slices(&prefix_bytes)
                 .ok()
@@ -600,7 +732,10 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
                     }
                 });
             let exec_sample = if let Some(target_len) = need_more {
-                archive.read_entry_prefix(&exec_path, target_len).unwrap_or(prefix_bytes)
+                archive
+                    .read_entry_prefix(&resolved_exec_path, target_len)
+                    .or_else(|_| archive.read_entry(&resolved_exec_path, 128 * 1024 * 1024))
+                    .unwrap_or(prefix_bytes)
             } else {
                 prefix_bytes
             };
@@ -664,22 +799,33 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
         } else {
             format!("{app_prefix}/Assets.car")
         };
-        if let Ok(car_bytes) = archive.read_entry(&car_path, MAX_ICON_BYTES) {
-            icon = extract_icon_from_assets_car(&car_bytes);
+        if let Ok(car_bytes) = archive.read_entry(&car_path, 16 * 1024 * 1024) {
+            icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extract_icon_from_assets_car(&car_bytes)
+            }))
+            .ok()
+            .flatten();
         }
     }
     if icon.is_none() {
+        let mut tried = 0usize;
         for rel in &available {
+            if tried >= 24 {
+                break;
+            }
             let lower = rel.to_ascii_lowercase();
-            if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            let top_level = !rel.contains('/');
+            let looks_like_icon = top_level || lower.contains("icon") || lower.contains("logo");
+            if looks_like_icon && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+                tried += 1;
                 let path = if app_prefix.is_empty() {
                     rel.clone()
                 } else {
                     format!("{app_prefix}/{rel}")
                 };
-                if let Ok(bytes) = archive.read_entry(&path, 4 * 1024 * 1024) {
+                if let Ok(bytes) = archive.read_entry(&path, 2 * 1024 * 1024) {
                     if let Some(img) = decode_icon(&bytes) {
-                        if img.width.abs_diff(img.height) <= 8 && img.width >= 32 {
+                        if img.width.abs_diff(img.height) <= 8 && img.width >= 29 {
                             icon = Some(img);
                             break;
                         }
@@ -856,53 +1002,100 @@ fn fallback_app_info(path: &Path) -> AppInfo {
     }
 }
 
+fn scan_entry_tree(
+    path: &Path,
+    depth: usize,
+    apps: &mut Vec<AppInfo>,
+    errors: &mut Vec<(PathBuf, AppError)>,
+) {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if fname.starts_with('.') || fname.ends_with(".tmp") || fname == "extracted" {
+        return;
+    }
+    let is_dir = path.is_dir();
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if !is_dir {
+        if ext == "ipa" || ext == "tipa" || ext == "zip" {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_ipa(path)));
+            match res {
+                Ok(Ok(info)) => apps.push(info),
+                Ok(Err(e)) => {
+                    apps.push(fallback_app_info(path));
+                    errors.push((path.to_path_buf(), e));
+                }
+                Err(_) => apps.push(fallback_app_info(path)),
+            }
+        } else if depth == 1 {
+            // Top-level file in library dir without standard extension: try as IPA/ZIP or Mach-O.
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_ipa(path)));
+            if let Ok(Ok(info)) = res {
+                apps.push(info);
+            } else {
+                let mut info = fallback_app_info(path);
+                if let Ok(bytes) = std::fs::read(path) {
+                    if let Ok((report, encrypted, swift)) = analyze_executable(&bytes) {
+                        if !report.slices.is_empty() {
+                            info.arch_badge = report.badge();
+                            info.has_arm64 = report.has_arm64();
+                            info.has_arm32 = report.has_arm32();
+                            info.encrypted = encrypted;
+                            info.is_swift = swift;
+                        }
+                    }
+                }
+                apps.push(info);
+            }
+        }
+        return;
+    }
+
+    if ext == "app" || find_info_plist_in_dir(path).is_some() {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_app_dir(path)));
+        match res {
+            Ok(Ok(info)) => apps.push(info),
+            Ok(Err(e)) => {
+                apps.push(fallback_app_info(path));
+                errors.push((path.to_path_buf(), e));
+            }
+            Err(_) => apps.push(fallback_app_info(path)),
+        }
+        return;
+    }
+
+    let before = apps.len();
+    if depth <= 3 {
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                scan_entry_tree(&entry.path(), depth + 1, apps, errors);
+            }
+        }
+    }
+    // If a top-level imported folder didn't yield any nested .app/.ipa entries,
+    // scan the folder itself as an app directory so imported folders always appear.
+    if depth == 1 && apps.len() == before {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_app_dir(path)));
+        match res {
+            Ok(Ok(info)) => apps.push(info),
+            _ => apps.push(fallback_app_info(path)),
+        }
+    }
+}
+
 /// Scan a directory for apps: `.app` bundles, unpacked folders containing
-/// `Info.plist`, `.ipa` / `.tipa` files, and nested subfolders up to depth 3.
+/// `Info.plist`, `.ipa` / `.tipa` / `.zip` files, and nested subfolders up to depth 3.
 pub fn scan_directory(dir: &Path) -> (Vec<AppInfo>, Vec<(PathBuf, AppError)>) {
     let mut apps = Vec::new();
     let mut errors = Vec::new();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
-    while let Some((current, depth)) = stack.pop() {
-        // If `current` (other than the root library dir itself) has Info.plist, treat it as an app bundle.
-        if depth > 0 && current.join("Info.plist").is_file() {
-            match scan_app_dir(&current) {
-                Ok(info) => apps.push(info),
-                Err(e) => {
-                    apps.push(fallback_app_info(&current));
-                    errors.push((current, e));
-                }
-            }
-            continue;
-        }
-        let entries: Vec<PathBuf> = match std::fs::read_dir(&current) {
-            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
-            Err(_) => continue,
-        };
-        for path in entries {
-            let is_dir = path.is_dir();
-            let ext = path
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if is_dir && (ext == "app" || path.join("Info.plist").is_file()) {
-                match scan_app_dir(&path) {
-                    Ok(info) => apps.push(info),
-                    Err(e) => {
-                        apps.push(fallback_app_info(&path));
-                        errors.push((path, e));
-                    }
-                }
-            } else if !is_dir && (ext == "ipa" || ext == "tipa") {
-                match scan_ipa(&path) {
-                    Ok(info) => apps.push(info),
-                    Err(e) => {
-                        apps.push(fallback_app_info(&path));
-                        errors.push((path, e));
-                    }
-                }
-            } else if is_dir && depth < 3 {
-                stack.push((path, depth + 1));
-            }
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            scan_entry_tree(&entry.path(), 1, &mut apps, &mut errors);
         }
     }
     apps.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
@@ -931,8 +1124,9 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
     let mut archive =
         FileZipArchive::open(ipa_path).map_err(|e| AppError::BadZip(e.to_string()))?;
     let all_names: Vec<String> = archive.entry_names().map(|s| s.to_string()).collect();
-    let (prefix, _info_path) =
-        find_bundle_info_plist(all_names.iter().map(|s| s.as_str())).ok_or(AppError::NoAppBundle)?;
+    let prefix = find_bundle_info_plist(all_names.iter().map(|s| s.as_str()))
+        .map(|(p, _)| p)
+        .unwrap_or_default();
     let app_folder_name = if prefix.is_empty() {
         "App.app"
     } else {
@@ -950,7 +1144,7 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         let _ = std::fs::create_dir_all(container_dir.join(sub));
     }
 
-    if stamp_file.is_file() && target_app_dir.join("Info.plist").is_file() {
+    if stamp_file.is_file() && target_app_dir.is_dir() {
         return Ok(target_app_dir);
     }
 

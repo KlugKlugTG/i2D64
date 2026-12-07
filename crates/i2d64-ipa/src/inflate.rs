@@ -320,6 +320,19 @@ fn inflate_block(
 pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
     let mut reader = BitReader::new(data);
     let mut out: Vec<u8> = Vec::with_capacity(max_output.min(262_144));
+    let res = inflate_prefix_loop(&mut reader, &mut out, max_output);
+    if !out.is_empty() {
+        Ok(out)
+    } else {
+        res.map(|()| out)
+    }
+}
+
+fn inflate_prefix_loop(
+    reader: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    max_output: usize,
+) -> Result<(), InflateError> {
     while out.len() < max_output {
         let bfinal = match reader.bits(1) {
             Ok(v) => v,
@@ -341,11 +354,11 @@ pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, Inflate
                 }
                 for _ in 0..len {
                     if out.len() >= max_output {
-                        return Ok(out);
+                        return Ok(());
                     }
                     match reader.byte() {
                         Ok(b) => out.push(b),
-                        Err(_) if !out.is_empty() => return Ok(out),
+                        Err(_) if !out.is_empty() => return Ok(()),
                         Err(e) => return Err(e),
                     }
                 }
@@ -363,7 +376,7 @@ pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, Inflate
                 let lit = Huffman::new(&lit_lengths)?;
                 let dist_lengths = [5u8; 30];
                 let dist = Huffman::new(&dist_lengths)?;
-                match inflate_block(&mut reader, &lit, &dist, &mut out, max_output) {
+                match inflate_block(reader, &lit, &dist, out, max_output) {
                     Ok(()) | Err(InflateError::OutputTooLarge) => {}
                     Err(_) if !out.is_empty() => break,
                     Err(e) => return Err(e),
@@ -384,7 +397,7 @@ pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, Inflate
                 let mut lengths = vec![0u8; hlit + hdist];
                 let mut i = 0usize;
                 while i < lengths.len() {
-                    let sym = code_huff.decode(&mut reader)?;
+                    let sym = code_huff.decode(reader)?;
                     match sym {
                         0..=15 => {
                             lengths[i] = sym as u8;
@@ -423,7 +436,7 @@ pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, Inflate
                 }
                 let lit = Huffman::new(&lengths[..hlit])?;
                 let dist = Huffman::new(&lengths[hlit..])?;
-                match inflate_block(&mut reader, &lit, &dist, &mut out, max_output) {
+                match inflate_block(reader, &lit, &dist, out, max_output) {
                     Ok(()) | Err(InflateError::OutputTooLarge) => {}
                     Err(_) if !out.is_empty() => break,
                     Err(e) => return Err(e),
@@ -435,7 +448,7 @@ pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, Inflate
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Inflate a zlib stream (RFC 1950). The Adler-32 trailer is not

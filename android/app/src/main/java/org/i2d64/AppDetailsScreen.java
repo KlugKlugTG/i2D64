@@ -86,12 +86,11 @@ public final class AppDetailsScreen {
 
         int archBg = entry.hasArm64 ? 0xFF143529 : 0xFF3B1D1D;
         int archFg = entry.hasArm64 ? Ui.SUCCESS : Ui.DANGER;
-        heroText.addView(Ui.badge(a,
-                entry.archBadge.toUpperCase(Locale.US), archBg, archFg));
+        heroText.addView(Ui.badge(a, entry.displayArch(), archBg, archFg));
         heroTop.addView(heroText);
         hero.addView(heroTop);
 
-        // Action row: Launch + Delete
+        // Action row: Play + Log + Remove
         LinearLayout btnRow = new LinearLayout(a);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(
@@ -101,23 +100,11 @@ public final class AppDetailsScreen {
 
         boolean canRun = entry.hasArm64 && !entry.encrypted;
         String launchLabel = entry.encrypted
-                ? "Encrypted IPA (Decryption Required)"
-                : (!entry.hasArm64 ? "32-bit Only (Requires 64-bit ARM64)" : "Launch Game");
+                ? "Encrypted IPA"
+                : (!entry.hasArm64 ? "Play (arm32)" : "Play");
         TextView launchBtn = Ui.button(a, launchLabel, canRun, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (entry.encrypted) {
-                    Toast.makeText(a,
-                            "This IPA is FairPlay encrypted (cryptid != 0). Use a decrypted IPA.",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
-                if (!entry.hasArm64) {
-                    Toast.makeText(a,
-                            "This IPA is 32-bit only (" + entry.archBadge + "). i2D64 requires 64-bit ARM64.",
-                            Toast.LENGTH_LONG).show();
-                    return;
-                }
                 dialog.dismiss();
                 Intent intent = new Intent(a, EmulatorActivity.class);
                 intent.putExtra(EmulatorActivity.EXTRA_SOURCE_PATH, entry.sourcePath);
@@ -130,6 +117,18 @@ public final class AppDetailsScreen {
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         lbp.rightMargin = Ui.dp(a, 8);
         btnRow.addView(launchBtn, lbp);
+
+        TextView logBtn = Ui.button(a, "Log", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                LibraryScreen.showAppLogDialog(a, entry);
+            }
+        });
+        LinearLayout.LayoutParams logLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        logLp.rightMargin = Ui.dp(a, 8);
+        btnRow.addView(logBtn, logLp);
 
         TextView delBtn = Ui.button(a, "Remove", false, new View.OnClickListener() {
             @Override

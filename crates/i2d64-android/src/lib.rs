@@ -139,7 +139,7 @@ fn load_app_info(path: &Path) -> Result<i2d64_ipa::AppInfo, String> {
         .unwrap_or_default();
     if path.is_dir() {
         i2d64_ipa::scan_app_dir(path).map_err(|e| e.to_string())
-    } else if ext == "ipa" || ext == "tipa" {
+    } else if ext == "ipa" || ext == "tipa" || ext == "zip" {
         i2d64_ipa::scan_ipa(path).map_err(|e| e.to_string())
     } else {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -799,8 +799,14 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeInspectApp(
     ensure_logger();
     let path = from_jstring(&mut env, &path);
     match inspect_report(Path::new(&path)) {
-        Ok(report) => to_jstring(&mut env, &report),
-        Err(e) => to_jstring(&mut env, &format!("error={}\n", sanitize(&e))),
+        Ok(report) => {
+            i2d64_log::log_info!("inspected bundle {}: {}", path, report.replace('\n', " | "));
+            to_jstring(&mut env, &report)
+        }
+        Err(e) => {
+            i2d64_log::log_warn!("inspect bundle {} note: {}", path, e);
+            to_jstring(&mut env, &format!("error={}\n", sanitize(&e)))
+        }
     }
 }
 
