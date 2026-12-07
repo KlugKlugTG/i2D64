@@ -202,6 +202,15 @@ pub const fn align_up(value: GuestUSize, align: GuestUSize) -> GuestUSize {
     (value + align - 1) & !(align - 1)
 }
 
+/// Check whether a 64-bit guest pointer is a plausible user-space address
+/// (non-null, `>= 0x1000`, canonical 48-bit VA with optional Android `0xb4` TBI tag).
+#[inline]
+pub const fn is_valid_guest_ptr(addr: GuestUSize) -> bool {
+    let top = addr >> 56;
+    let untagged = addr & 0x00ff_ffff_ffff_ffff;
+    (top == 0 || top == 0xb4) && untagged >= 0x1000 && untagged < (1u64 << 48)
+}
+
 /// Read a NUL-terminated byte string from guest memory, at most `max`
 /// bytes. Returns `None` on a null pointer; an unterminated string is
 /// truncated at `max` (callers treat that as "too long", like `strnlen`).
@@ -210,7 +219,7 @@ pub const fn align_up(value: GuestUSize, align: GuestUSize) -> GuestUSize {
 /// The pointer must be valid mapped guest memory for `max` bytes, or
 /// the string must terminate before the end of its mapping.
 pub unsafe fn read_c_string(ptr: ConstVoidPtr, max: usize) -> Option<Vec<u8>> {
-    if ptr.is_null() || max == 0 {
+    if !is_valid_guest_ptr(ptr.to_bits()) || max == 0 {
         return None;
     }
     // SAFETY: caller guarantees the mapping (see above). The scan stops
@@ -235,7 +244,7 @@ pub unsafe fn read_string(ptr: ConstVoidPtr, max: usize) -> Option<String> {
 /// `dst` must point to writable guest memory with room for
 /// `bytes.len() + 1` bytes.
 pub unsafe fn write_c_string(dst: MutVoidPtr, bytes: &[u8]) -> bool {
-    if dst.is_null() {
+    if !is_valid_guest_ptr(dst.to_bits()) {
         return false;
     }
     // SAFETY: caller guarantees the destination is large enough.

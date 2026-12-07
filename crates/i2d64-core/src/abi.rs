@@ -621,8 +621,13 @@ pub fn has_active_guest_frame() -> bool {
     HOST_SP_STACK.with(|s| !s.borrow().is_empty())
 }
 
+static NULL_FAULT_LAST_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NULL_FAULT_REPEAT_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn clear_pending_signal_crash() {
     PENDING_SIGNAL_CRASH.with(|c| c.set(None));
+    NULL_FAULT_LAST_PC.store(0, std::sync::atomic::Ordering::Relaxed);
+    NULL_FAULT_REPEAT_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
 pub fn take_pending_signal_crash() -> Option<SignalCrashRecord> {
@@ -811,6 +816,45 @@ mod signal_guard {
                 *pc_ptr = lr_reg;
             }
             return;
+        }
+
+        // Fast recovery for null/low-offset pointer load/store (`fault_addr < 0x10000`,
+        // `pc >= 0x10000`, `pc != fault_addr`): zero destination GP register(s) on load,
+        // skip the 4-byte instruction, and guard against tight loops (max 256 repeats).
+        if sig == SIGSEGV && fault_addr < 0x10000 && pc >= 0x10000 && pc != fault_addr && (pc & 3) == 0 {
+            let prev_pc = super::NULL_FAULT_LAST_PC.swap(pc, std::sync::atomic::Ordering::Relaxed);
+            let count = if prev_pc == pc {
+                super::NULL_FAULT_REPEAT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+            } else {
+                super::NULL_FAULT_REPEAT_COUNT.store(1, std::sync::atomic::Ordering::Relaxed);
+                1
+            };
+            if count <= 256 {
+                let insn = unsafe { *(pc as *const u32) };
+                // Check if this is a load/store class instruction (bits 27:25 == xx0, bit 27 == 1)
+                let is_ldst = (insn & 0x0a00_0000) == 0x0800_0000;
+                if is_ldst {
+                    let is_simd = (insn & (1 << 26)) != 0;
+                    let opc = (insn >> 22) & 0x3;
+                    let is_pair = (insn & 0x3a00_0000) == 0x2800_0000;
+                    if !is_simd && opc != 0 {
+                        let rt = (insn & 0x1f) as usize;
+                        if rt < 31 {
+                            unsafe { *regs_ptr.add(rt) = 0 };
+                        }
+                        if is_pair && (opc & 1) != 0 {
+                            let rt2 = ((insn >> 10) & 0x1f) as usize;
+                            if rt2 < 31 {
+                                unsafe { *regs_ptr.add(rt2) = 0 };
+                            }
+                        }
+                    }
+                    unsafe {
+                        *pc_ptr = pc.wrapping_add(4);
+                    }
+                    return;
+                }
+            }
         }
 
         let saved_host_sp = super::i2d64_pop_host_sp();

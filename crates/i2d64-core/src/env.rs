@@ -206,26 +206,38 @@ fn unimplemented_log_text(
     tag: &str,
     symbol: &str,
     action: &str,
-    consequence: &str,
+    _consequence: &str,
     caller: &str,
     pc: u64,
     image: &str,
 ) -> String {
-    format!(
-        "{tag} symbol={symbol} action={action} caller={caller} pc={pc:#018x} image={image}\n  \
-         guest called `{symbol}`, which i2D64 does not implement yet; {consequence}\n  \
-         to fix: implement `{symbol}` in crates/i2d64-hle (register it in the matching \
-         framework module; see LIMITATIONS.md). If the name looks like a variant \
-         (leading `_`, `_$s...` Swift mangling, `OBJC_CLASS_$_...`), check the HLE \
-         registry spelling first\n  \
-         repeats of this symbol are counted silently; see the run summary / crash report"
-    )
+    format!("{tag} symbol={symbol} action={action} caller={caller} pc={pc:#018x} image={image}")
 }
 
 /// Zero the return registers the way a faked return of 0 does
-/// (x0, x1 and the low float result register).
-fn fake_zero_return(regs: &mut Regs) {
-    regs.set_ret_int(0);
+/// (x0, x1 and the low float result register), preserving `this` (`x0`)
+/// for C++ member mutators/constructors/operators that return `*this`.
+fn fake_zero_return(symbol: &str, regs: &mut Regs) {
+    let clean = symbol
+        .strip_prefix("missing:")
+        .unwrap_or(symbol)
+        .trim_start_matches('_');
+    let returns_this = clean.starts_with("ZN")
+        && (clean.contains("6insert")
+            || clean.contains("7replace")
+            || clean.contains("6append")
+            || clean.contains("6assign")
+            || clean.contains("5erase")
+            || clean.contains("C1E")
+            || clean.contains("C2E")
+            || clean.contains("D1E")
+            || clean.contains("D2E")
+            || clean.contains("aSE")
+            || clean.contains("lsE")
+            || clean.contains("rsE"));
+    if !returns_this {
+        regs.set_ret_int(0);
+    }
     regs.set_ret_int2(0);
     regs.v[0] = [0, 0];
 }
@@ -450,10 +462,21 @@ impl Environment {
         match self.dyld.entry(index).map(|e| (e.name.clone(), e.func)) {
             Some((name, func)) => {
                 if i2d64_log::trace_hle_calls_enabled() {
-                    i2d64_log::record_call(format!(
-                        "{name} (guest pc {:#x})",
-                        regs.pc
-                    ));
+                    let clean = name.strip_prefix('_').unwrap_or(&name);
+                    let is_noisy_arc = matches!(
+                        clean,
+                        "objc_retain"
+                            | "objc_release"
+                            | "objc_autorelease"
+                            | "objc_retainAutoreleasedReturnValue"
+                            | "objc_autoreleaseReturnValue"
+                            | "objc_retainAutorelease"
+                            | "objc_retainAutoreleaseReturnValue"
+                            | "objc_claimAutoreleasedReturnValue"
+                    );
+                    if !is_noisy_arc && !clean.starts_with("objc_msgSend") {
+                        i2d64_log::record_call(format!("{name} (pc {:#x})", regs.pc));
+                    }
                 }
                 func(self, regs);
             }
@@ -550,7 +573,7 @@ impl Environment {
                 "AUTO-STUB {symbol} from {:#x} (hit #{hit_count})",
                 regs.pc
             ));
-            fake_zero_return(regs);
+            fake_zero_return(symbol, regs);
             return;
         }
 
@@ -580,7 +603,7 @@ impl Environment {
                     "RETURN-ZERO {symbol} from {:#x} (hit #{hit_count})",
                     regs.pc
                 ));
-                fake_zero_return(regs);
+                fake_zero_return(symbol, regs);
             }
             UnimplementedBehavior::StopWithReport => {
                 log_error!(

@@ -251,38 +251,119 @@ fn hm_nsstring_data_using_encoding(
 
 pub fn alloc_nsdata(env: &mut Environment, bytes: &[u8]) -> GuestUSize {
     let obj = crate::state(env).objc.alloc_object("NSData");
-    let buf = guest_malloc(bytes.len().max(1) as GuestUSize).to_bits();
-    if buf != 0 && !bytes.is_empty() {
-        unsafe { crate::guest_write(buf, bytes) };
+    populate_nsdata(env, obj, bytes);
+    obj
+}
+
+fn populate_nsdata(env: &mut Environment, obj: GuestUSize, bytes: &[u8]) {
+    let buf = guest_malloc(bytes.len().max(16) as GuestUSize).to_bits();
+    if buf != 0 {
+        unsafe { crate::guest_zero(buf, bytes.len().max(16)) };
+        if !bytes.is_empty() {
+            unsafe { crate::guest_write(buf, bytes) };
+        }
     }
     if let Some(entry) = crate::state(env).objc.objects.get_mut(&obj) {
         entry.props.insert("bytes_ptr".to_string(), buf);
         entry.props.insert("length".to_string(), bytes.len() as u64);
         entry.bytes_val = bytes.to_vec();
     }
-    obj
 }
 
-fn hm_nsdata_with_bytes(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_nsdata_empty(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let obj = if sel.starts_with("init") && recv != 0 {
+        populate_nsdata(env, recv, &[]);
+        recv
+    } else {
+        alloc_nsdata(env, &[])
+    };
+    regs.set_ret_int(obj);
+}
+
+fn hm_nsdata_with_length(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let len = (regs.x[2] as usize).min(usize::MAX / 2);
+    let bytes = vec![0u8; len];
+    let obj = if sel.starts_with("init") && recv != 0 {
+        populate_nsdata(env, recv, &bytes);
+        recv
+    } else {
+        alloc_nsdata(env, &bytes)
+    };
+    regs.set_ret_int(obj);
+}
+
+fn hm_nsdata_with_bytes(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
     let ptr = regs.x[2];
     let len = regs.x[3] as usize;
-    let bytes = if ptr != 0 && len > 0 && len <= 256 * 1024 * 1024 {
+    let bytes = if ptr >= 0x1000 && len > 0 && len <= usize::MAX / 2 {
         unsafe { crate::guest_read(ptr, len) }
     } else {
         Vec::new()
     };
-    let obj = alloc_nsdata(env, &bytes);
+    let obj = if sel.starts_with("init") && recv != 0 {
+        populate_nsdata(env, recv, &bytes);
+        recv
+    } else {
+        alloc_nsdata(env, &bytes)
+    };
     regs.set_ret_int(obj);
 }
 
-fn hm_nsdata_with_file(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let path_ns = regs.x[2];
-    let path = crate::state(env)
+fn hm_nsdata_with_data(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let src = regs.x[2];
+    let bytes = crate::state(env)
         .objc
-        .read_nsstring(path_ns)
+        .objects
+        .get(&src)
+        .map(|o| o.bytes_val.clone())
         .unwrap_or_default();
-    if let Ok(bytes) = std::fs::read(&path) {
-        let obj = alloc_nsdata(env, &bytes);
+    let obj = if sel.starts_with("init") && recv != 0 {
+        populate_nsdata(env, recv, &bytes);
+        recv
+    } else {
+        alloc_nsdata(env, &bytes)
+    };
+    regs.set_ret_int(obj);
+}
+
+fn resolve_nsdata_path(env: &mut Environment, arg: GuestUSize) -> String {
+    if let Some(p) = crate::state(env)
+        .objc
+        .objects
+        .get(&arg)
+        .and_then(|o| o.props.get("path").copied())
+    {
+        if let Some(s) = crate::state(env).objc.read_nsstring(p) {
+            return s;
+        }
+    }
+    crate::state(env)
+        .objc
+        .read_nsstring(arg)
+        .unwrap_or_default()
+}
+
+fn hm_nsdata_with_file(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let path = resolve_nsdata_path(env, regs.x[2]);
+    let err_out = if sel.contains("options:error:") {
+        regs.x[4]
+    } else if sel.contains("error:") {
+        regs.x[3]
+    } else {
+        0
+    };
+    if err_out >= 0x1000 {
+        unsafe { crate::guest_write_u64(err_out, 0) };
+    }
+    let mapped = crate::libc::translate_guest_path(env, &path);
+    let data = std::fs::read(&mapped).or_else(|_| std::fs::read(&path));
+    if let Ok(bytes) = data {
+        let obj = if sel.starts_with("init") && recv != 0 {
+            populate_nsdata(env, recv, &bytes);
+            recv
+        } else {
+            alloc_nsdata(env, &bytes)
+        };
         regs.set_ret_int(obj);
     } else {
         regs.set_ret_int(0);
@@ -307,6 +388,125 @@ fn hm_nsdata_length(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
         .and_then(|o| o.props.get("length").copied())
         .unwrap_or(0);
     regs.set_ret_int(len);
+}
+
+fn hm_nsdata_get_bytes(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let dst = regs.x[2];
+    if dst < 0x1000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let Some(bytes) = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.bytes_val.clone())
+    else {
+        regs.set_ret_int(0);
+        return;
+    };
+    if sel == "getBytes:range:" {
+        let loc = (regs.x[3] as usize).min(bytes.len());
+        let len = (regs.x[4] as usize).min(bytes.len().saturating_sub(loc));
+        if len > 0 {
+            unsafe { crate::guest_write(dst, &bytes[loc..loc + len]) };
+        }
+    } else if sel == "getBytes:length:" {
+        let len = (regs.x[3] as usize).min(bytes.len());
+        if len > 0 {
+            unsafe { crate::guest_write(dst, &bytes[..len]) };
+        }
+    } else {
+        if !bytes.is_empty() {
+            unsafe { crate::guest_write(dst, &bytes) };
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsdata_subdata(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let loc = regs.x[2] as usize;
+    let len = regs.x[3] as usize;
+    let bytes = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| {
+            let b = &o.bytes_val;
+            let start = loc.min(b.len());
+            let end = start.saturating_add(len).min(b.len());
+            b[start..end].to_vec()
+        })
+        .unwrap_or_default();
+    let sub = alloc_nsdata(env, &bytes);
+    regs.set_ret_int(sub);
+}
+
+fn hm_nsdata_write_file(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let path = resolve_nsdata_path(env, regs.x[2]);
+    let mapped = crate::libc::translate_guest_path(env, &path);
+    let bytes = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.bytes_val.clone())
+        .unwrap_or_default();
+    if let Some(parent) = mapped.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let ok = std::fs::write(&mapped, &bytes).is_ok();
+    regs.set_ret_int(ok as u64);
+}
+
+fn hm_nsdata_append_bytes(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let ptr = regs.x[2];
+    let len = (regs.x[3] as usize).min(usize::MAX / 2);
+    if ptr >= 0x1000 && len > 0 {
+        let extra = unsafe { crate::guest_read(ptr, len) };
+        let mut combined = crate::state(env)
+            .objc
+            .objects
+            .get(&recv)
+            .map(|o| o.bytes_val.clone())
+            .unwrap_or_default();
+        combined.extend_from_slice(&extra);
+        populate_nsdata(env, recv, &combined);
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsdata_append_data(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let other = regs.x[2];
+    let extra = crate::state(env)
+        .objc
+        .objects
+        .get(&other)
+        .map(|o| o.bytes_val.clone())
+        .unwrap_or_default();
+    if !extra.is_empty() {
+        let mut combined = crate::state(env)
+            .objc
+            .objects
+            .get(&recv)
+            .map(|o| o.bytes_val.clone())
+            .unwrap_or_default();
+        combined.extend_from_slice(&extra);
+        populate_nsdata(env, recv, &combined);
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsdata_set_length(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let new_len = (regs.x[2] as usize).min(usize::MAX / 2);
+    let mut combined = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.bytes_val.clone())
+        .unwrap_or_default();
+    combined.resize(new_len, 0);
+    populate_nsdata(env, recv, &combined);
+    regs.set_ret_int(0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1341,6 +1541,366 @@ fn hm_nsprocessinfo_uptime(
     regs.set_ret_f64(3600.0);
 }
 
+fn hm_nsstring_with_file(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let path = resolve_nsdata_path(env, regs.x[2]);
+    let err_out = if sel.contains("usedEncoding:error:") || sel.contains("encoding:error:") {
+        regs.x[4]
+    } else if sel.contains("error:") {
+        regs.x[3]
+    } else {
+        0
+    };
+    if err_out >= 0x1000 {
+        unsafe { crate::guest_write_u64(err_out, 0) };
+    }
+    let mapped = crate::libc::translate_guest_path(env, &path);
+    let text = std::fs::read(&mapped)
+        .or_else(|_| std::fs::read(&path))
+        .map(|b| String::from_utf8_lossy(&b).to_string())
+        .unwrap_or_default();
+    if sel.starts_with("init") && recv != 0 {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.str_val = Some(text);
+        }
+        regs.set_ret_int(recv);
+    } else {
+        let ns = crate::state(env).objc.alloc_nsstring(&text);
+        regs.set_ret_int(ns);
+    }
+}
+
+fn hm_nsstring_with_data(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let data_obj = regs.x[2];
+    let text = crate::state(env)
+        .objc
+        .objects
+        .get(&data_obj)
+        .map(|o| String::from_utf8_lossy(&o.bytes_val).to_string())
+        .unwrap_or_default();
+    if sel.starts_with("init") && recv != 0 {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.str_val = Some(text);
+        }
+        regs.set_ret_int(recv);
+    } else {
+        let ns = crate::state(env).objc.alloc_nsstring(&text);
+        regs.set_ret_int(ns);
+    }
+}
+
+fn hm_nsstring_get_cstring(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let buf = regs.x[2];
+    let max_len = regs.x[3] as usize;
+    let text = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    if buf >= 0x1000 && max_len > 0 {
+        let bytes = text.as_bytes();
+        let copy_len = bytes.len().min(max_len.saturating_sub(1));
+        if copy_len > 0 {
+            unsafe { crate::guest_write(buf, &bytes[..copy_len]) };
+        }
+        unsafe { crate::guest_write(buf + (copy_len as GuestUSize), &[0]) };
+        regs.set_ret_int(1);
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+fn hm_nsstring_char_at(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let idx = regs.x[2] as usize;
+    let text = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let ch = text.encode_utf16().nth(idx).unwrap_or(0);
+    regs.set_ret_int(ch as u64);
+}
+
+fn hm_nsstring_substring(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let text = crate::state(env)
+        .objc
+        .read_nsstring(recv)
+        .unwrap_or_default();
+    let chars: Vec<char> = text.chars().collect();
+    let sub: String = if sel == "substringFromIndex:" {
+        let start = (regs.x[2] as usize).min(chars.len());
+        chars[start..].iter().collect()
+    } else if sel == "substringToIndex:" {
+        let end = (regs.x[2] as usize).min(chars.len());
+        chars[..end].iter().collect()
+    } else {
+        let start = (regs.x[2] as usize).min(chars.len());
+        let len = regs.x[3] as usize;
+        let end = start.saturating_add(len).min(chars.len());
+        chars[start..end].iter().collect()
+    };
+    let ns = crate::state(env).objc.alloc_nsstring(&sub);
+    regs.set_ret_int(ns);
+}
+
+fn hm_nsstring_range_of(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let needle_ns = regs.x[2];
+    let hay = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let needle = crate::state(env)
+        .objc
+        .read_nsstring(needle_ns)
+        .unwrap_or_default();
+    if !needle.is_empty() {
+        if let Some(pos) = hay.find(&needle) {
+            regs.set_ret_int(pos as u64);
+            regs.set_ret_int2(needle.len() as u64);
+            return;
+        }
+    }
+    // NSNotFound = 0x7fffffffffffffff, length = 0
+    regs.set_ret_int(0x7fff_ffff_ffff_ffff);
+    regs.set_ret_int2(0);
+}
+
+fn hm_nsstring_path_ext(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let a = crate::state(env).objc.read_nsstring(recv).unwrap_or_default();
+    let out = if sel == "pathExtension" {
+        std::path::Path::new(&a)
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else if sel == "stringByDeletingPathExtension" {
+        if let Some(idx) = a.rfind('.') {
+            a[..idx].to_string()
+        } else {
+            a
+        }
+    } else {
+        let ext = crate::state(env)
+            .objc
+            .read_nsstring(regs.x[2])
+            .unwrap_or_default();
+        if ext.is_empty() {
+            a
+        } else {
+            format!("{a}.{ext}")
+        }
+    };
+    let ns = crate::state(env).objc.alloc_nsstring(&out);
+    regs.set_ret_int(ns);
+}
+
+// ---------------------------------------------------------------------------
+// CoreFoundation toll-free bridged CFDictionary / CFArray / CFData / CFNumber
+// ---------------------------------------------------------------------------
+
+pub fn s_CFDictionaryCreateMutable(env: &mut Environment, regs: &mut Regs) {
+    let d = crate::state(env).objc.alloc_object("NSMutableDictionary");
+    regs.set_ret_int(d);
+}
+
+pub fn s_CFDictionaryCreate(env: &mut Environment, regs: &mut Regs) {
+    let keys_ptr = regs.arg_int(1);
+    let vals_ptr = regs.arg_int(2);
+    let count = (regs.arg_int(3) as usize).min(4096);
+    let d = crate::state(env).objc.alloc_object("NSMutableDictionary");
+    if keys_ptr >= 0x1000 && vals_ptr >= 0x1000 {
+        for i in 0..count {
+            let k_ptr = unsafe { guest_read_u64(keys_ptr + (i as GuestUSize) * 8) };
+            let v_ptr = unsafe { guest_read_u64(vals_ptr + (i as GuestUSize) * 8) };
+            let key = crate::state(env)
+                .objc
+                .read_nsstring(k_ptr)
+                .unwrap_or_else(|| format!("{k_ptr:#x}"));
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+                o.dict_val.insert(key, v_ptr);
+            }
+        }
+    }
+    regs.set_ret_int(d);
+}
+
+pub fn s_CFDictionarySetValue(env: &mut Environment, regs: &mut Regs) {
+    let d = regs.arg_int(0);
+    let k_ptr = regs.arg_int(1);
+    let v_ptr = regs.arg_int(2);
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(k_ptr)
+        .unwrap_or_else(|| format!("{k_ptr:#x}"));
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+        o.dict_val.insert(key, v_ptr);
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_CFDictionaryGetValue(env: &mut Environment, regs: &mut Regs) {
+    let d = regs.arg_int(0);
+    let k_ptr = regs.arg_int(1);
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(k_ptr)
+        .unwrap_or_else(|| format!("{k_ptr:#x}"));
+    let val = crate::state(env)
+        .objc
+        .objects
+        .get(&d)
+        .and_then(|o| o.dict_val.get(&key).copied())
+        .unwrap_or(0);
+    regs.set_ret_int(val);
+}
+
+pub fn s_CFDictionaryGetValueIfPresent(env: &mut Environment, regs: &mut Regs) {
+    let d = regs.arg_int(0);
+    let k_ptr = regs.arg_int(1);
+    let val_out = regs.arg_int(2);
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(k_ptr)
+        .unwrap_or_else(|| format!("{k_ptr:#x}"));
+    if let Some(v) = crate::state(env)
+        .objc
+        .objects
+        .get(&d)
+        .and_then(|o| o.dict_val.get(&key).copied())
+    {
+        if val_out >= 0x1000 {
+            unsafe { guest_write_u64(val_out, v) };
+        }
+        regs.set_ret_int(1);
+    } else {
+        if val_out >= 0x1000 {
+            unsafe { guest_write_u64(val_out, 0) };
+        }
+        regs.set_ret_int(0);
+    }
+}
+
+pub fn s_CFDictionaryGetCount(env: &mut Environment, regs: &mut Regs) {
+    let d = regs.arg_int(0);
+    let c = crate::state(env)
+        .objc
+        .objects
+        .get(&d)
+        .map(|o| o.dict_val.len())
+        .unwrap_or(0);
+    regs.set_ret_int(c as u64);
+}
+
+pub fn s_CFArrayCreateMutable(env: &mut Environment, regs: &mut Regs) {
+    let a = crate::state(env).objc.alloc_object("NSMutableArray");
+    regs.set_ret_int(a);
+}
+
+pub fn s_CFArrayCreate(env: &mut Environment, regs: &mut Regs) {
+    let vals_ptr = regs.arg_int(1);
+    let count = (regs.arg_int(2) as usize).min(4096);
+    let a = crate::state(env).objc.alloc_object("NSMutableArray");
+    if vals_ptr >= 0x1000 {
+        for i in 0..count {
+            let v = unsafe { guest_read_u64(vals_ptr + (i as GuestUSize) * 8) };
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&a) {
+                o.array_val.push(v);
+            }
+        }
+    }
+    regs.set_ret_int(a);
+}
+
+pub fn s_CFArrayAppendValue(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let v = regs.arg_int(1);
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&a) {
+        o.array_val.push(v);
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_CFArrayGetCount(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let c = crate::state(env)
+        .objc
+        .objects
+        .get(&a)
+        .map(|o| o.array_val.len())
+        .unwrap_or(0);
+    regs.set_ret_int(c as u64);
+}
+
+pub fn s_CFArrayGetValueAtIndex(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let idx = regs.arg_int(1) as usize;
+    let v = crate::state(env)
+        .objc
+        .objects
+        .get(&a)
+        .and_then(|o| o.array_val.get(idx).copied())
+        .unwrap_or(0);
+    regs.set_ret_int(v);
+}
+
+pub fn s_CFDataCreate(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(1);
+    let len = (regs.arg_int(2) as usize).min(64 * 1024 * 1024);
+    let bytes = if ptr >= 0x1000 && len > 0 {
+        unsafe { crate::guest_read(ptr, len) }
+    } else {
+        Vec::new()
+    };
+    let d = alloc_nsdata(env, &bytes);
+    regs.set_ret_int(d);
+}
+
+pub fn s_CFDataGetBytePtr(env: &mut Environment, regs: &mut Regs) {
+    let d = regs.arg_int(0);
+    hm_nsdata_bytes(env, regs, d, "bytes");
+}
+
+pub fn s_CFDataGetLength(env: &mut Environment, regs: &mut Regs) {
+    let d = regs.arg_int(0);
+    hm_nsdata_length(env, regs, d, "length");
+}
+
+pub fn s_CFNumberCreate(env: &mut Environment, regs: &mut Regs) {
+    let val_ptr = regs.arg_int(2);
+    let val = if val_ptr >= 0x1000 {
+        unsafe { guest_read_u64(val_ptr) }
+    } else {
+        0
+    };
+    let n = crate::state(env).objc.alloc_object("NSNumber");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&n) {
+        o.props.insert("int".to_string(), val);
+        o.props.insert("double".to_string(), val);
+    }
+    regs.set_ret_int(n);
+}
+
+pub fn s_CFNumberGetValue(env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_int(0);
+    let out_ptr = regs.arg_int(2);
+    let val = crate::state(env)
+        .objc
+        .objects
+        .get(&n)
+        .and_then(|o| o.props.get("int").copied())
+        .unwrap_or(0);
+    if out_ptr >= 0x1000 {
+        unsafe { guest_write_u64(out_ptr, val) };
+    }
+    regs.set_ret_int(1);
+}
+
+pub fn s_CFLocaleCopyCurrent(env: &mut Environment, regs: &mut Regs) {
+    hm_nslocale_current(env, regs, 0, "currentLocale");
+}
+
+pub fn s_CFLocaleCopyPreferredLanguages(env: &mut Environment, regs: &mut Regs) {
+    hm_nslocale_preferred_langs(env, regs, 0, "preferredLanguages");
+}
+
+pub fn s_CFLocaleGetValue(env: &mut Environment, regs: &mut Regs) {
+    regs.x[2] = regs.arg_int(1);
+    hm_nslocale_obj_for_key(env, regs, 0, "objectForKey:");
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("NSLog", s_NSLog),
@@ -1378,6 +1938,46 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("CFUUIDCreate", s_CFUUIDCreate),
         ("CFUUIDCreateString", s_CFUUIDCreateString),
         ("CFBooleanGetValue", s_CFBooleanGetValue),
+        ("CFDictionaryCreateMutable", s_CFDictionaryCreateMutable),
+        ("CFDictionaryCreateMutableCopy", s_CFDictionaryCreateMutable),
+        ("CFDictionaryCreate", s_CFDictionaryCreate),
+        ("CFDictionarySetValue", s_CFDictionarySetValue),
+        ("CFDictionaryAddValue", s_CFDictionarySetValue),
+        ("CFDictionaryReplaceValue", s_CFDictionarySetValue),
+        ("CFDictionaryGetValue", s_CFDictionaryGetValue),
+        ("CFDictionaryGetValueIfPresent", s_CFDictionaryGetValueIfPresent),
+        ("CFDictionaryContainsKey", s_CFDictionaryGetValueIfPresent),
+        ("CFDictionaryGetCount", s_CFDictionaryGetCount),
+        ("CFDictionaryRemoveValue", s_CFRelease),
+        ("CFDictionaryRemoveAllValues", s_CFRelease),
+        ("CFArrayCreateMutable", s_CFArrayCreateMutable),
+        ("CFArrayCreateMutableCopy", s_CFArrayCreateMutable),
+        ("CFArrayCreate", s_CFArrayCreate),
+        ("CFArrayAppendValue", s_CFArrayAppendValue),
+        ("CFArrayGetCount", s_CFArrayGetCount),
+        ("CFArrayGetValueAtIndex", s_CFArrayGetValueAtIndex),
+        ("CFArrayRemoveValueAtIndex", s_CFRelease),
+        ("CFArrayRemoveAllValues", s_CFRelease),
+        ("CFSetCreateMutable", s_CFArrayCreateMutable),
+        ("CFSetCreate", s_CFArrayCreate),
+        ("CFSetAddValue", s_CFArrayAppendValue),
+        ("CFSetGetCount", s_CFArrayGetCount),
+        ("CFDataCreate", s_CFDataCreate),
+        ("CFDataCreateWithBytesNoCopy", s_CFDataCreate),
+        ("CFDataCreateMutable", s_CFDataCreate),
+        ("CFDataGetBytePtr", s_CFDataGetBytePtr),
+        ("CFDataGetMutableBytePtr", s_CFDataGetBytePtr),
+        ("CFDataGetLength", s_CFDataGetLength),
+        ("CFNumberCreate", s_CFNumberCreate),
+        ("CFNumberGetValue", s_CFNumberGetValue),
+        ("CFLocaleCopyCurrent", s_CFLocaleCopyCurrent),
+        ("CFLocaleGetSystem", s_CFLocaleCopyCurrent),
+        ("CFLocaleCopyPreferredLanguages", s_CFLocaleCopyPreferredLanguages),
+        ("CFLocaleGetValue", s_CFLocaleGetValue),
+        ("CFLocaleGetIdentifier", s_CFLocaleGetValue),
+        ("CFPreferencesCopyAppValue", s_CFRelease),
+        ("CFPreferencesSetAppValue", s_CFRelease),
+        ("CFPreferencesAppSynchronize", s_CFBooleanGetValue),
     ];
     tables.extend_from_slice(entries);
 }
@@ -1554,10 +2154,113 @@ pub fn init(env: &mut Environment) {
             "componentsSeparatedByString:",
             MethodImp::Host(hm_nsstring_components),
         );
+        objc.add_class_method(
+            cls,
+            "stringWithContentsOfFile:encoding:error:",
+            MethodImp::Host(hm_nsstring_with_file),
+        );
+        objc.add_class_method(
+            cls,
+            "stringWithContentsOfFile:usedEncoding:error:",
+            MethodImp::Host(hm_nsstring_with_file),
+        );
+        objc.add_class_method(
+            cls,
+            "stringWithContentsOfURL:encoding:error:",
+            MethodImp::Host(hm_nsstring_with_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithContentsOfFile:encoding:error:",
+            MethodImp::Host(hm_nsstring_with_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithContentsOfFile:usedEncoding:error:",
+            MethodImp::Host(hm_nsstring_with_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithContentsOfURL:encoding:error:",
+            MethodImp::Host(hm_nsstring_with_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithData:encoding:",
+            MethodImp::Host(hm_nsstring_with_data),
+        );
+        objc.add_instance_method(
+            cls,
+            "getCString:maxLength:encoding:",
+            MethodImp::Host(hm_nsstring_get_cstring),
+        );
+        objc.add_instance_method(
+            cls,
+            "characterAtIndex:",
+            MethodImp::Host(hm_nsstring_char_at),
+        );
+        objc.add_instance_method(
+            cls,
+            "substringFromIndex:",
+            MethodImp::Host(hm_nsstring_substring),
+        );
+        objc.add_instance_method(
+            cls,
+            "substringToIndex:",
+            MethodImp::Host(hm_nsstring_substring),
+        );
+        objc.add_instance_method(
+            cls,
+            "substringWithRange:",
+            MethodImp::Host(hm_nsstring_substring),
+        );
+        objc.add_instance_method(
+            cls,
+            "rangeOfString:",
+            MethodImp::Host(hm_nsstring_range_of),
+        );
+        objc.add_instance_method(
+            cls,
+            "rangeOfString:options:",
+            MethodImp::Host(hm_nsstring_range_of),
+        );
+        objc.add_instance_method(cls, "pathExtension", MethodImp::Host(hm_nsstring_path_ext));
+        objc.add_instance_method(
+            cls,
+            "stringByDeletingPathExtension",
+            MethodImp::Host(hm_nsstring_path_ext),
+        );
+        objc.add_instance_method(
+            cls,
+            "stringByAppendingPathExtension:",
+            MethodImp::Host(hm_nsstring_path_ext),
+        );
     }
 
     // NSData
     for cls in ["NSData", "NSMutableData"] {
+        objc.add_class_method(cls, "data", MethodImp::Host(hm_nsdata_empty));
+        objc.add_instance_method(cls, "init", MethodImp::Host(hm_nsdata_empty));
+        objc.add_class_method(
+            cls,
+            "dataWithLength:",
+            MethodImp::Host(hm_nsdata_with_length),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithLength:",
+            MethodImp::Host(hm_nsdata_with_length),
+        );
+        objc.add_class_method(
+            cls,
+            "dataWithCapacity:",
+            MethodImp::Host(hm_nsdata_empty),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithCapacity:",
+            MethodImp::Host(hm_nsdata_empty),
+        );
         objc.add_class_method(
             cls,
             "dataWithBytes:length:",
@@ -1565,17 +2268,103 @@ pub fn init(env: &mut Environment) {
         );
         objc.add_class_method(
             cls,
-            "dataWithContentsOfFile:",
-            MethodImp::Host(hm_nsdata_with_file),
+            "dataWithBytesNoCopy:length:",
+            MethodImp::Host(hm_nsdata_with_bytes),
         );
         objc.add_class_method(
             cls,
-            "dataWithContentsOfFile:options:error:",
-            MethodImp::Host(hm_nsdata_with_file),
+            "dataWithBytesNoCopy:length:freeWhenDone:",
+            MethodImp::Host(hm_nsdata_with_bytes),
         );
+        objc.add_instance_method(
+            cls,
+            "initWithBytes:length:",
+            MethodImp::Host(hm_nsdata_with_bytes),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithBytesNoCopy:length:",
+            MethodImp::Host(hm_nsdata_with_bytes),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithBytesNoCopy:length:freeWhenDone:",
+            MethodImp::Host(hm_nsdata_with_bytes),
+        );
+        objc.add_class_method(
+            cls,
+            "dataWithData:",
+            MethodImp::Host(hm_nsdata_with_data),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithData:",
+            MethodImp::Host(hm_nsdata_with_data),
+        );
+        for sel in [
+            "dataWithContentsOfFile:",
+            "dataWithContentsOfFile:options:error:",
+            "dataWithContentsOfMappedFile:",
+            "dataWithContentsOfURL:",
+            "dataWithContentsOfURL:options:error:",
+        ] {
+            objc.add_class_method(cls, sel, MethodImp::Host(hm_nsdata_with_file));
+        }
+        for sel in [
+            "initWithContentsOfFile:",
+            "initWithContentsOfFile:options:error:",
+            "initWithContentsOfMappedFile:",
+            "initWithContentsOfURL:",
+            "initWithContentsOfURL:options:error:",
+        ] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsdata_with_file));
+        }
         objc.add_instance_method(cls, "bytes", MethodImp::Host(hm_nsdata_bytes));
         objc.add_instance_method(cls, "mutableBytes", MethodImp::Host(hm_nsdata_bytes));
         objc.add_instance_method(cls, "length", MethodImp::Host(hm_nsdata_length));
+        objc.add_instance_method(cls, "getBytes:", MethodImp::Host(hm_nsdata_get_bytes));
+        objc.add_instance_method(
+            cls,
+            "getBytes:length:",
+            MethodImp::Host(hm_nsdata_get_bytes),
+        );
+        objc.add_instance_method(
+            cls,
+            "getBytes:range:",
+            MethodImp::Host(hm_nsdata_get_bytes),
+        );
+        objc.add_instance_method(
+            cls,
+            "subdataWithRange:",
+            MethodImp::Host(hm_nsdata_subdata),
+        );
+        objc.add_instance_method(
+            cls,
+            "writeToFile:atomically:",
+            MethodImp::Host(hm_nsdata_write_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "writeToFile:options:error:",
+            MethodImp::Host(hm_nsdata_write_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "writeToURL:atomically:",
+            MethodImp::Host(hm_nsdata_write_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "writeToURL:options:error:",
+            MethodImp::Host(hm_nsdata_write_file),
+        );
+        objc.add_instance_method(
+            cls,
+            "appendBytes:length:",
+            MethodImp::Host(hm_nsdata_append_bytes),
+        );
+        objc.add_instance_method(cls, "appendData:", MethodImp::Host(hm_nsdata_append_data));
+        objc.add_instance_method(cls, "setLength:", MethodImp::Host(hm_nsdata_set_length));
     }
 
     // NSArray

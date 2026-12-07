@@ -207,7 +207,7 @@ fn load_executable_bytes(path: &Path, info: &i2d64_ipa::AppInfo) -> Result<Vec<u
         } else {
             format!("{}/{}", info.bundle_rel_path, info.executable_name)
         };
-        if let Ok(bytes) = archive.read_entry(&entry, 512 * 1024 * 1024) {
+        if let Ok(bytes) = archive.read_entry(&entry, usize::MAX / 2) {
             return Ok(bytes);
         }
         let all_names: Vec<String> = archive.entry_names().map(|s| s.to_string()).collect();
@@ -219,7 +219,7 @@ fn load_executable_bytes(path: &Path, info: &i2d64_ipa::AppInfo) -> Result<Vec<u
                 if hdr.len() >= 4 {
                     let m = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
                     if matches!(m, 0xfeed_facf | 0xfeed_face | 0xbeba_feca | 0xcafe_babe) {
-                        if let Ok(bytes) = archive.read_entry(cand, 512 * 1024 * 1024) {
+                        if let Ok(bytes) = archive.read_entry(cand, usize::MAX / 2) {
                             return Ok(bytes);
                         }
                     }
@@ -703,6 +703,189 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLoadIcon(
     to_jstring(&mut env, &encoded)
 }
 
+fn read_min_ios_from_plist(path: &Path, info: &i2d64_ipa::AppInfo) -> Option<String> {
+    let plist_bytes = if path.is_dir() {
+        let p1 = path.join("Info.plist");
+        let p2 = path.join(&info.bundle_rel_path).join("Info.plist");
+        std::fs::read(&p1).or_else(|_| std::fs::read(&p2)).ok()
+    } else {
+        let mut archive = i2d64_ipa::zip::FileZipArchive::open(path).ok()?;
+        let entry = if info.bundle_rel_path.is_empty() {
+            "Info.plist".to_string()
+        } else {
+            format!("{}/Info.plist", info.bundle_rel_path)
+        };
+        archive.read_entry(&entry, 16 * 1024 * 1024).ok()
+    }?;
+    let plist = i2d64_ipa::plist::parse(&plist_bytes).ok()?;
+    for key in ["MinimumOSVersion", "DTPlatformVersion"] {
+        if let Some(s) = plist.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn detect_game_engine(path: &Path, info: &i2d64_ipa::AppInfo, macho: Option<&MachO>) -> String {
+    let bid = info.bundle_id.to_ascii_lowercase();
+    let title = info.title.to_ascii_lowercase();
+    let exec = info.executable_name.to_ascii_lowercase();
+
+    // Hardcoded known games & studio engines
+    if bid.starts_with("com.rovio.")
+        || title.contains("angry birds")
+        || title.contains("bad piggies")
+        || exec.contains("angrybirds")
+        || exec == "absw3"
+        || exec.starts_with("ab")
+    {
+        return "Rovio Kaftan / Fusion (Box2D + Lua)".to_string();
+    }
+    if bid.contains("scottgames")
+        || bid.contains("clickteam")
+        || title.contains("five nights")
+        || title.contains("fnaf")
+        || exec.starts_with("fnaf")
+    {
+        return "Clickteam Fusion 2.5 (iOS Runtime)".to_string();
+    }
+    if bid.contains("robtop")
+        || title.contains("geometry dash")
+        || title.contains("geometryjump")
+        || exec.contains("geometryjump")
+    {
+        return "Cocos2d-x (C++)".to_string();
+    }
+    if bid.contains("mojang")
+        || bid.contains("minecraft")
+        || title.contains("minecraft")
+        || exec.contains("minecraftpe")
+    {
+        return "Bedrock Engine (C++)".to_string();
+    }
+    if bid.contains("limasky") || title.contains("doodle jump") {
+        return "Custom Objective-C / OpenGL ES".to_string();
+    }
+    if bid.contains("halfbrick") || title.contains("jetpack joyride") || title.contains("fruit ninja") {
+        return "Halfbrick Mortar Engine".to_string();
+    }
+    if bid.contains("supercell")
+        || title.contains("clash of clans")
+        || title.contains("clash royale")
+        || title.contains("brawl stars")
+    {
+        return "Supercell Titan Engine".to_string();
+    }
+    if bid.contains("popcap") || title.contains("plants vs") {
+        return "PopCap SexyApp / Lawn Engine".to_string();
+    }
+    if bid.contains("kiloo") || title.contains("subway surfers") || bid.contains("ustwo") || bid.contains("fireproof") {
+        return "Unity Engine (IL2CPP)".to_string();
+    }
+    if bid.contains("robtop") || bid.contains("cocos") {
+        return "Cocos2d-x".to_string();
+    }
+    if bid.contains("epicgames") || title.contains("infinity blade") || title.contains("fortnite") {
+        return "Unreal Engine".to_string();
+    }
+    if bid.contains("gameloft") {
+        return "Gameloft Glitch Engine".to_string();
+    }
+    if bid.contains("rockstargames") || title.contains("grand theft auto") || title.contains("bully") {
+        return "RenderWare / War Drum Engine".to_string();
+    }
+    if bid.contains("terrar") || title.contains("terraria") {
+        return "Unity / XNA (FNA)".to_string();
+    }
+    if bid.contains("chucklefish") || title.contains("stardew valley") {
+        return "MonoGame / XNA".to_string();
+    }
+    if bid.contains("innersloth") || title.contains("among us") {
+        return "Unity Engine (IL2CPP)".to_string();
+    }
+    if bid.contains("roblox") || title.contains("roblox") {
+        return "Roblox Luau Engine".to_string();
+    }
+    if bid.contains("genshin") || bid.contains("mihoyo") || bid.contains("hoyoverse") {
+        return "Unity Engine (Custom)".to_string();
+    }
+
+    // Dynamic inspection from bundle files / archive entries
+    let mut entries: Vec<String> = Vec::new();
+    if path.is_dir() {
+        let root = if info.bundle_rel_path.is_empty() {
+            path.to_path_buf()
+        } else {
+            let sub = path.join(&info.bundle_rel_path);
+            if sub.is_dir() { sub } else { path.to_path_buf() }
+        };
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for e in rd.flatten() {
+                entries.push(e.file_name().to_string_lossy().to_ascii_lowercase());
+            }
+        }
+        let fw = root.join("Frameworks");
+        if let Ok(rd) = std::fs::read_dir(&fw) {
+            for e in rd.flatten() {
+                entries.push(format!("frameworks/{}", e.file_name().to_string_lossy().to_ascii_lowercase()));
+            }
+        }
+    } else if let Ok(archive) = i2d64_ipa::zip::FileZipArchive::open(path) {
+        entries.extend(archive.entry_names().take(4000).map(|s| s.to_ascii_lowercase()));
+    }
+
+    if entries.iter().any(|n| n.contains("unityframework") || n.contains("global-metadata.dat") || n.ends_with("data/boot.config")) {
+        return "Unity Engine".to_string();
+    }
+    if entries.iter().any(|n| n.ends_with("application.ccj") || n.ends_with("application.cci")) {
+        return "Clickteam Fusion 2.5".to_string();
+    }
+    if entries.iter().any(|n| n.ends_with(".pak") && n.contains("ue4") || n.contains("unreal")) {
+        return "Unreal Engine".to_string();
+    }
+    if entries.iter().any(|n| n.ends_with(".pck") || n.contains("godot")) {
+        return "Godot Engine".to_string();
+    }
+    if entries.iter().any(|n| n.contains("flutter.framework") || n.contains("app.framework")) {
+        return "Flutter".to_string();
+    }
+    if entries.iter().any(|n| n.ends_with("game.ios") || n.ends_with("game.unx")) {
+        return "GameMaker Studio".to_string();
+    }
+    if entries.iter().any(|n| n.contains("fmod") || n.contains("cocos")) {
+        return "Cocos2d / C++".to_string();
+    }
+
+    if let Some(m) = macho {
+        for lib in &m.dylibs {
+            let l = lib.name.to_ascii_lowercase();
+            if l.contains("unityframework") {
+                return "Unity Engine".to_string();
+            }
+            if l.contains("spritekit") {
+                return "Apple SpriteKit".to_string();
+            }
+            if l.contains("scenekit") {
+                return "Apple SceneKit".to_string();
+            }
+            if l.contains("metal") && l.contains("opengles") {
+                return "Custom C++ / Metal & OpenGL ES".to_string();
+            }
+            if l.contains("opengles") {
+                return "Custom C++ / OpenGL ES".to_string();
+            }
+        }
+    }
+    if info.is_swift {
+        "Native iOS (Swift / Metal)".to_string()
+    } else {
+        "Native iOS (Objective-C / C++)".to_string()
+    }
+}
+
 fn inspect_report(path: &Path) -> Result<String, String> {
     let info = load_app_info(path)?;
     let mut out = String::new();
@@ -724,8 +907,11 @@ fn inspect_report(path: &Path) -> Result<String, String> {
     kv(&mut out, "source", &info.source_path.to_string_lossy());
     kv(&mut out, "bundle", &info.bundle_rel_path);
 
+    let plist_min_ios = read_min_ios_from_plist(path, &info);
     let data = load_executable_bytes(path, &info)?;
     let (report, macho) = parse_main_macho(&data)?;
+    let engine = detect_game_engine(path, &info, Some(&macho));
+    kv(&mut out, "engine", &engine);
     kv(&mut out, "slices", &report.slices.len().to_string());
     for (i, s) in report.slices.iter().enumerate() {
         kv(
@@ -741,8 +927,19 @@ fn inspect_report(path: &Path) -> Result<String, String> {
         i2d64_core::macho::arch_name(macho.cputype, macho.cpusubtype),
     );
     match macho.minos {
-        Some((maj, min, pat)) => kv(&mut out, "min_ios", &format!("{maj}.{min}.{pat}")),
-        None => kv(&mut out, "min_ios", "unspecified"),
+        Some((maj, min, pat)) => {
+            if pat > 0 {
+                kv(&mut out, "min_ios", &format!("iOS {maj}.{min}.{pat}"));
+            } else {
+                kv(&mut out, "min_ios", &format!("iOS {maj}.{min}"));
+            }
+        }
+        None => {
+            let v = plist_min_ios
+                .map(|s| if s.starts_with("iOS") { s } else { format!("iOS {s}") })
+                .unwrap_or_else(|| "iOS 8.0+".to_string());
+            kv(&mut out, "min_ios", &v);
+        }
     }
     match macho.entry_point {
         Some(ep) => kv(&mut out, "entry_point", &format!("0x{ep:x}")),

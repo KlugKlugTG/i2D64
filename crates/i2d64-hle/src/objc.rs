@@ -89,6 +89,10 @@ pub struct ObjCState {
     pub initialized_classes: std::collections::HashSet<String>,
     /// Classes from `__objc_nlclslist` whose `+load` should run before `__mod_init_func`.
     pub pending_load_classes: Vec<String>,
+    /// Block-backed IMPs created via `imp_implementationWithBlock`: stub symbol -> block ptr.
+    pub imp_blocks: HashMap<String, GuestUSize>,
+    /// Reverse lookup for `imp_getBlock` / `imp_removeBlock`: IMP address -> block ptr.
+    pub imp_addr_to_block: HashMap<GuestUSize, GuestUSize>,
 }
 
 impl ObjCState {
@@ -104,6 +108,8 @@ impl ObjCState {
             cf_constant_strings: HashMap::new(),
             initialized_classes,
             pending_load_classes: Vec::new(),
+            imp_blocks: HashMap::new(),
+            imp_addr_to_block: HashMap::new(),
         }
     }
 
@@ -861,7 +867,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
         }
     }
 
-    log_info!(
+    log_dbg!(
         "registered guest ObjC class {} ({:#x}, size={})",
         class_name,
         cls_ptr,
@@ -1866,6 +1872,91 @@ pub fn s_object_setClass(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(cls);
 }
 
+fn s_imp_block_trampoline(env: &mut Environment, regs: &mut Regs) {
+    let Some(sym) = env.current_dispatch_symbol().map(str::to_string) else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let clean = sym.strip_prefix('_').unwrap_or(&sym);
+    let block_ptr = crate::state(env)
+        .objc
+        .imp_blocks
+        .get(clean)
+        .copied()
+        .unwrap_or(0);
+    if block_ptr < 0x10000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let invoke_fn = unsafe { guest_read_u64(block_ptr + 16) };
+    if invoke_fn < 0x10000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    // ObjC IMP receives (self, _cmd, arg0, arg1, arg2, arg3, arg4, arg5);
+    // Block invoke receives (block, self, arg0, arg1, arg2, arg3, arg4, arg5).
+    let self_obj = regs.x[0];
+    let arg0 = regs.x[2];
+    let arg1 = regs.x[3];
+    let arg2 = regs.x[4];
+    let arg3 = regs.x[5];
+    let arg4 = regs.x[6];
+    let arg5 = regs.x[7];
+    regs.x[0] = block_ptr;
+    regs.x[1] = self_obj;
+    regs.x[2] = arg0;
+    regs.x[3] = arg1;
+    regs.x[4] = arg2;
+    regs.x[5] = arg3;
+    regs.x[6] = arg4;
+    regs.x[7] = arg5;
+    let stack_top = env.threads.current_stack_top();
+    abi::call_guest_function(env, invoke_fn, regs, &[], stack_top);
+}
+
+pub fn s_imp_implementationWithBlock(env: &mut Environment, regs: &mut Regs) {
+    let block_ptr = regs.arg_int(0);
+    if block_ptr < 0x10000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let sym = format!("__imp_block_{block_ptr:#x}");
+    crate::state(env)
+        .objc
+        .imp_blocks
+        .insert(sym.clone(), block_ptr);
+    let idx = env.dyld.register(&sym, s_imp_block_trampoline);
+    let imp_addr = env.host_stub_for_index(idx).unwrap_or(0);
+    if imp_addr != 0 {
+        crate::state(env)
+            .objc
+            .imp_addr_to_block
+            .insert(imp_addr, block_ptr);
+    }
+    regs.set_ret_int(imp_addr);
+}
+
+pub fn s_imp_getBlock(env: &mut Environment, regs: &mut Regs) {
+    let imp_addr = regs.arg_int(0);
+    let block_ptr = crate::state(env)
+        .objc
+        .imp_addr_to_block
+        .get(&imp_addr)
+        .copied()
+        .unwrap_or(0);
+    regs.set_ret_int(block_ptr);
+}
+
+pub fn s_imp_removeBlock(env: &mut Environment, regs: &mut Regs) {
+    let imp_addr = regs.arg_int(0);
+    let removed = crate::state(env)
+        .objc
+        .imp_addr_to_block
+        .remove(&imp_addr)
+        .is_some();
+    regs.set_ret_int(removed as u64);
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         ("objc_msgSend", s_objc_msgSend),
@@ -1969,6 +2060,15 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("objc_setProperty_atomic_copy", s_objc_setProperty_specialized),
         ("objc_getProperty", s_objc_getProperty),
         ("objc_copyStruct", s_objc_copyStruct),
+        ("imp_implementationWithBlock", s_imp_implementationWithBlock),
+        ("imp_getBlock", s_imp_getBlock),
+        ("imp_removeBlock", s_imp_removeBlock),
+        ("objc_constructInstance", s_class_createInstance),
+        ("objc_destructInstance", s_objc_opt_self),
+        ("objc_setUncaughtExceptionHandler", s_objc_destroyWeak),
+        ("objc_exception_rethrow", s_objc_destroyWeak),
+        ("objc_objc_sync_enter", s_objc_sync_enter),
+        ("objc_objc_sync_exit", s_objc_sync_exit),
         ("ivar_getOffset", s_ivar_getOffset),
         ("NSStringFromClass", s_NSStringFromClass),
         ("NSClassFromString", s_NSClassFromString),

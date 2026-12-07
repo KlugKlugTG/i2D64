@@ -1033,6 +1033,8 @@ fn patch_image(
     );
 
     let mut high_pool: Option<(GuestUSize, TrampolinePool)> = None;
+    let mut tls_count = 0usize;
+    let mut syscall_count = 0usize;
 
     for (addr, kind) in all_sites {
         let site_id = env.patch_sites.len() as u32;
@@ -1088,11 +1090,16 @@ fn patch_image(
         unsafe {
             (addr as *mut u32).write_unaligned(branch);
         }
-        log_dbg!(
-            "patched {:?} at {addr:#x} -> stub {stub:#x}",
-            kind
-        );
+        match kind {
+            PatchKind::TlsRead { .. } => tls_count += 1,
+            PatchKind::Syscall => syscall_count += 1,
+        }
     }
+    log_info!(
+        "patched {} sites ({tls_count} TLS, {syscall_count} syscall) in {}",
+        tls_count + syscall_count,
+        env.images[image_index].name
+    );
     pool.flush();
     env.memory
         .protect(pool_base, pool_bytes, PROT_READ | PROT_EXEC)?;
@@ -1209,8 +1216,15 @@ pub fn run_main(
         .iter()
         .flat_map(|img| img.init_functions.iter().copied())
         .collect();
-    for (i, func) in init_fns.iter().enumerate() {
-        log_info!("running initializer {i} at {func:#x}");
+    if !init_fns.is_empty() {
+        log_info!(
+            "running {} C++ static initializer(s) ({:#x}..{:#x})",
+            init_fns.len(),
+            init_fns.first().copied().unwrap_or(0),
+            init_fns.last().copied().unwrap_or(0)
+        );
+    }
+    for (_i, func) in init_fns.iter().enumerate() {
         let mut regs = Regs::new();
         regs.x[0] = argc;
         regs.x[1] = argv_ptr;

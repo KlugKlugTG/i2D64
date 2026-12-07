@@ -72,9 +72,9 @@ pub struct AppInfo {
     pub bundle_rel_path: String,
 }
 
-const MAX_IPA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_ENTRY_BYTES: usize = 512 * 1024 * 1024;
-const MAX_ICON_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IPA_BYTES: u64 = u64::MAX;
+const MAX_ENTRY_BYTES: usize = usize::MAX / 2;
+const MAX_ICON_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decode an icon image (PNG/CgBI or JPEG) and shrink it for the UI.
 fn decode_icon(data: &[u8]) -> Option<Image> {
@@ -1260,9 +1260,7 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(bytes) = archive.read_entry_info(&entry, MAX_ENTRY_BYTES) {
-            let _ = std::fs::write(&out_path, &bytes);
-        }
+        let _ = archive.extract_entry_to_file(&entry, &out_path, MAX_ENTRY_BYTES);
     }
     let _ = std::fs::write(&stamp_file, b"ok");
     Ok(target_app_dir)
