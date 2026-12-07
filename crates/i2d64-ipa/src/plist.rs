@@ -230,6 +230,7 @@ impl<'a> XmlParser<'a> {
 
     /// Read a tag starting at `<`. Returns (name, is_close, is_self_closing).
     fn read_tag(&mut self) -> Result<(String, bool, bool), PlistError> {
+        self.skip_ws();
         if self.peek() != Some(b'<') {
             return Err(self.err("expected '<'"));
         }
@@ -239,6 +240,7 @@ impl<'a> XmlParser<'a> {
             match self.text[self.pos..].find("-->") {
                 Some(end) => {
                     self.pos += end + 3;
+                    self.skip_ws();
                     return self.read_tag();
                 }
                 None => return Err(self.err("unterminated comment")),
@@ -248,6 +250,7 @@ impl<'a> XmlParser<'a> {
             match self.text[self.pos..].find('>') {
                 Some(end) => {
                     self.pos += end + 1;
+                    self.skip_ws();
                     return self.read_tag();
                 }
                 None => return Err(self.err("unterminated declaration")),

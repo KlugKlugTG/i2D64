@@ -175,15 +175,21 @@ impl<'a> BitReader<'a> {
     }
 
     fn peek_bits(&mut self, n: u32) -> Result<u32, JpegError> {
+        if n == 0 {
+            return Ok(0);
+        }
         if self.bit_cnt < n {
             self.fill()?;
         }
-        Ok((self.bit_buf >> (self.bit_cnt - n)) & ((1u32 << n) - 1))
+        Ok((self.bit_buf >> (self.bit_cnt - n)) & (((1u64 << n) - 1) as u32))
     }
 
     fn drop_bits(&mut self, n: u32) {
-        self.bit_cnt -= n;
-        self.bit_buf &= (1u64 << self.bit_cnt) as u32 - 1;
+        if n == 0 {
+            return;
+        }
+        self.bit_cnt = self.bit_cnt.saturating_sub(n);
+        self.bit_buf &= ((1u64 << self.bit_cnt) - 1) as u32;
         if self.bit_cnt == 0 {
             self.bit_buf = 0;
         }
@@ -196,6 +202,9 @@ impl<'a> BitReader<'a> {
     }
 
     fn bits(&mut self, n: u32) -> Result<u32, JpegError> {
+        if n == 0 {
+            return Ok(0);
+        }
         let v = self.peek_bits(n)?;
         self.drop_bits(n);
         Ok(v)
@@ -205,7 +214,7 @@ impl<'a> BitReader<'a> {
     fn align_to_marker(&mut self) {
         // Discard partial byte bits.
         self.bit_cnt %= 8;
-        self.bit_buf &= (1u64 << self.bit_cnt) as u32 - 1;
+        self.bit_buf &= ((1u64 << self.bit_cnt) - 1) as u32;
         // Rewind the byte we may have peeked past.
         self.pos = self.pos.saturating_sub(((self.bit_cnt + 7) / 8) as usize);
         self.bit_cnt = 0;

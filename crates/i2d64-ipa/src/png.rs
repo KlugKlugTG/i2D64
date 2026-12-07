@@ -522,10 +522,13 @@ mod tests {
         assert_eq!((image.width, image.height), (4, 2));
         // Opaque red stored premultiplied -> straight red.
         assert_eq!(image.pixel(0, 0), [255, 0, 0, 255]);
-        // Half-transparent green: premultiplied 64 -> ~128.
+        // Half-transparent green: premultiplied 128 -> 255.
         let p = image.pixel(1, 0);
-        assert_eq!(p[3], 128);
-        assert!((p[1] as i32 - 128).abs() <= 2, "green channel {p:?}");
+        assert_eq!(p, [0, 255, 0, 128]);
+        // Half-transparent grey at (3, 1): premultiplied 64 -> ~128.
+        let p31 = image.pixel(3, 1);
+        assert_eq!(p31[3], 128);
+        assert!((p31[1] as i32 - 128).abs() <= 2, "channel {p31:?}");
         // Fully transparent white -> alpha 0 (channels zeroed).
         assert_eq!(image.pixel(3, 0), [0, 0, 0, 0]);
         // (200,100,50,200) premultiplied in fixture.
