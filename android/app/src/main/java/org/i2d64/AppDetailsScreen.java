@@ -1,225 +1,196 @@
 package org.i2d64;
 
 import android.app.Activity;
-import android.graphics.Bitmap;
-import android.graphics.Typeface;
-import android.os.Handler;
-import android.os.Looper;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.StyleSpan;
+import android.app.Dialog;
+import android.content.Intent;
 import android.view.Gravity;
+import android.view.View;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.util.Locale;
 
 /**
- * Game detail and binary analysis sheet: hero card with iOS squircle icon,
- * direct LAUNCH GAME button, pre-flight compatibility checklist, and Mach-O
- * segment/dylib inspector.
+ * Full-screen sheet displaying Mach-O architecture, linked dylibs,
+ * launch pre-flight checks, Launch button, and Delete button.
  */
-final class AppDetailsScreen extends LinearLayout {
+public final class AppDetailsScreen {
+    private AppDetailsScreen() {}
 
-    private final Activity activity;
-    private final Handler main = new Handler(Looper.getMainLooper());
-    private final AppEntry entry;
+    public static void show(final Activity a, final AppEntry entry) {
+        final Dialog dialog = new Dialog(a, android.R.style.Theme_Black_NoTitleBar);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+        }
 
-    private final TextView output;
+        LinearLayout outer = new LinearLayout(a);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(Ui.BG_PRIMARY);
 
-    AppDetailsScreen(Activity activity, MainActivity host, AppEntry entry, Bitmap preloadedIcon) {
-        super(activity);
-        this.activity = activity;
-        this.entry = entry;
-        setOrientation(VERTICAL);
-        setBackgroundColor(Ui.BG);
+        // Top bar
+        LinearLayout topBar = new LinearLayout(a);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = Ui.dp(a, 16);
+        topBar.setPadding(pad, Ui.dp(a, 12), pad, Ui.dp(a, 12));
 
-        ScrollView scroll = new ScrollView(activity);
+        TextView closeBtn = Ui.button(a, "← Back", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+        topBar.addView(closeBtn);
+
+        TextView barTitle = Ui.title(a, "App Inspector", 16f);
+        barTitle.setPadding(Ui.dp(a, 14), 0, 0, 0);
+        topBar.addView(barTitle);
+        outer.addView(topBar);
+
+        ScrollView scroll = new ScrollView(a);
         scroll.setFillViewport(true);
-        addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-        LinearLayout body = new LinearLayout(activity);
-        body.setOrientation(VERTICAL);
-        int pad = Ui.dp(activity, 14);
-        body.setPadding(pad, Ui.dp(activity, 10), pad, pad);
-        scroll.addView(body, new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        final LinearLayout root = new LinearLayout(a);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, Ui.dp(a, 4), pad, Ui.dp(a, 28));
 
-        TextView backBtn = Ui.secondaryButton(activity, "BACK TO LIBRARY");
-        backBtn.setOnClickListener(v -> host.showLibrary());
-        LayoutParams backLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        backLp.bottomMargin = Ui.dp(activity, 10);
-        body.addView(backBtn, backLp);
+        // Hero card
+        LinearLayout hero = Ui.card(a);
+        LinearLayout heroTop = new LinearLayout(a);
+        heroTop.setOrientation(LinearLayout.HORIZONTAL);
+        heroTop.setGravity(Gravity.CENTER_VERTICAL);
 
-        // Hero identity card
-        LinearLayout heroCard = Ui.card(activity);
-        LinearLayout topRow = new LinearLayout(activity);
-        topRow.setOrientation(HORIZONTAL);
-        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(a);
+        int iconPx = Ui.dp(a, 68);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(iconPx, iconPx);
+        ilp.rightMargin = Ui.dp(a, 14);
+        icon.setLayoutParams(ilp);
+        icon.setImageBitmap(LibraryScreen.buildAppIcon(a, entry, iconPx));
+        heroTop.addView(icon);
 
-        int iconSize = Ui.dp(activity, 72);
-        ImageView iconView = new ImageView(activity);
-        iconView.setScaleType(ImageView.ScaleType.FIT_XY);
-        Bitmap sq = preloadedIcon != null
-                ? preloadedIcon
-                : LibraryScreen.getOrLoadSquircleIcon(entry, iconSize);
-        iconView.setImageBitmap(sq);
-        LayoutParams ilp = new LayoutParams(iconSize, iconSize);
-        ilp.rightMargin = Ui.dp(activity, 14);
-        topRow.addView(iconView, ilp);
+        LinearLayout heroText = new LinearLayout(a);
+        heroText.setOrientation(LinearLayout.VERTICAL);
+        heroText.addView(Ui.title(a, entry.title, 18f));
+        TextView bid = Ui.subtitle(a, entry.bundleId.isEmpty() ? entry.executable : entry.bundleId);
+        bid.setPadding(0, Ui.dp(a, 2), 0, Ui.dp(a, 6));
+        heroText.addView(bid);
 
-        LinearLayout titleCol = new LinearLayout(activity);
-        titleCol.setOrientation(VERTICAL);
-        titleCol.setLayoutParams(new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
-        titleCol.addView(Ui.title(activity, entry.title, 18));
+        int archBg = entry.hasArm64 ? 0xFF143529 : 0xFF3B1D1D;
+        int archFg = entry.hasArm64 ? Ui.SUCCESS : Ui.DANGER;
+        heroText.addView(Ui.badge(a,
+                entry.archBadge.toUpperCase(Locale.US), archBg, archFg));
+        heroTop.addView(heroText);
+        hero.addView(heroTop);
 
-        String sub = entry.bundleId.isEmpty() ? entry.executable : entry.bundleId;
-        if (!entry.version.isEmpty()) {
-            sub += "  (v" + entry.version + ")";
-        }
-        TextView subTv = Ui.mono(activity, sub, 12);
-        subTv.setTextColor(Ui.TEXT_SUB);
-        titleCol.addView(subTv);
+        // Action row: Launch + Delete
+        LinearLayout btnRow = new LinearLayout(a);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        brlp.topMargin = Ui.dp(a, 14);
 
-        LinearLayout chips = new LinearLayout(activity);
-        chips.setOrientation(HORIZONTAL);
-        chips.setPadding(0, Ui.dp(activity, 6), 0, 0);
-        addChip(chips, entry.archBadge.toUpperCase(), entry.isRunnableArch() ? Ui.OK : Ui.FAIL);
-        addChip(chips, entry.encrypted ? "ENCRYPTED" : "DECRYPTED", entry.encrypted ? Ui.FAIL : Ui.OK);
-        addChip(chips, "METAL -> VULKAN", Ui.ACCENT);
-        titleCol.addView(chips);
-        topRow.addView(titleCol);
-        heroCard.addView(topRow);
-
-        // Primary LAUNCH GAME button inside hero card
-        TextView launchBtn = Ui.primaryButton(activity, "LAUNCH GAME");
-        launchBtn.setPadding(0, Ui.dp(activity, 12), 0, Ui.dp(activity, 12));
-        launchBtn.setOnClickListener(v -> LibraryScreen.launchGame(activity, entry));
-        LayoutParams llp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        llp.topMargin = Ui.dp(activity, 14);
-        heroCard.addView(launchBtn, llp);
-
-        heroCard.addView(Ui.divider(activity));
-        heroCard.addView(Ui.keyValueRow(activity, "Executable", entry.executable));
-        heroCard.addView(Ui.keyValueRow(activity, "Bundle ID",
-                entry.bundleId.isEmpty() ? "(none)" : entry.bundleId));
-        heroCard.addView(Ui.keyValueRow(activity, "Architecture", entry.archBadge));
-        heroCard.addView(Ui.keyValueRow(activity, "Source", entry.sourcePath));
-
-        body.addView(heroCard);
-
-        // Action row: Compatibility Check vs Mach-O Inspector
-        LinearLayout actionRow = new LinearLayout(activity);
-        actionRow.setOrientation(HORIZONTAL);
-        LayoutParams arLp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        arLp.topMargin = Ui.dp(activity, 10);
-        arLp.bottomMargin = Ui.dp(activity, 10);
-        actionRow.setLayoutParams(arLp);
-
-        TextView checkBtn = Ui.secondaryButton(activity, "COMPATIBILITY CHECK");
-        checkBtn.setOnClickListener(v -> runLaunchCheck());
-        LayoutParams c1 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-        c1.rightMargin = Ui.dp(activity, 6);
-        actionRow.addView(checkBtn, c1);
-
-        TextView inspectBtn = Ui.secondaryButton(activity, "MACH-O INSPECTOR");
-        inspectBtn.setOnClickListener(v -> runInspect());
-        LayoutParams c2 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-        c2.leftMargin = Ui.dp(activity, 6);
-        actionRow.addView(inspectBtn, c2);
-
-        body.addView(actionRow);
-
-        LinearLayout outCard = Ui.card(activity);
-        output = Ui.mono(activity, "Running pre-flight check...", 12);
-        outCard.addView(output);
-        body.addView(outCard);
-
-        runLaunchCheck();
-    }
-
-    private void addChip(LinearLayout row, String label, int color) {
-        TextView c = Ui.chip(activity, label, color);
-        LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = Ui.dp(activity, 6);
-        row.addView(c, lp);
-    }
-
-    private void runLaunchCheck() {
-        output.setText("Running native pre-flight verification...");
-        new Thread(() -> {
-            final String raw = NativeBridge.nativeLaunchCheck(entry.sourcePath);
-            main.post(() -> output.setText(formatLaunchCheck(raw)));
-        }).start();
-    }
-
-    private void runInspect() {
-        output.setText("Parsing Mach-O headers, segments, and dyld fixups...");
-        new Thread(() -> {
-            final String raw = NativeBridge.nativeInspectApp(entry.sourcePath);
-            main.post(() -> output.setText(formatInspect(raw)));
-        }).start();
-    }
-
-    private CharSequence formatLaunchCheck(String raw) {
-        SpannableStringBuilder sb = new SpannableStringBuilder();
-        if (raw == null || raw.isEmpty()) {
-            sb.append("No launch check output.");
-            return sb;
-        }
-        for (String line : raw.split("\n")) {
-            if (line.isEmpty()) {
-                continue;
+        boolean canRun = entry.hasArm64 && !entry.encrypted;
+        String launchLabel = entry.encrypted
+                ? "Encrypted IPA (Decryption Required)"
+                : (!entry.hasArm64 ? "32-bit Only (Requires 64-bit ARM64)" : "Launch Game");
+        TextView launchBtn = Ui.button(a, launchLabel, canRun, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (entry.encrypted) {
+                    Toast.makeText(a,
+                            "This IPA is FairPlay encrypted (cryptid != 0). Use a decrypted IPA.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (!entry.hasArm64) {
+                    Toast.makeText(a,
+                            "This IPA is 32-bit only (" + entry.archBadge + "). i2D64 requires 64-bit ARM64.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                dialog.dismiss();
+                Intent intent = new Intent(a, EmulatorActivity.class);
+                intent.putExtra(EmulatorActivity.EXTRA_SOURCE_PATH, entry.sourcePath);
+                intent.putExtra(EmulatorActivity.EXTRA_TITLE, entry.title);
+                intent.putExtra(EmulatorActivity.EXTRA_BUNDLE_ID, entry.bundleId);
+                a.startActivity(intent);
             }
-            String[] p = line.split("\t", 2);
-            String level = p[0];
-            String msg = p.length > 1 ? p[1] : "";
-            int color;
-            String tag;
-            switch (level) {
-                case "OK":
-                    color = Ui.OK;
-                    tag = "[PASS]  ";
-                    break;
-                case "WARN":
-                    color = Ui.WARN;
-                    tag = "[INFO]  ";
-                    break;
-                default:
-                    color = Ui.FAIL;
-                    tag = "[FAIL]  ";
-                    break;
+        });
+        LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lbp.rightMargin = Ui.dp(a, 8);
+        btnRow.addView(launchBtn, lbp);
+
+        TextView delBtn = Ui.button(a, "Remove", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                deleteRecursive(new File(entry.sourcePath));
+                dialog.dismiss();
+                LibraryScreen.refresh(a);
+                Toast.makeText(a, "Removed " + entry.title, Toast.LENGTH_SHORT).show();
             }
-            int start = sb.length();
-            sb.append(tag);
-            sb.setSpan(new ForegroundColorSpan(color), start, sb.length(),
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sb.setSpan(new StyleSpan(Typeface.BOLD), start, sb.length(),
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sb.append(msg).append("\n");
+        });
+        btnRow.addView(delBtn);
+        hero.addView(btnRow, brlp);
+        root.addView(hero);
+
+        // Pre-flight check card
+        root.addView(Ui.sectionHeader(a, "PRE-FLIGHT COMPATIBILITY"));
+        final LinearLayout checkCard = Ui.card(a);
+        String checks = NativeBridge.launchCheck(entry.sourcePath);
+        if (checks != null && !checks.trim().isEmpty()) {
+            for (String line : checks.split("\n")) {
+                if (line.trim().isEmpty()) continue;
+                String[] parts = line.split("\t", 2);
+                String level = parts[0];
+                String msg = parts.length > 1 ? parts[1] : line;
+                boolean ok = "OK".equalsIgnoreCase(level);
+                TextView tv = Ui.body(a, (ok ? "✓  " : "✕  ") + msg);
+                tv.setTextColor(ok ? Ui.SUCCESS : Ui.DANGER);
+                tv.setPadding(0, Ui.dp(a, 3), 0, Ui.dp(a, 3));
+                checkCard.addView(tv);
+            }
         }
-        return sb;
+        root.addView(checkCard);
+
+        // Mach-O inspection card
+        root.addView(Ui.sectionHeader(a, "MACH-O BINARY REPORT"));
+        LinearLayout inspectCard = Ui.card(a);
+        String report = NativeBridge.inspectApp(entry.sourcePath);
+        TextView mono = Ui.mono(a, report != null ? report.trim() : "(no report)");
+        mono.setTextIsSelectable(true);
+        inspectCard.addView(mono);
+        root.addView(inspectCard);
+
+        scroll.addView(root);
+        outer.addView(scroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        dialog.setContentView(outer);
+        dialog.show();
     }
 
-    private CharSequence formatInspect(String raw) {
-        if (raw == null || raw.isEmpty()) {
-            return "Empty inspection report.";
-        }
-        StringBuilder out = new StringBuilder();
-        for (String line : raw.split("\n")) {
-            if (line.isEmpty()) {
-                continue;
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) {
+                    deleteRecursive(c);
+                }
             }
-            int eq = line.indexOf('=');
-            if (eq <= 0) {
-                out.append(line).append('\n');
-                continue;
-            }
-            String k = line.substring(0, eq);
-            String v = line.substring(eq + 1);
-            out.append(String.format("%-16s %s\n", k, v));
         }
-        return out.toString();
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 }

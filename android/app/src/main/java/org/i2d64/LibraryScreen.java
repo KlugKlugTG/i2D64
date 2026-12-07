@@ -1,22 +1,25 @@
 package org.i2d64;
 
 import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.RectF;
+import android.graphics.Shader;
+import android.graphics.Typeface;
 import android.net.Uri;
-import android.os.Build;
-import android.os.Environment;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
-import android.util.LruCache;
-import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.EditText;
@@ -30,136 +33,26 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * Game Library screen: iOS squircle icons, Grid/List view toggle, live search filter,
- * one-tap game launch into {@link EmulatorActivity}, and detail sheet navigation.
+ * Main library screen: search bar, action bar (Add .ipa / Add Folder / Rescan),
+ * and clean app cards with launch & details actions.
  */
-final class LibraryScreen extends LinearLayout {
+public final class LibraryScreen {
+    private static LinearLayout listContainer;
+    private static TextView countBadge;
+    private static String currentQuery = "";
+    private static List<AppEntry> cachedEntries = new ArrayList<>();
+    private static boolean importing = false;
 
-    static final int REQ_PICK_IPA = 1001;
-    static final int REQ_PICK_FOLDER = 1002;
-    static final int REQ_STORAGE_PERM = 1003;
+    private LibraryScreen() {}
 
-    interface Listener {
-        void onSelectApp(AppEntry app, Bitmap icon);
-    }
-
-    private static final LruCache<String, Bitmap> ICON_MEM_CACHE = new LruCache<>(64);
-
-    private final Activity activity;
-    private final Listener listener;
-    private final Handler main = new Handler(Looper.getMainLooper());
-
-    private final TextView statusText;
-    private final TextView modeToggleBtn;
-    private final EditText searchInput;
-    private final LinearLayout listContainer;
-
-    private final List<AppEntry> allApps = new ArrayList<>();
-    private boolean gridMode = false;
-    private String filterQuery = "";
-
-    LibraryScreen(Activity activity, Listener listener) {
-        super(activity);
-        this.activity = activity;
-        this.listener = listener;
-        setOrientation(VERTICAL);
-        setBackgroundColor(Ui.BG);
-        int pad = Ui.dp(activity, 14);
-        setPadding(pad, Ui.dp(activity, 10), pad, pad);
-
-        // Top toolbar: Import IPA, Import Folder, Rescan, Grid/List toggle
-        LinearLayout actions = new LinearLayout(activity);
-        actions.setOrientation(HORIZONTAL);
-        actions.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView importIpa = Ui.primaryButton(activity, "IMPORT IPA");
-        importIpa.setOnClickListener(v -> pickIpaFile());
-        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(
-                0, LayoutParams.WRAP_CONTENT, 1.15f);
-        b1.rightMargin = Ui.dp(activity, 6);
-        actions.addView(importIpa, b1);
-
-        TextView importDir = Ui.secondaryButton(activity, "FOLDER");
-        importDir.setOnClickListener(v -> pickFolder());
-        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(
-                0, LayoutParams.WRAP_CONTENT, 0.85f);
-        b2.rightMargin = Ui.dp(activity, 6);
-        actions.addView(importDir, b2);
-
-        TextView rescanBtn = Ui.secondaryButton(activity, "RESCAN");
-        rescanBtn.setOnClickListener(v -> scan());
-        LinearLayout.LayoutParams b3 = new LinearLayout.LayoutParams(
-                0, LayoutParams.WRAP_CONTENT, 0.85f);
-        b3.rightMargin = Ui.dp(activity, 6);
-        actions.addView(rescanBtn, b3);
-
-        modeToggleBtn = Ui.secondaryButton(activity, "GRID");
-        modeToggleBtn.setOnClickListener(v -> {
-            gridMode = !gridMode;
-            modeToggleBtn.setText(gridMode ? "LIST" : "GRID");
-            renderList();
-        });
-        LinearLayout.LayoutParams b4 = new LinearLayout.LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        actions.addView(modeToggleBtn, b4);
-
-        addView(actions, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-
-        // Search input + status bar
-        searchInput = new EditText(activity);
-        searchInput.setHint("Filter games by title or bundle ID...");
-        searchInput.setHintTextColor(Ui.TEXT_DIM);
-        searchInput.setTextColor(Ui.TEXT);
-        searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        searchInput.setSingleLine(true);
-        searchInput.setBackground(Ui.roundedBox(activity, Ui.SURFACE, Ui.BORDER, 10));
-        int sp = Ui.dp(activity, 10);
-        searchInput.setPadding(Ui.dp(activity, 12), sp, Ui.dp(activity, 12), sp);
-        LayoutParams slp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        slp.topMargin = Ui.dp(activity, 8);
-        addView(searchInput, slp);
-        searchInput.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
-            }
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {
-                filterQuery = s != null ? s.toString().trim().toLowerCase() : "";
-                renderList();
-            }
-
-            @Override
-            public void afterTextChanged(Editable s) {
-            }
-        });
-
-        statusText = Ui.mono(activity, "Scanning library...", 11);
-        statusText.setTextColor(Ui.TEXT_DIM);
-        statusText.setPadding(Ui.dp(activity, 2), Ui.dp(activity, 6), Ui.dp(activity, 2), Ui.dp(activity, 6));
-        addView(statusText);
-
-        ScrollView scroll = new ScrollView(activity);
-        scroll.setFillViewport(true);
-        listContainer = new LinearLayout(activity);
-        listContainer.setOrientation(VERTICAL);
-        scroll.addView(listContainer, new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
-        addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
-    }
-
-    File libraryDir() {
-        File base = activity.getExternalFilesDir(null);
-        if (base == null) {
-            base = activity.getFilesDir();
-        }
+    public static File libraryDir(Context c) {
+        File base = c.getExternalFilesDir(null);
+        if (base == null) base = c.getFilesDir();
         File dir = new File(base, "apps");
         if (!dir.exists()) {
             //noinspection ResultOfMethodCallIgnored
@@ -168,418 +61,607 @@ final class LibraryScreen extends LinearLayout {
         return dir;
     }
 
-    static void launchGame(Activity act, AppEntry app) {
-        if (app.encrypted) {
-            Toast.makeText(act,
-                    "FairPlay encrypted IPA (cryptid != 0). Use a decrypted IPA.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (!app.isRunnableArch()) {
-            Toast.makeText(act,
-                    "32-bit armv7 binary. i2D64 requires a 64-bit ARM64 IPA.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        Intent intent = new Intent(act, EmulatorActivity.class);
-        intent.putExtra(EmulatorActivity.EXTRA_PATH, app.sourcePath);
-        intent.putExtra(EmulatorActivity.EXTRA_TITLE, app.title);
-        act.startActivity(intent);
+    public static View create(final MainActivity activity) {
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(Ui.BG_PRIMARY);
+
+        LinearLayout root = new LinearLayout(activity);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = Ui.dp(activity, 16);
+        root.setPadding(pad, Ui.dp(activity, 12), pad, Ui.dp(activity, 28));
+
+        // Action row: Add .ipa + Add Folder + Rescan
+        LinearLayout actions = new LinearLayout(activity);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView addIpa = Ui.button(activity, "+ Add .ipa", true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                activity.pickIpaFile();
+            }
+        });
+        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp1.rightMargin = Ui.dp(activity, 8);
+        actions.addView(addIpa, lp1);
+
+        TextView addFolder = Ui.button(activity, "+ Folder", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                activity.pickIpaFolder();
+            }
+        });
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp2.rightMargin = Ui.dp(activity, 8);
+        actions.addView(addFolder, lp2);
+
+        TextView refresh = Ui.button(activity, "Rescan", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                refresh(activity);
+            }
+        });
+        actions.addView(refresh);
+        root.addView(actions);
+
+        // Search box
+        EditText search = new EditText(activity);
+        search.setHint("Filter apps by title or bundle ID...");
+        search.setHintTextColor(Ui.TEXT_MUTED);
+        search.setTextColor(Ui.TEXT_PRIMARY);
+        search.setTextSize(14f);
+        search.setSingleLine(true);
+        search.setBackground(Ui.roundRect(activity, Ui.BG_SURFACE, Ui.BORDER, 10, 1));
+        int sp = Ui.dp(activity, 12);
+        search.setPadding(sp, Ui.dp(activity, 10), sp, Ui.dp(activity, 10));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dp(activity, 10);
+        slp.bottomMargin = Ui.dp(activity, 12);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                currentQuery = s != null ? s.toString().trim().toLowerCase(Locale.US) : "";
+                renderList(activity);
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {}
+        });
+        root.addView(search, slp);
+
+        // Section header + count badge
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView hdrTitle = Ui.sectionHeader(activity, "INSTALLED BUNDLES");
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        hdr.addView(hdrTitle, hlp);
+
+        countBadge = Ui.badge(activity, "0 APPS", Ui.BG_ELEVATED, Ui.TEXT_SECONDARY);
+        hdr.addView(countBadge);
+        root.addView(hdr);
+
+        listContainer = new LinearLayout(activity);
+        listContainer.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        llp.topMargin = Ui.dp(activity, 6);
+        root.addView(listContainer, llp);
+
+        scroll.addView(root);
+        refresh(activity);
+        return scroll;
     }
 
-    void scan() {
-        if (Build.VERSION.SDK_INT <= 32
-                && activity.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED) {
-            activity.requestPermissions(
-                    new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE},
-                    REQ_STORAGE_PERM);
-        }
-        final File primary = libraryDir();
-        final File sdcard = new File(Environment.getExternalStorageDirectory(), "i2D64");
-        statusText.setText("Scanning " + primary.getAbsolutePath() + "...");
-
-        new Thread(() -> {
-            List<AppEntry> found = new ArrayList<>();
-            int errors = 0;
-            errors += scanOneRoot(primary, found);
-            if (sdcard.isDirectory() && sdcard.canRead()) {
-                errors += scanOneRoot(sdcard, found);
-            }
-            // Pre-populate squircle icon bitmaps on the background thread
-            int iconPx = Ui.dp(activity, 60);
-            for (AppEntry app : found) {
-                getOrLoadSquircleIcon(app, iconPx);
-            }
-            final int totalErrors = errors;
-            main.post(() -> {
-                allApps.clear();
-                allApps.addAll(found);
-                String status = allApps.size() + " TITLE(S) READY";
-                if (totalErrors > 0) {
-                    status += "  |  " + totalErrors + " UNREADABLE";
-                }
-                status += "  |  " + primary.getAbsolutePath();
-                statusText.setText(status);
-                renderList();
-            });
-        }).start();
+    public static void refresh(final Activity activity) {
+        if (listContainer == null) return;
+        File dir = libraryDir(activity);
+        String raw = NativeBridge.scanLibrary(dir.getAbsolutePath());
+        cachedEntries = AppEntry.parseList(raw);
+        renderList(activity);
     }
 
-    private int scanOneRoot(File root, List<AppEntry> out) {
-        if (!NativeBridge.isLoaded()) return 0;
-        String raw = NativeBridge.nativeScanLibrary(root.getAbsolutePath());
-        if (raw == null || raw.isEmpty()) {
-            return 0;
-        }
-        int errors = 0;
-        for (String line : raw.split("\n")) {
-            if (line.isEmpty()) {
-                continue;
-            }
-            if (line.startsWith("#errors=")) {
-                try {
-                    errors = Integer.parseInt(line.substring("#errors=".length()).trim());
-                } catch (NumberFormatException ignored) {
-                }
-                continue;
-            }
-            AppEntry e = AppEntry.fromScanLine(line);
-            if (e != null) {
-                out.add(e);
-            }
-        }
-        return errors;
-    }
-
-    static Bitmap getOrLoadSquircleIcon(AppEntry app, int sizePx) {
-        String key = app.sourcePath + "@" + sizePx;
-        Bitmap cached = ICON_MEM_CACHE.get(key);
-        if (cached != null) {
-            return cached;
-        }
-        Bitmap rawBmp = decodeIcon(app.sourcePath);
-        Bitmap squircle = rawBmp != null
-                ? Ui.toSquircleBitmap(rawBmp, sizePx)
-                : Ui.generateMonogramSquircle(app.title, sizePx);
-        if (squircle != null) {
-            ICON_MEM_CACHE.put(key, squircle);
-        }
-        return squircle;
-    }
-
-    private void renderList() {
+    private static void renderList(final Activity activity) {
+        if (listContainer == null) return;
         listContainer.removeAllViews();
+
         List<AppEntry> filtered = new ArrayList<>();
-        for (AppEntry app : allApps) {
-            if (filterQuery.isEmpty()
-                    || app.title.toLowerCase().contains(filterQuery)
-                    || app.bundleId.toLowerCase().contains(filterQuery)) {
-                filtered.add(app);
+        for (AppEntry e : cachedEntries) {
+            if (currentQuery.isEmpty()
+                    || e.title.toLowerCase(Locale.US).contains(currentQuery)
+                    || e.bundleId.toLowerCase(Locale.US).contains(currentQuery)
+                    || e.executable.toLowerCase(Locale.US).contains(currentQuery)) {
+                filtered.add(e);
             }
+        }
+
+        if (countBadge != null) {
+            countBadge.setText(filtered.size() + (filtered.size() == 1 ? " APP" : " APPS"));
         }
 
         if (filtered.isEmpty()) {
-            LinearLayout empty = Ui.card(activity);
-            empty.addView(Ui.title(activity,
-                    allApps.isEmpty() ? "No iOS Games Imported" : "No Matching Titles", 15));
-            TextView hint = Ui.body(activity,
-                    allApps.isEmpty()
-                            ? "Tap IMPORT IPA above to add a decrypted 64-bit (.ipa) game, or place .ipa / .app bundles in:\n"
-                            + libraryDir().getAbsolutePath()
-                            : "No titles matched your filter query.");
-            hint.setPadding(0, Ui.dp(activity, 6), 0, 0);
-            empty.addView(hint);
-            listContainer.addView(empty);
+            listContainer.addView(emptyState(activity));
             return;
         }
 
-        if (gridMode) {
-            for (int i = 0; i < filtered.size(); i += 2) {
-                LinearLayout row = new LinearLayout(activity);
-                row.setOrientation(HORIZONTAL);
-                LayoutParams rlp = new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-                rlp.bottomMargin = Ui.dp(activity, 10);
-                row.setLayoutParams(rlp);
-
-                View left = buildGridTile(filtered.get(i));
-                LayoutParams llp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-                llp.rightMargin = Ui.dp(activity, 5);
-                row.addView(left, llp);
-
-                if (i + 1 < filtered.size()) {
-                    View right = buildGridTile(filtered.get(i + 1));
-                    LayoutParams rlp2 = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-                    rlp2.leftMargin = Ui.dp(activity, 5);
-                    row.addView(right, rlp2);
-                } else {
-                    View filler = new View(activity);
-                    LayoutParams flp = new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f);
-                    flp.leftMargin = Ui.dp(activity, 5);
-                    row.addView(filler, flp);
-                }
-                listContainer.addView(row);
-            }
-        } else {
-            for (AppEntry app : filtered) {
-                View row = buildListRow(app);
-                LayoutParams lp = new LayoutParams(
-                        LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-                lp.bottomMargin = Ui.dp(activity, 10);
-                listContainer.addView(row, lp);
-            }
+        for (final AppEntry entry : filtered) {
+            listContainer.addView(appCard(activity, entry));
         }
     }
 
-    private View buildListRow(AppEntry app) {
-        LinearLayout card = Ui.card(activity);
-        card.setOrientation(HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
+    private static View emptyState(Context c) {
+        LinearLayout card = Ui.card(c);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        int p = Ui.dp(c, 24);
+        card.setPadding(p, p, p, p);
 
-        int iconSize = Ui.dp(activity, 60);
-        ImageView iconView = new ImageView(activity);
-        iconView.setScaleType(ImageView.ScaleType.FIT_XY);
-        Bitmap bmp = getOrLoadSquircleIcon(app, iconSize);
-        iconView.setImageBitmap(bmp);
-        LayoutParams ilp = new LayoutParams(iconSize, iconSize);
-        ilp.rightMargin = Ui.dp(activity, 12);
-        card.addView(iconView, ilp);
+        TextView title = Ui.title(c, importing ? "Importing Bundle..." : "No iOS Apps in Library", 16f);
+        title.setGravity(Gravity.CENTER);
+        card.addView(title);
 
-        LinearLayout meta = new LinearLayout(activity);
-        meta.setOrientation(VERTICAL);
-        meta.setLayoutParams(new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView titleView = Ui.title(activity, app.title, 15);
-        titleView.setSingleLine(true);
-        titleView.setEllipsize(TextUtils.TruncateAt.END);
-        meta.addView(titleView);
-
-        String sub = app.bundleId.isEmpty() ? app.executable : app.bundleId;
-        if (!app.version.isEmpty()) {
-            sub += "  v" + app.version;
-        }
-        TextView subView = Ui.mono(activity, sub, 11);
-        subView.setTextColor(Ui.TEXT_SUB);
-        subView.setSingleLine(true);
-        subView.setEllipsize(TextUtils.TruncateAt.END);
-        meta.addView(subView);
-
-        LinearLayout chips = new LinearLayout(activity);
-        chips.setOrientation(HORIZONTAL);
-        chips.setPadding(0, Ui.dp(activity, 6), 0, 0);
-        addChip(chips, app.archBadge.toUpperCase(), app.isRunnableArch() ? Ui.OK : Ui.FAIL);
-        if (app.encrypted) {
-            addChip(chips, "ENCRYPTED", Ui.FAIL);
-        } else {
-            addChip(chips, "DECRYPTED", Ui.OK);
-        }
-        if (app.swift) {
-            addChip(chips, "SWIFT", Ui.WARN);
-        }
-        meta.addView(chips);
-        card.addView(meta);
-
-        // Right-side action column: LAUNCH + INFO
-        LinearLayout rightCol = new LinearLayout(activity);
-        rightCol.setOrientation(VERTICAL);
-        rightCol.setGravity(Gravity.END);
-        LayoutParams rclp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        rclp.leftMargin = Ui.dp(activity, 8);
-        rightCol.setLayoutParams(rclp);
-
-        TextView playBtn = Ui.primaryButton(activity, "LAUNCH");
-        playBtn.setPadding(Ui.dp(activity, 14), Ui.dp(activity, 8), Ui.dp(activity, 14), Ui.dp(activity, 8));
-        playBtn.setOnClickListener(v -> launchGame(activity, app));
-        rightCol.addView(playBtn);
-
-        card.addView(rightCol);
-        card.setOnClickListener(v -> listener.onSelectApp(app, bmp));
+        TextView body = Ui.body(c,
+                "Tap '+ Add .ipa' to import a decrypted 64-bit iOS .ipa archive, or '+ Folder' "
+                        + "to import a folder containing .ipa files or unpacked .app bundles.\n\n"
+                        + "Library path:\n" + libraryDir(c).getAbsolutePath());
+        body.setGravity(Gravity.CENTER);
+        body.setPadding(0, Ui.dp(c, 8), 0, 0);
+        card.addView(body);
         return card;
     }
 
-    private View buildGridTile(AppEntry app) {
-        LinearLayout tile = Ui.card(activity);
-        tile.setOrientation(VERTICAL);
-        tile.setGravity(Gravity.CENTER_HORIZONTAL);
+    private static View appCard(final Activity a, final AppEntry e) {
+        LinearLayout card = Ui.card(a);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
 
-        int iconSize = Ui.dp(activity, 76);
-        ImageView iconView = new ImageView(activity);
-        iconView.setScaleType(ImageView.ScaleType.FIT_XY);
-        Bitmap bmp = getOrLoadSquircleIcon(app, iconSize);
-        iconView.setImageBitmap(bmp);
-        tile.addView(iconView, new LayoutParams(iconSize, iconSize));
+        ImageView icon = new ImageView(a);
+        int iconPx = Ui.dp(a, 60);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(iconPx, iconPx);
+        ilp.rightMargin = Ui.dp(a, 14);
+        icon.setLayoutParams(ilp);
+        icon.setImageBitmap(buildAppIcon(a, e, iconPx));
+        card.addView(icon);
 
-        TextView titleView = Ui.title(activity, app.title, 14);
-        titleView.setSingleLine(true);
-        titleView.setEllipsize(TextUtils.TruncateAt.END);
-        titleView.setGravity(Gravity.CENTER);
-        titleView.setPadding(0, Ui.dp(activity, 8), 0, Ui.dp(activity, 2));
-        tile.addView(titleView);
+        LinearLayout meta = new LinearLayout(a);
+        meta.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        meta.setLayoutParams(mlp);
 
-        LinearLayout chips = new LinearLayout(activity);
-        chips.setOrientation(HORIZONTAL);
-        chips.setGravity(Gravity.CENTER);
-        chips.setPadding(0, Ui.dp(activity, 2), 0, Ui.dp(activity, 8));
-        addChip(chips, app.archBadge.toUpperCase(), app.isRunnableArch() ? Ui.OK : Ui.FAIL);
-        if (app.encrypted) {
-            addChip(chips, "ENC", Ui.FAIL);
+        TextView title = Ui.title(a, e.title, 16f);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        meta.addView(title);
+
+        String subText = e.bundleId.isEmpty() ? e.executable : e.bundleId;
+        if (!e.version.isEmpty()) {
+            subText = subText + "  •  v" + e.version;
         }
-        tile.addView(chips);
+        TextView sub = Ui.subtitle(a, subText);
+        sub.setMaxLines(1);
+        sub.setEllipsize(TextUtils.TruncateAt.END);
+        sub.setPadding(0, Ui.dp(a, 2), 0, Ui.dp(a, 6));
+        meta.addView(sub);
 
-        TextView launchBtn = Ui.primaryButton(activity, "LAUNCH");
-        launchBtn.setPadding(0, Ui.dp(activity, 8), 0, Ui.dp(activity, 8));
-        launchBtn.setOnClickListener(v -> launchGame(activity, app));
-        tile.addView(launchBtn, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        LinearLayout badges = new LinearLayout(a);
+        badges.setOrientation(LinearLayout.HORIZONTAL);
+        int archBg = e.hasArm64 ? 0xFF143529 : 0xFF3B1D1D;
+        int archFg = e.hasArm64 ? Ui.SUCCESS : Ui.DANGER;
+        TextView archBadge = Ui.badge(a,
+                e.archBadge.isEmpty() ? "UNKNOWN" : e.archBadge.toUpperCase(Locale.US),
+                archBg, archFg);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        blp.rightMargin = Ui.dp(a, 6);
+        badges.addView(archBadge, blp);
 
-        tile.setOnClickListener(v -> listener.onSelectApp(app, bmp));
-        return tile;
-    }
-
-    private void addChip(LinearLayout row, String text, int color) {
-        TextView c = Ui.chip(activity, text, color);
-        LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = Ui.dp(activity, 5);
-        row.addView(c, lp);
-    }
-
-    static Bitmap decodeIcon(String path) {
-        try {
-            if (!NativeBridge.isLoaded()) return null;
-            String encoded = NativeBridge.nativeLoadIcon(path);
-            if (encoded == null || encoded.isEmpty()) {
-                return null;
-            }
-            byte[] raw = Base64.getDecoder().decode(encoded);
-            if (raw.length < 8) {
-                return null;
-            }
-            ByteBuffer bb = ByteBuffer.wrap(raw);
-            bb.order(ByteOrder.LITTLE_ENDIAN);
-            int w = bb.getInt(0);
-            int h = bb.getInt(4);
-            if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || raw.length < 8 + w * h * 4) {
-                return null;
-            }
-            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, 8, w * h * 4));
-            return bmp;
-        } catch (Throwable t) {
-            return null;
+        if (e.encrypted) {
+            TextView encBadge = Ui.badge(a, "ENCRYPTED", 0xFF3B1D1D, Ui.DANGER);
+            badges.addView(encBadge, blp);
+        } else if (e.isSwift) {
+            TextView swBadge = Ui.badge(a, "SWIFT", 0xFF2E1E0F, Ui.ACCENT);
+            badges.addView(swBadge, blp);
         }
-    }
+        meta.addView(badges);
+        card.addView(meta);
 
-    private void pickIpaFile() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
-        activity.startActivityForResult(i, REQ_PICK_IPA);
-    }
-
-    private void pickFolder() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        activity.startActivityForResult(i, REQ_PICK_FOLDER);
-    }
-
-    void onPickerResult(int requestCode, int resultCode, Intent data) {
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            return;
-        }
-        Uri uri = data.getData();
-        if (uri == null) {
-            return;
-        }
-        if (requestCode == REQ_PICK_IPA) {
-            copyPickedFile(uri);
-        } else if (requestCode == REQ_PICK_FOLDER) {
-            copyPickedFolder(uri);
-        }
-    }
-
-    private void copyPickedFile(Uri uri) {
-        statusText.setText("Importing .ipa into library...");
-        new Thread(() -> {
-            String name = queryDisplayName(uri);
-            if (name == null || name.isEmpty()) {
-                name = "game.ipa";
-            }
-            if (!name.toLowerCase().endsWith(".ipa")) {
-                name += ".ipa";
-            }
-            boolean ok = copyUriToFile(uri, new File(libraryDir(), name));
-            final String addedName = name;
-            main.post(() -> {
-                if (ok) {
-                    Toast.makeText(activity, "Imported " + addedName, Toast.LENGTH_SHORT).show();
-                    scan();
-                } else {
-                    statusText.setText("Failed to read selected file.");
+        // Quick Launch button on the right
+        TextView playBtn = new TextView(a);
+        playBtn.setText("Run");
+        playBtn.setTextColor(0xFFFFFFFF);
+        playBtn.setTextSize(13f);
+        playBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        playBtn.setGravity(Gravity.CENTER);
+        int hp = Ui.dp(a, 14);
+        int vp = Ui.dp(a, 8);
+        playBtn.setPadding(hp, vp, hp, vp);
+        playBtn.setBackground(Ui.roundRect(a,
+                (e.hasArm64 && !e.encrypted) ? Ui.ACCENT : Ui.BG_ELEVATED,
+                Ui.BORDER, 8, 0));
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        plp.leftMargin = Ui.dp(a, 8);
+        playBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (e.encrypted || !e.hasArm64) {
+                    AppDetailsScreen.show(a, e);
+                    return;
                 }
-            });
+                Intent intent = new Intent(a, EmulatorActivity.class);
+                intent.putExtra(EmulatorActivity.EXTRA_SOURCE_PATH, e.sourcePath);
+                intent.putExtra(EmulatorActivity.EXTRA_TITLE, e.title);
+                intent.putExtra(EmulatorActivity.EXTRA_BUNDLE_ID, e.bundleId);
+                a.startActivity(intent);
+            }
+        });
+        card.addView(playBtn, plp);
+
+        card.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                AppDetailsScreen.show(a, e);
+            }
+        });
+        return card;
+    }
+
+    public static Bitmap buildAppIcon(Context c, AppEntry e, int sizePx) {
+        Bitmap raw = e.decodeIcon();
+        Bitmap out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        float radius = sizePx * 0.225f;
+        RectF rect = new RectF(0, 0, sizePx, sizePx);
+
+        if (raw != null) {
+            canvas.drawRoundRect(rect, radius, radius, paint);
+            paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_IN));
+            Bitmap scaled = Bitmap.createScaledBitmap(raw, sizePx, sizePx, true);
+            canvas.drawBitmap(scaled, 0, 0, paint);
+            paint.setXfermode(null);
+        } else {
+            int hash = Math.abs((e.title + e.bundleId).hashCode());
+            int[][] palettes = new int[][]{
+                    {0xFFFF6B2B, 0xFFB83214},
+                    {0xFF3B82F6, 0xFF1D4ED8},
+                    {0xFF10B981, 0xFF047857},
+                    {0xFF8B5CF6, 0xFF5B21B6},
+                    {0xFFEC4899, 0xFF9D174D},
+                    {0xFFF59E0B, 0xFFB45309},
+            };
+            int[] pal = palettes[hash % palettes.length];
+            paint.setShader(new LinearGradient(0, 0, sizePx, sizePx,
+                    pal[0], pal[1], Shader.TileMode.CLAMP));
+            canvas.drawRoundRect(rect, radius, radius, paint);
+            paint.setShader(null);
+
+            paint.setColor(0xFFFFFFFF);
+            paint.setTypeface(Typeface.create(Typeface.DEFAULT, Typeface.BOLD));
+            paint.setTextSize(sizePx * 0.42f);
+            paint.setTextAlign(Paint.Align.CENTER);
+            String initials = extractInitials(e.title);
+            Paint.FontMetrics fm = paint.getFontMetrics();
+            float textY = (sizePx - fm.ascent - fm.descent) / 2f;
+            canvas.drawText(initials, sizePx / 2f, textY, paint);
+        }
+
+        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+        border.setStyle(Paint.Style.STROKE);
+        border.setStrokeWidth(Math.max(1f, sizePx * 0.02f));
+        border.setColor(0x33FFFFFF);
+        RectF inset = new RectF(1, 1, sizePx - 1, sizePx - 1);
+        canvas.drawRoundRect(inset, radius, radius, border);
+        return out;
+    }
+
+    private static String extractInitials(String title) {
+        if (title == null || title.trim().isEmpty()) return "iOS";
+        String t = title.trim();
+        String[] parts = t.split("[\\s_\\-]+");
+        if (parts.length >= 2 && !parts[0].isEmpty() && !parts[1].isEmpty()) {
+            return ("" + parts[0].charAt(0) + parts[1].charAt(0)).toUpperCase(Locale.US);
+        }
+        return t.substring(0, Math.min(2, t.length())).toUpperCase(Locale.US);
+    }
+
+    private static String sanitizeFileName(String raw, String fallbackExt) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "imported_" + System.currentTimeMillis() + fallbackExt;
+        }
+        String name = raw.trim();
+        int slash = Math.max(name.lastIndexOf('/'), Math.max(name.lastIndexOf('\\'), name.lastIndexOf(':')));
+        if (slash >= 0 && slash + 1 < name.length()) {
+            name = name.substring(slash + 1);
+        }
+        name = name.replaceAll("[^a-zA-Z0-9._\\- ()\\[\\]]", "_");
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) {
+            name = "imported_" + System.currentTimeMillis() + fallbackExt;
+        }
+        if (!fallbackExt.isEmpty()) {
+            String lower = name.toLowerCase(Locale.US);
+            if (!lower.endsWith(".ipa") && !lower.endsWith(".tipa")) {
+                name = name + fallbackExt;
+            }
+        }
+        return name;
+    }
+
+    public static void copyPickedFile(final Activity a, final Uri uri) {
+        if (uri == null) return;
+        importing = true;
+        renderList(a);
+        Toast.makeText(a, "Importing .ipa bundle...", Toast.LENGTH_SHORT).show();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                String rawName = queryDisplayName(a.getContentResolver(), uri);
+                if (rawName == null || rawName.isEmpty()) {
+                    rawName = uri.getLastPathSegment();
+                }
+                final String name = sanitizeFileName(rawName, ".ipa");
+                final File dst = new File(libraryDir(a), name);
+                boolean ok = copyUriToFile(a.getContentResolver(), uri, dst);
+                final boolean success = ok && dst.exists() && dst.length() > 0;
+                a.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        importing = false;
+                        if (success) {
+                            Toast.makeText(a, "Imported " + name, Toast.LENGTH_SHORT).show();
+                        } else {
+                            Toast.makeText(a, "Failed to import " + name, Toast.LENGTH_LONG).show();
+                        }
+                        refresh(a);
+                    }
+                });
+            }
         }).start();
     }
 
-    private void copyPickedFolder(Uri treeUri) {
-        statusText.setText("Importing .ipa files from folder...");
-        new Thread(() -> {
-            int copied = 0;
-            try {
-                String docId = DocumentsContract.getTreeDocumentId(treeUri);
-                Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
-                try (Cursor c = activity.getContentResolver().query(
-                        children,
-                        new String[]{
-                                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                                DocumentsContract.Document.COLUMN_DISPLAY_NAME
-                        },
-                        null, null, null)) {
-                    if (c != null) {
-                        while (c.moveToNext()) {
-                            String id = c.getString(0);
-                            String name = c.getString(1);
-                            if (name != null && name.toLowerCase().endsWith(".ipa")) {
-                                Uri doc = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
-                                if (copyUriToFile(doc, new File(libraryDir(), name))) {
-                                    copied++;
-                                }
-                            }
+    public static void copyPickedFolder(final Activity a, final Uri treeUri) {
+        if (treeUri == null) return;
+        importing = true;
+        renderList(a);
+        Toast.makeText(a, "Scanning folder for iOS apps...", Toast.LENGTH_SHORT).show();
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                ContentResolver cr = a.getContentResolver();
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                String rootName = queryDocDisplayName(cr, treeUri, rootDocId);
+                final int count = importDocumentTree(cr, treeUri, rootDocId, rootName, libraryDir(a), 0);
+                a.runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        importing = false;
+                        if (count > 0) {
+                            Toast.makeText(a,
+                                    "Imported " + count + (count == 1 ? " iOS bundle" : " iOS bundles"),
+                                    Toast.LENGTH_SHORT).show();
+                        } else {
+                            Toast.makeText(a,
+                                    "No .ipa or .app bundles found in selected folder",
+                                    Toast.LENGTH_LONG).show();
                         }
+                        refresh(a);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    /**
+     * Recursively inspects a SAF document directory for:
+     * 1) `.ipa` / `.tipa` files
+     * 2) `.app` directories (or directories directly containing `Info.plist`)
+     * 3) `Payload/` directories or nested subdirectories (up to depth 3)
+     */
+    private static int importDocumentTree(
+            ContentResolver cr,
+            Uri treeUri,
+            String dirDocId,
+            String dirDisplayName,
+            File libDir,
+            int depth
+    ) {
+        if (depth > 4) return 0;
+        List<DocNode> children = listChildren(cr, treeUri, dirDocId);
+        if (children.isEmpty()) return 0;
+
+        // Check if this directory itself is an unpacked .app bundle (contains Info.plist directly).
+        boolean hasInfoPlist = false;
+        for (DocNode child : children) {
+            if (!child.isDir && "info.plist".equalsIgnoreCase(child.name)) {
+                hasInfoPlist = true;
+                break;
+            }
+        }
+        if (hasInfoPlist) {
+            String folderName = sanitizeFileName(dirDisplayName, "");
+            if (!folderName.toLowerCase(Locale.US).endsWith(".app")) {
+                folderName = folderName + ".app";
+            }
+            File targetAppDir = new File(libDir, folderName);
+            if (copyDocDirectoryRecursive(cr, treeUri, dirDocId, targetAppDir, 0)) {
+                return 1;
+            }
+            return 0;
+        }
+
+        int imported = 0;
+        for (DocNode child : children) {
+            String lower = child.name.toLowerCase(Locale.US);
+            if (!child.isDir) {
+                if (lower.endsWith(".ipa") || lower.endsWith(".tipa")) {
+                    String safe = sanitizeFileName(child.name, ".ipa");
+                    File dst = new File(libDir, safe);
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId);
+                    if (copyUriToFile(cr, fileUri, dst)) {
+                        imported++;
                     }
                 }
-            } catch (Throwable ignored) {
+            } else {
+                if (lower.endsWith(".app")) {
+                    String safe = sanitizeFileName(child.name, "");
+                    if (!safe.toLowerCase(Locale.US).endsWith(".app")) {
+                        safe = safe + ".app";
+                    }
+                    File targetAppDir = new File(libDir, safe);
+                    if (copyDocDirectoryRecursive(cr, treeUri, child.docId, targetAppDir, 0)) {
+                        imported++;
+                    }
+                } else {
+                    imported += importDocumentTree(cr, treeUri, child.docId, child.name, libDir, depth + 1);
+                }
             }
-            final int n = copied;
-            main.post(() -> {
-                Toast.makeText(activity, "Imported " + n + " .ipa file(s)", Toast.LENGTH_SHORT).show();
-                scan();
-            });
-        }).start();
+        }
+        return imported;
     }
 
-    private String queryDisplayName(Uri uri) {
-        try (Cursor c = activity.getContentResolver().query(
-                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+    private static boolean copyDocDirectoryRecursive(
+            ContentResolver cr,
+            Uri treeUri,
+            String dirDocId,
+            File dstDir,
+            int depth
+    ) {
+        if (depth > 12) return false;
+        if (!dstDir.exists() && !dstDir.mkdirs()) {
+            return false;
+        }
+        List<DocNode> children = listChildren(cr, treeUri, dirDocId);
+        boolean any = false;
+        for (DocNode child : children) {
+            String safeName = sanitizeFileName(child.name, "");
+            File target = new File(dstDir, safeName);
+            if (child.isDir) {
+                if (copyDocDirectoryRecursive(cr, treeUri, child.docId, target, depth + 1)) {
+                    any = true;
+                }
+            } else {
+                Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId);
+                if (copyUriToFile(cr, fileUri, target)) {
+                    any = true;
+                }
+            }
+        }
+        return any;
+    }
+
+    private static final class DocNode {
+        final String docId;
+        final String name;
+        final boolean isDir;
+
+        DocNode(String docId, String name, boolean isDir) {
+            this.docId = docId;
+            this.name = name;
+            this.isDir = isDir;
+        }
+    }
+
+    private static List<DocNode> listChildren(ContentResolver cr, Uri treeUri, String parentDocId) {
+        List<DocNode> out = new ArrayList<>();
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        Cursor c = null;
+        try {
+            c = cr.query(childrenUri, new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+            }, null, null, null);
+            if (c != null) {
+                while (c.moveToNext()) {
+                    String id = c.getString(0);
+                    String name = c.getString(1);
+                    String mime = c.getString(2);
+                    if (id == null || name == null) continue;
+                    boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                    out.add(new DocNode(id, name, isDir));
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return out;
+    }
+
+    private static String queryDocDisplayName(ContentResolver cr, Uri treeUri, String docId) {
+        Cursor c = null;
+        try {
+            Uri u = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            c = cr.query(u, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                String n = c.getString(0);
+                if (n != null && !n.isEmpty()) return n;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return docId;
+    }
+
+    private static boolean copyUriToFile(ContentResolver cr, Uri src, File dst) {
+        InputStream in = null;
+        OutputStream out = null;
+        try {
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                parent.mkdirs();
+            }
+            in = cr.openInputStream(src);
+            if (in == null) return false;
+            out = new FileOutputStream(dst);
+            byte[] buf = new byte[128 * 1024];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    out.write(buf, 0, n);
+                }
+            }
+            out.flush();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            try {
+                if (in != null) in.close();
+            } catch (Throwable ignored) {}
+            try {
+                if (out != null) out.close();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static String queryDisplayName(ContentResolver cr, Uri uri) {
+        Cursor c = null;
+        try {
+            c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
             if (c != null && c.moveToFirst()) {
                 return c.getString(0);
             }
         } catch (Throwable ignored) {
+        } finally {
+            if (c != null) c.close();
         }
         return null;
-    }
-
-    private boolean copyUriToFile(Uri uri, File dst) {
-        try (InputStream in = activity.getContentResolver().openInputStream(uri);
-             OutputStream out = new FileOutputStream(dst)) {
-            if (in == null) {
-                return false;
-            }
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-            }
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
     }
 }

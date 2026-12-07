@@ -378,8 +378,17 @@ impl<'a> XmlParser<'a> {
                     self.expect_close("integer")?;
                     t
                 };
-                text.trim()
+                let t = text.trim();
+                let parsed = t
                     .parse::<i64>()
+                    .or_else(|_| t.parse::<u64>().map(|u| u as i64))
+                    .or_else(|_| {
+                        t.strip_prefix("0x")
+                            .or_else(|| t.strip_prefix("0X"))
+                            .ok_or(())
+                            .and_then(|h| u64::from_str_radix(h, 16).map(|u| u as i64).map_err(|_| ()))
+                    });
+                parsed
                     .map(Value::Integer)
                     .map_err(|_| self.err("bad integer"))
             }
@@ -583,9 +592,9 @@ impl<'a> BinaryParser<'a> {
                     .ok_or_else(|| self.err("int truncated"))?;
                 let mut value: i64 = 0;
                 for &b in bytes {
-                    value = (value << 8) | b as i64;
+                    value = value.wrapping_shl(8) | (b as i64);
                 }
-                // Sign-extend for 1/2/4/8-byte ints.
+                // Sign-extend for 1/2/4-byte ints.
                 let bits = (nbytes * 8) as u32;
                 if bits < 64 {
                     value = (value << (64 - bits)) >> (64 - bits);
@@ -657,7 +666,19 @@ impl<'a> BinaryParser<'a> {
                     String::from_utf16_lossy(&units).to_string(),
                 ))
             }
-            0xA => {
+            0x8 => {
+                let nbytes = ((marker & 0x0f) as usize) + 1;
+                let bytes = self
+                    .data
+                    .get(pos..pos + nbytes)
+                    .ok_or_else(|| self.err("uid truncated"))?;
+                let mut value: i64 = 0;
+                for &b in bytes {
+                    value = value.wrapping_shl(8) | (b as i64);
+                }
+                Ok(Value::Integer(value))
+            }
+            0xA | 0xC => {
                 let (len, start) = self.read_length(marker, pos)?;
                 let mut items = Vec::with_capacity(len);
                 for i in 0..len {

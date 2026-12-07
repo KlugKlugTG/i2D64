@@ -447,12 +447,22 @@ pub fn call_guest_function(
     }
     #[cfg(all(target_arch = "aarch64", unix))]
     {
+        if !env.memory.is_mapped(addr, 4) {
+            return Err(GuestCallError::BadAddress(addr));
+        }
+        let local_marker: u64 = 0;
+        let host_sp = (&local_marker as *const u64) as usize as GuestUSize;
+        let effective_top = if host_sp < stack_top && host_sp + 0x80_0000 >= stack_top {
+            crate::mem::align_down(host_sp.saturating_sub(4096), 16)
+        } else {
+            stack_top
+        };
         let sp = crate::mem::align_down(
-            stack_top.saturating_sub(stack_args.len() as GuestUSize),
+            effective_top.saturating_sub(stack_args.len() as GuestUSize),
             16,
         );
         if !stack_args.is_empty() {
-            // SAFETY: stack_top..stack_top-args_len is inside the
+            // SAFETY: effective_top..effective_top-args_len is inside the
             // caller's guest stack mapping (the caller allocated it).
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -474,6 +484,9 @@ pub fn call_guest_function(
                 sp,
             )
         };
+        if let Some(stop) = env.take_pending_stop() {
+            std::panic::panic_any(stop);
+        }
         Ok(())
     }
     #[cfg(not(all(target_arch = "aarch64", unix)))]
@@ -527,18 +540,40 @@ pub fn host_entry_patch_addr() -> GuestUSize {
     }
 }
 
+std::thread_local! {
+    static HOST_SP_STACK: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[no_mangle]
+pub extern "C" fn i2d64_push_host_sp(sp: u64) {
+    HOST_SP_STACK.with(|s| s.borrow_mut().push(sp));
+}
+
+#[no_mangle]
+pub extern "C" fn i2d64_pop_host_sp() -> u64 {
+    HOST_SP_STACK.with(|s| s.borrow_mut().pop().unwrap_or(0))
+}
+
+pub fn has_active_guest_frame() -> bool {
+    HOST_SP_STACK.with(|s| !s.borrow().is_empty())
+}
+
 /// Dispatcher invoked from assembly. `index` is the raw `x16` value
 /// the stub loaded (host-function index, or PATCH_INDEX_TAG | site).
+/// Returns 0 to resume guest execution, or a non-zero saved host `sp`
+/// to abort the current guest call frame and return to `call_guest_function`.
 #[no_mangle]
-pub extern "C-unwind" fn i2d64_dispatch_asm(env: *mut Environment, index: u64, regs: *mut Regs) {
+pub extern "C-unwind" fn i2d64_dispatch_asm(
+    env: *mut Environment,
+    index: u64,
+    regs: *mut Regs,
+) -> u64 {
     let env = if env.is_null() {
         current_env_ptr()
     } else {
         env
     };
-    unsafe {
-        Environment::dispatch_from_asm(env, index as u32, regs);
-    }
+    unsafe { Environment::dispatch_from_asm(env, index as u32, regs) }
 }
 
 #[cfg(all(target_arch = "aarch64", unix))]
@@ -704,6 +739,8 @@ i2d64_call_guest_asm:
     mov x20, x1
     mov x21, x3
     mov x22, sp
+    mov x0, sp
+    bl i2d64_push_host_sp
     ldp x0, x1, [x19, #0]
     ldp x2, x3, [x19, #16]
     ldp x4, x5, [x19, #32]
@@ -720,6 +757,8 @@ i2d64_guest_return:
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
     mov sp, x22
+    bl i2d64_pop_host_sp
+i2d64_guest_abort_restore:
     ldp x19, x20, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x23, x24, [sp], #16
@@ -727,6 +766,9 @@ i2d64_guest_return:
     ldp x27, x28, [sp], #16
     ldp x29, x30, [sp], #16
     ret
+i2d64_guest_abort:
+    mov sp, x0
+    b i2d64_guest_abort_restore
     "#
 );
 
@@ -738,6 +780,8 @@ core::arch::global_asm!(
     .text
     .p2align 4
     .hidden i2d64_dispatch_asm
+    .hidden i2d64_push_host_sp
+    .hidden i2d64_pop_host_sp
     .hidden i2d64_host_entry_call
     .hidden i2d64_host_entry_patch
     .hidden i2d64_call_guest_asm
@@ -775,6 +819,7 @@ i2d64_host_entry_call:
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
+    cbnz x0, i2d64_guest_abort
     ldp q6, q7, [sp, #304]
     ldp q4, q5, [sp, #288]
     ldp q2, q3, [sp, #272]
@@ -837,6 +882,7 @@ i2d64_host_entry_patch:
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
+    cbnz x0, i2d64_guest_abort
     ldp q6, q7, [sp, #304]
     ldp q4, q5, [sp, #288]
     ldp q2, q3, [sp, #272]

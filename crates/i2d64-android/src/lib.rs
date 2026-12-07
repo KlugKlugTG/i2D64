@@ -39,13 +39,7 @@ static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn settings_lock() -> &'static Mutex<Settings> {
-    SETTINGS.get_or_init(|| {
-        let mut s = Settings::default();
-        // Default auto_stub to true on Android so 64-bit games do not halt
-        // on optional analytics/GameKit/AdSupport symbols during boot.
-        s.auto_stub = true;
-        Mutex::new(s)
-    })
+    SETTINGS.get_or_init(|| Mutex::new(Settings::default()))
 }
 
 fn icon_cache() -> &'static Mutex<HashMap<String, String>> {
@@ -60,8 +54,13 @@ fn current_settings() -> Settings {
 }
 
 fn apply_logger(settings: &Settings) {
+    let level = if settings.verbose_log {
+        Some(i2d64_log::Level::Debug)
+    } else {
+        i2d64_log::Level::from_name(&settings.log_level)
+    };
     i2d64_log::init(i2d64_log::Config {
-        level: i2d64_log::Level::from_name(&settings.log_level),
+        level,
         trace_hle_calls: settings.trace_hle_calls,
         ..Default::default()
     });
@@ -140,7 +139,7 @@ fn load_app_info(path: &Path) -> Result<i2d64_ipa::AppInfo, String> {
         .unwrap_or_default();
     if path.is_dir() {
         i2d64_ipa::scan_app_dir(path).map_err(|e| e.to_string())
-    } else if ext == "ipa" {
+    } else if ext == "ipa" || ext == "tipa" {
         i2d64_ipa::scan_ipa(path).map_err(|e| e.to_string())
     } else {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -190,10 +189,19 @@ fn load_executable_bytes(path: &Path, info: &i2d64_ipa::AppInfo) -> Result<Vec<u
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if path.is_dir() {
-        std::fs::read(path.join(&info.executable_name)).map_err(|e| e.to_string())
-    } else if ext == "ipa" {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
-        let archive = i2d64_ipa::zip::ZipArchive::new(&data).map_err(|e| e.to_string())?;
+        let direct = path.join(&info.executable_name);
+        if direct.is_file() {
+            return std::fs::read(&direct).map_err(|e| e.to_string());
+        }
+        if !info.bundle_rel_path.is_empty() {
+            let nested = path.join(&info.bundle_rel_path).join(&info.executable_name);
+            if nested.is_file() {
+                return std::fs::read(&nested).map_err(|e| e.to_string());
+            }
+        }
+        Err(format!("executable '{}' not found in {}", info.executable_name, path.display()))
+    } else if ext == "ipa" || ext == "tipa" {
+        let mut archive = i2d64_ipa::zip::FileZipArchive::open(path).map_err(|e| e.to_string())?;
         let entry = if info.bundle_rel_path.is_empty() {
             info.executable_name.clone()
         } else {
@@ -866,7 +874,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLaunchCheck(
                             &mut out,
                             "OK",
                             &format!(
-                                "Metal -> Vulkan 1.1 bridge & UIKit/QuartzCore display pipeline active ({})",
+                                "ARM64 HLE runtime & display pipeline ready ({})",
                                 vk.gpu_name
                             ),
                         );
@@ -928,6 +936,14 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
 }
 
 fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Settings) {
+    i2d64_log::log_info!(
+        "=== Starting session for {} (device={}, auto_stub={}, trace_hle={}, verbose={}) ===",
+        source_path.display(),
+        settings.device_model_id,
+        settings.auto_stub,
+        settings.trace_hle_calls,
+        settings.verbose_log
+    );
     let info = match load_app_info(&source_path) {
         Ok(i) => i,
         Err(e) => {
@@ -935,12 +951,23 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
             return;
         }
     };
+    i2d64_log::log_info!(
+        "bundle: title='{}' id='{}' exec='{}' arch='{}' encrypted={}",
+        info.title,
+        info.bundle_id,
+        info.executable_name,
+        info.arch_badge,
+        info.encrypted
+    );
     if info.encrypted {
         report_boot_error("ENCRYPTED IPA (FAIRPLAY CRYPTID != 0) - USE DECRYPTED IPA");
         return;
     }
     if !info.has_arm64 {
-        report_boot_error("32-BIT ARMV7 ONLY - REQUIRES 64-BIT ARM64 IPA");
+        report_boot_error(&format!(
+            "UNSUPPORTED ARCH ({}) - REQUIRES 64-BIT ARM64 IPA",
+            info.arch_badge
+        ));
         return;
     }
 
@@ -951,16 +978,22 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
             return;
         }
     };
+    i2d64_log::log_info!("bundle ready at {}", app_dir.display());
 
     let sandbox_home = app_dir
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| extract_root.clone());
+    let _ = std::fs::create_dir_all(sandbox_home.join("Documents"));
+    let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Preferences"));
+    let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Caches"));
+    let _ = std::fs::create_dir_all(sandbox_home.join("tmp"));
+
     let exec_path = app_dir.join(&info.executable_name);
     let exec_bytes = match std::fs::read(&exec_path) {
         Ok(b) => b,
         Err(e) => {
-            report_boot_error(&format!("EXEC READ ERROR: {}", e));
+            report_boot_error(&format!("EXEC READ ERROR ({}): {}", exec_path.display(), e));
             return;
         }
     };
@@ -985,8 +1018,13 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
             patch_code: true,
             app_bundle: Some(app_dir.clone()),
         };
+        i2d64_log::log_info!("loading Mach-O executable {}", exec_path.display());
         match load_main(&mut env, &exec_path, &exec_bytes, &opts) {
             Ok(_main_idx) => {
+                i2d64_log::log_info!(
+                    "loaded {} Mach-O image(s); invoking initializers + LC_MAIN",
+                    env.images.len()
+                );
                 if let Ok(mut fb) = display_buffer().lock() {
                     fb.status_line = format!("Running {}", info.title);
                 }
@@ -999,33 +1037,41 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
                 match run_main(&mut env, &args, &env_vars) {
                     Ok(RunOutcome::Exited(code)) | Ok(RunOutcome::GuestExit(code)) => {
                         i2d64_log::log_info!("guest main exited with code {}", code);
+                        if SESSION_RUNNING.load(Ordering::Relaxed) {
+                            run_interactive_loop(&mut env);
+                        }
                     }
                     Ok(RunOutcome::Stopped(reason)) => {
-                        i2d64_log::log_warn!("guest stopped: {}", reason);
+                        i2d64_log::log_error!("guest execution stopped: {}", reason);
+                        report_boot_error(&format!("STOPPED: {}", reason));
                     }
                     Err(e) => {
-                        i2d64_log::log_warn!("run_main error: {}", e);
+                        i2d64_log::log_error!("run_main error: {}", e);
+                        report_boot_error(&format!("RUNTIME ERROR: {}", e));
                     }
-                }
-                // Keep the interactive display/compositor loop active if main() returned.
-                if SESSION_RUNNING.load(Ordering::Relaxed) {
-                    run_interactive_loop(&mut env);
                 }
             }
             Err(e) => {
-                i2d64_log::log_warn!("load_main failed: {}", e);
+                i2d64_log::log_error!("load_main failed: {}", e);
                 report_boot_error(&format!("LOADER: {}", e));
             }
         }
     }));
 
-    if run_res.is_err() {
-        report_boot_error("GUEST EXCEPTION CAUGHT BY RUNTIME GUARD");
+    if let Err(payload) = run_res {
+        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "GUEST EXCEPTION CAUGHT BY RUNTIME GUARD".to_string()
+        };
+        report_boot_error(&format!("PANIC: {}", msg));
     }
 }
 
 fn report_boot_error(msg: &str) {
-    i2d64_log::log_warn!("{}", msg);
+    i2d64_log::log_error!("{}", msg);
     if let Ok(mut fb) = display_buffer().lock() {
         fb.status_line = msg.to_string();
         let w = fb.width as i32;
@@ -1033,7 +1079,26 @@ fn report_boot_error(msg: &str) {
         fb.fill_rect(0, 0, w, 54, [48, 20, 28, 255]);
         fb.fill_rect(0, 52, w, 2, [239, 68, 68, 255]);
         fb.draw_text(16, 18, "EXECUTION HALTED", 2, [255, 255, 255, 255]);
-        fb.draw_text(16, 80, msg, 1, [252, 165, 165, 255]);
+
+        let max_chars = ((w - 32) / 6).max(24) as usize;
+        let mut y = 72;
+        for raw_line in msg.lines() {
+            let chars: Vec<char> = raw_line.chars().collect();
+            for chunk in chars.chunks(max_chars) {
+                let s: String = chunk.iter().collect();
+                fb.draw_text(16, y, &s, 1, [252, 165, 165, 255]);
+                y += 14;
+            }
+        }
+        y += 10;
+        fb.draw_text(16, y, "RECENT HLE CALLS (SEE LOGS TAB FOR FULL TRACE):", 1, [148, 163, 184, 255]);
+        y += 16;
+        let calls = i2d64_log::recent_calls();
+        for call in calls.iter().rev().take(12).rev() {
+            let short: String = call.chars().take(max_chars).collect();
+            fb.draw_text(16, y, &short, 1, [203, 213, 225, 255]);
+            y += 12;
+        }
     }
     while SESSION_RUNNING.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(32));
@@ -1110,7 +1175,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
 ) -> jstring {
     ensure_logger();
     let mut out = String::from("== RUNTIME LOG ==\n");
-    let lines = i2d64_log::recent_lines(512);
+    let lines = i2d64_log::recent_lines(2048);
     if lines.is_empty() {
         out.push_str("(no log lines yet)\n");
     } else {
@@ -1120,7 +1185,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
     let calls = i2d64_log::recent_calls();
     out.push_str("\n== TRACED HLE CALLS ==\n");
     if calls.is_empty() {
-        out.push_str("(enable Trace HLE Calls in Settings to record call stream)\n");
+        out.push_str("(no HLE calls recorded yet)\n");
     } else {
         out.push_str(&calls.join("\n"));
         out.push('\n');
@@ -1148,6 +1213,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCurrentSettings(
     out.push_str(&format!("device_id={}\n", sanitize(&s.device_model_id)));
     out.push_str(&format!("auto_stub={}\n", s.auto_stub as u8));
     out.push_str(&format!("trace_hle={}\n", s.trace_hle_calls as u8));
+    out.push_str(&format!("verbose_log={}\n", s.verbose_log as u8));
     out.push_str(&format!("log_level={}\n", sanitize(&s.log_level)));
     to_jstring(&mut env, &out)
 }
@@ -1171,7 +1237,13 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         guard.auto_stub = auto_stub != 0;
         guard.trace_hle_calls = trace_hle != 0;
         if !log_level.is_empty() {
-            guard.log_level = log_level;
+            let lvl = log_level.to_ascii_lowercase();
+            guard.verbose_log = lvl == "debug" || lvl == "trace" || lvl == "verbose";
+            guard.log_level = if guard.verbose_log && lvl == "verbose" {
+                "debug".to_string()
+            } else {
+                lvl
+            };
         }
         guard.clone()
     };

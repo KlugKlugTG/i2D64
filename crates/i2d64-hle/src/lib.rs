@@ -123,6 +123,23 @@ pub unsafe fn guest_string(ptr: GuestUSize) -> Option<String> {
     unsafe { i2d64_core::mem::read_string(ConstVoidPtr::from_bits(ptr), MAX_C_STRING) }
 }
 
+/// Safely read a NUL-terminated string from mapped guest memory (`env.memory`).
+pub fn guest_string_checked(env: &Environment, ptr: GuestUSize) -> Option<String> {
+    if ptr < 0x10000 {
+        return None;
+    }
+    let reg = env.memory.region_containing(ptr)?;
+    let max_len = (reg.end().saturating_sub(ptr) as usize).min(MAX_C_STRING);
+    if max_len == 0 {
+        return None;
+    }
+    unsafe {
+        let slice = std::slice::from_raw_parts(ptr as *const u8, max_len);
+        let nul = slice.iter().position(|&b| b == 0)?;
+        Some(String::from_utf8_lossy(&slice[..nul]).into_owned())
+    }
+}
+
 /// Read raw guest bytes.
 ///
 /// # Safety

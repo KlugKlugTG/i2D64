@@ -194,9 +194,18 @@ impl ObjCState {
         obj
     }
 
-    /// Allocate an `NSString` in guest memory holding `text`.
+    /// Allocate an `NSString` in guest memory holding `text`, writing a
+    /// `CFConstantString`-compatible header (`+16 = cstr_ptr`, `+24 = len`)
+    /// so both HLE methods and inline guest CFString macros work.
     pub fn alloc_nsstring(&mut self, text: &str) -> GuestUSize {
         let obj = self.alloc_object("NSString");
+        if obj != 0 {
+            let cstr = guest_strdup(text);
+            unsafe {
+                guest_write_u64(obj + 16, cstr);
+                guest_write_u64(obj + 24, text.len() as u64);
+            }
+        }
         if let Some(entry) = self.objects.get_mut(&obj) {
             entry.str_val = Some(text.to_string());
         }
@@ -278,6 +287,88 @@ impl ObjCState {
 /// Callback invoked by `i2d64_core::loader` whenever a Mach-O image finishes
 /// mapping & fixups: binds `__objc_selrefs`, registers `__objc_classlist`,
 /// and populates `__objc_classrefs` / `__objc_superrefs`.
+/// Dynamically synthesize HLE class/metaclass or constant NSString symbols
+/// requested during Mach-O binding (`_OBJC_CLASS_$_*`, `_OBJC_METACLASS_$_*`, `_NS*`, `_UI*`, `_kCF*`).
+pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Option<GuestUSize> {
+    let clean = symbol.strip_prefix('_').unwrap_or(symbol);
+    if let Some(cls_name) = clean.strip_prefix("OBJC_CLASS_$_") {
+        if cls_name.is_empty() {
+            return None;
+        }
+        let sup = if cls_name.ends_with("ViewController") || cls_name == "UINavigationController" {
+            "UIViewController"
+        } else if cls_name.ends_with("View")
+            || cls_name == "UIWindow"
+            || cls_name == "UIControl"
+            || cls_name == "UIButton"
+            || cls_name == "UILabel"
+        {
+            "UIView"
+        } else if cls_name.ends_with("Layer") {
+            "CALayer"
+        } else {
+            "NSObject"
+        };
+        let cls_ptr = crate::state(env).objc.ensure_class(cls_name, Some(sup));
+        let meta_ptr = crate::state(env)
+            .objc
+            .classes
+            .get(cls_name)
+            .map(|c| c.metaclass_ptr)
+            .unwrap_or(cls_ptr);
+        env.hle_variables
+            .insert(format!("_OBJC_CLASS_$_{cls_name}"), cls_ptr);
+        env.hle_variables
+            .insert(format!("_OBJC_METACLASS_$_{cls_name}"), meta_ptr);
+        return Some(cls_ptr);
+    }
+    if let Some(cls_name) = clean.strip_prefix("OBJC_METACLASS_$_") {
+        if cls_name.is_empty() {
+            return None;
+        }
+        let cls_ptr = crate::state(env).objc.ensure_class(cls_name, Some("NSObject"));
+        let meta_ptr = crate::state(env)
+            .objc
+            .classes
+            .get(cls_name)
+            .map(|c| c.metaclass_ptr)
+            .unwrap_or(cls_ptr);
+        env.hle_variables
+            .insert(format!("_OBJC_CLASS_$_{cls_name}"), cls_ptr);
+        env.hle_variables
+            .insert(format!("_OBJC_METACLASS_$_{cls_name}"), meta_ptr);
+        return Some(meta_ptr);
+    }
+    // Global NSString / CFStringRef constant symbols (e.g. _NSDefaultRunLoopMode,
+    // _UIApplicationDidBecomeActiveNotification, _AVAudioSessionCategoryPlayback, _kCF*).
+    let is_const_key = clean.starts_with("NS")
+        || clean.starts_with("UI")
+        || clean.starts_with("AV")
+        || clean.starts_with("GC")
+        || clean.starts_with("GK")
+        || clean.starts_with("SK")
+        || clean.starts_with("kCF")
+        || clean.starts_with("kCA")
+        || clean.starts_with("kCG")
+        || clean.starts_with("kCT")
+        || clean.starts_with("kSec")
+        || clean.starts_with("kUT")
+        || clean.starts_with("kCM")
+        || clean.starts_with("kCV")
+        || clean.starts_with("kAudio")
+        || clean.starts_with("kEAGL")
+        || clean.starts_with("kMTL");
+    if is_const_key && !clean.contains('(') {
+        // Make sure we don't intercept a registered function stub!
+        if env.host_stub_for_symbol(symbol).is_none() {
+            let ns = crate::state(env).objc.alloc_nsstring(clean);
+            env.hle_variables.insert(format!("_{clean}"), ns);
+            return Some(ns);
+        }
+    }
+    None
+}
+
 pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
     let (slide, macho_clone) = {
         let Some(img) = env.images.get(image_index) else {
@@ -285,6 +376,27 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
         };
         (img.slide, img.macho.clone())
     };
+
+    // 0. Register __cfstring constants so CFConstantString literals resolve cleanly.
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
+        if let Some(sec) = macho_clone.section(seg_name, "__cfstring") {
+            let base = sec.addr.wrapping_add(slide as u64);
+            let count = (sec.size / 32) as usize;
+            for i in 0..count {
+                let cf_addr = base + (i as GuestUSize) * 32;
+                if !env.memory.is_mapped(cf_addr, 32) {
+                    continue;
+                }
+                let cstr_ptr = unsafe { guest_read_u64(cf_addr + 16) };
+                if let Some(text) = crate::guest_string_checked(env, cstr_ptr) {
+                    crate::state(env)
+                        .objc
+                        .cf_constant_strings
+                        .insert(cf_addr, text);
+                }
+            }
+        }
+    }
 
     // 1. Bind __objc_selrefs: each 8-byte slot points to a selector C string;
     //    replace the slot with the canonical interned SEL address.
@@ -294,12 +406,13 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
             let count = (sec.size / 8) as usize;
             for i in 0..count {
                 let slot = base + (i as GuestUSize) * 8;
+                if !env.memory.is_mapped(slot, 8) {
+                    continue;
+                }
                 let raw_ptr = unsafe { guest_read_u64(slot) };
-                if raw_ptr != 0 {
-                    if let Some(sel_str) = unsafe { guest_string(raw_ptr) } {
-                        let interned = crate::state(env).objc.intern_sel(&sel_str);
-                        unsafe { guest_write_u64(slot, interned) };
-                    }
+                if let Some(sel_str) = crate::guest_string_checked(env, raw_ptr) {
+                    let interned = crate::state(env).objc.intern_sel(&sel_str);
+                    unsafe { guest_write_u64(slot, interned) };
                 }
             }
         }
@@ -312,6 +425,9 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
             let count = (sec.size / 8) as usize;
             for i in 0..count {
                 let slot = base + (i as GuestUSize) * 8;
+                if !env.memory.is_mapped(slot, 8) {
+                    continue;
+                }
                 let cls_ptr = unsafe { guest_read_u64(slot) };
                 if cls_ptr != 0 {
                     register_guest_objc_class(env, cls_ptr, slide);
@@ -320,15 +436,21 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
         }
     }
 
-    // 3. Populate __objc_classrefs for any external HLE classes that remained 0.
+    // 3. Populate __objc_classrefs for any guest classes not yet registered.
     for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
         if let Some(sec) = macho_clone.section(seg_name, "__objc_classrefs") {
             let base = sec.addr.wrapping_add(slide as u64);
             let count = (sec.size / 8) as usize;
             for i in 0..count {
                 let slot = base + (i as GuestUSize) * 8;
+                if !env.memory.is_mapped(slot, 8) {
+                    continue;
+                }
                 let val = unsafe { guest_read_u64(slot) };
-                if val != 0 && !crate::state(env).objc.ptr_to_class.contains_key(&val) {
+                if val != 0
+                    && env.host_stub_index(val).is_none()
+                    && !crate::state(env).objc.ptr_to_class.contains_key(&val)
+                {
                     register_guest_objc_class(env, val, slide);
                 }
             }
@@ -338,14 +460,9 @@ pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
 
 /// Parse an Objective-C 2.0 `objc_class` + `class_ro_t` structure in guest memory.
 fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide: i64) {
-    if cls_ptr < 0x10000 {
+    if cls_ptr < 0x10000 || !env.memory.is_mapped(cls_ptr, 40) {
         return;
     }
-    // objc_class layout (64-bit):
-    // +0:  isa (metaclass ptr)
-    // +8:  superclass ptr
-    // +16: cache (2 words)
-    // +32: bits (mask off FAST_DATA_MASK 0x00007ffffffffff8 to get class_ro_t*)
     let (meta_ptr, super_ptr, bits) = unsafe {
         (
             guest_read_u64(cls_ptr),
@@ -354,17 +471,9 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
         )
     };
     let ro_ptr = bits & 0x0000_7fff_ffff_fff8;
-    if ro_ptr < 0x10000 {
+    if ro_ptr < 0x10000 || !env.memory.is_mapped(ro_ptr, 40) {
         return;
     }
-    // class_ro_t layout (64-bit):
-    // +0:  flags (u32)
-    // +4:  instanceStart (u32)
-    // +8:  instanceSize (u32)
-    // +12: reserved (u32)
-    // +16: ivarLayout (u64)
-    // +24: name (const char*)
-    // +32: baseMethodList (method_list_t*)
     let (instance_size, name_ptr, method_list_ptr) = unsafe {
         (
             guest_read_u32(ro_ptr + 8) as usize,
@@ -372,7 +481,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
             guest_read_u64(ro_ptr + 32),
         )
     };
-    let Some(class_name) = (unsafe { guest_string(name_ptr) }) else {
+    let Some(class_name) = crate::guest_string_checked(env, name_ptr) else {
         return;
     };
     if class_name.is_empty() {
@@ -403,7 +512,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
             class_ptr: cls_ptr,
             metaclass_ptr: meta_ptr,
             superclass: super_name.clone(),
-            instance_size: instance_size.max(128),
+            instance_size: instance_size.clamp(64, 65536),
             instance_methods: HashMap::new(),
             class_methods: HashMap::new(),
         });
@@ -411,17 +520,17 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide:
         if meta_ptr != 0 {
             entry.metaclass_ptr = meta_ptr;
         }
-        entry.instance_size = instance_size.max(128);
+        entry.instance_size = instance_size.clamp(64, 65536);
     }
 
     // Parse instance method_list_t at `method_list_ptr`.
     parse_guest_method_list(env, &class_name, method_list_ptr, false);
 
     // Also parse class methods from metaclass's class_ro_t if present.
-    if meta_ptr >= 0x10000 {
+    if meta_ptr >= 0x10000 && env.memory.is_mapped(meta_ptr, 40) {
         let meta_bits = unsafe { guest_read_u64(meta_ptr + 32) };
         let meta_ro = meta_bits & 0x0000_7fff_ffff_fff8;
-        if meta_ro >= 0x10000 {
+        if meta_ro >= 0x10000 && env.memory.is_mapped(meta_ro, 40) {
             let meta_methods = unsafe { guest_read_u64(meta_ro + 32) };
             parse_guest_method_list(env, &class_name, meta_methods, true);
         }
@@ -441,41 +550,47 @@ fn parse_guest_method_list(
     list_ptr: GuestUSize,
     is_class_methods: bool,
 ) {
-    if list_ptr < 0x10000 {
+    if list_ptr < 0x10000 || !env.memory.is_mapped(list_ptr, 8) {
         return;
     }
-    // entsize_and_flags: u32, count: u32
     let (entsize_and_flags, count) =
         unsafe { (guest_read_u32(list_ptr), guest_read_u32(list_ptr + 4)) };
     if count == 0 || count > 8192 {
         return;
     }
     let is_relative = (entsize_and_flags & 0x8000_0000) != 0;
+    let is_direct_sel = (entsize_and_flags & 0x4000_0000) != 0;
     let entsize = (entsize_and_flags & 0x0000_fffc).max(if is_relative { 12 } else { 24 }) as GuestUSize;
     for i in 0..count as GuestUSize {
         let entry = list_ptr + 8 + i * entsize;
+        if !env.memory.is_mapped(entry, entsize) {
+            break;
+        }
         let (sel_str, imp_addr) = if is_relative {
-            // Relative method list (dyld3 / modern Xcode):
-            // i32 name_offset (points to char* or SEL*), i32 types_offset, i32 imp_offset
             let name_off = unsafe { guest_read_u32(entry) as i32 as i64 };
             let imp_off = unsafe { guest_read_u32(entry + 8) as i32 as i64 };
             let name_target = (entry as i64 + name_off) as GuestUSize;
             let imp_target = (entry as i64 + 8 + imp_off) as GuestUSize;
-            // name_target may be a direct C string or a pointer to a SEL ref.
-            let maybe_ptr = unsafe { guest_read_u64(name_target) };
-            let s = if let Some(s) = crate::state(env).objc.addr_to_sel.get(&maybe_ptr).cloned() {
-                Some(s)
-            } else if maybe_ptr > 0x10000 && maybe_ptr < 0x8000_0000_0000 {
-                unsafe { guest_string(maybe_ptr) }.or_else(|| unsafe { guest_string(name_target) })
+            let s = if is_direct_sel {
+                crate::guest_string_checked(env, name_target)
+            } else if env.memory.is_mapped(name_target, 8) {
+                let maybe_ptr = unsafe { guest_read_u64(name_target) };
+                if let Some(s) = crate::state(env).objc.addr_to_sel.get(&maybe_ptr).cloned() {
+                    Some(s)
+                } else if env.memory.is_mapped(maybe_ptr, 2) {
+                    crate::guest_string_checked(env, maybe_ptr)
+                        .or_else(|| crate::guest_string_checked(env, name_target))
+                } else {
+                    crate::guest_string_checked(env, name_target)
+                }
             } else {
-                unsafe { guest_string(name_target) }
+                crate::guest_string_checked(env, name_target)
             };
             (s, imp_target)
         } else {
-            // Classic 24-byte method_t: { SEL name, const char *types, IMP imp }
             let name_ptr = unsafe { guest_read_u64(entry) };
             let imp_ptr = unsafe { guest_read_u64(entry + 16) };
-            let s = unsafe { guest_string(name_ptr) };
+            let s = crate::guest_string_checked(env, name_ptr);
             (s, imp_ptr)
         };
         if let Some(sel) = sel_str {
@@ -950,7 +1065,14 @@ pub fn s_NSSelectorFromString(env: &mut Environment, regs: &mut Regs) {
 /// `objc_msgSend(id self, SEL _cmd, ...)`
 pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let receiver = regs.x[0];
-    let sel_ptr = regs.x[1];
+    let mut sel_ptr = regs.x[1];
+    if let Some(stub_sym) = env.current_dispatch_symbol().map(str::to_string) {
+        let clean = stub_sym.strip_prefix('_').unwrap_or(&stub_sym);
+        if let Some(sel_str) = clean.strip_prefix("objc_msgSend$") {
+            sel_ptr = crate::state(env).objc.intern_sel(sel_str);
+            regs.x[1] = sel_ptr;
+        }
+    }
     if receiver == 0 {
         regs.x[0] = 0;
         regs.x[1] = 0;
@@ -966,13 +1088,17 @@ pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
     let (class_name, is_class_method) = resolve_receiver_class(env, receiver);
 
-    log_dbg!(
-        "objc_msgSend: {}[{} {}] (self={:#x})",
-        if is_class_method { "+" } else { "-" },
-        class_name,
-        sel_name,
-        receiver
-    );
+    let sign = if is_class_method { "+" } else { "-" };
+    if i2d64_log::trace_hle_calls_enabled() {
+        i2d64_log::record_call(format!(
+            "objc_msgSend {sign}[{class_name} {sel_name}] (self={receiver:#x})"
+        ));
+    }
+    if env.settings.verbose_log {
+        log_info!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
+    } else {
+        log_dbg!("objc_msgSend: {sign}[{class_name} {sel_name}] (self={receiver:#x})");
+    }
 
     dispatch_method(env, regs, receiver, &class_name, &sel_name, is_class_method);
 }
@@ -1002,7 +1128,14 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
 /// is the *current* class; dispatch starts at its superclass.
 pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     let super_struct = regs.x[0];
-    let sel_ptr = regs.x[1];
+    let mut sel_ptr = regs.x[1];
+    if let Some(stub_sym) = env.current_dispatch_symbol().map(str::to_string) {
+        let clean = stub_sym.strip_prefix('_').unwrap_or(&stub_sym);
+        if let Some(sel_str) = clean.strip_prefix("objc_msgSendSuper2$") {
+            sel_ptr = crate::state(env).objc.intern_sel(sel_str);
+            regs.x[1] = sel_ptr;
+        }
+    }
     if super_struct == 0 {
         regs.x[0] = 0;
         return;
@@ -1255,6 +1388,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
 
 pub fn init(env: &mut Environment) {
     env.on_image_loaded = Some(on_image_loaded);
+    env.on_resolve_hle_variable = Some(resolve_dynamic_hle_variable);
 
     // Register base NSObject class & methods, plus exported OBJC_CLASS_$_* symbols.
     let objc = &mut crate::state(env).objc;
