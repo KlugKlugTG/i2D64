@@ -1206,6 +1206,24 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         }
         return Ok(ipa_path.to_path_buf());
     }
+    let stem = ipa_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "game".to_string());
+    let container_dir = dest_root.join(format!("{stem}_container"));
+    let stamp_file = container_dir.join(".extracted_ok");
+
+    if stamp_file.is_file() {
+        if let Ok(rd) = std::fs::read_dir(&container_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join("Info.plist").is_file() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+
     let mut archive =
         FileZipArchive::open(ipa_path).map_err(|e| AppError::BadZip(e.to_string()))?;
     let all_names: Vec<String> = archive.entry_names().map(|s| s.to_string()).collect();
@@ -1217,13 +1235,7 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
     } else {
         prefix.rsplit('/').next().unwrap_or("App.app")
     };
-    let stem = ipa_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "game".to_string());
-    let container_dir = dest_root.join(format!("{stem}_container"));
     let target_app_dir = container_dir.join(app_folder_name);
-    let stamp_file = container_dir.join(".extracted_ok");
 
     for sub in ["Documents", "Library", "Library/Caches", "Library/Preferences", "tmp"] {
         let _ = std::fs::create_dir_all(container_dir.join(sub));
@@ -1240,6 +1252,8 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         format!("{prefix}/")
     };
     let entries: Vec<_> = archive.entries().to_vec();
+    let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    created_dirs.insert(target_app_dir.clone());
     for entry in entries {
         let rel = if prefix_slash.is_empty() {
             Some(entry.name.as_str())
@@ -1254,11 +1268,16 @@ pub fn ensure_ipa_extracted(ipa_path: &Path, dest_root: &Path) -> Result<PathBuf
         }
         let out_path = target_app_dir.join(rel);
         if entry.name.ends_with('/') {
-            let _ = std::fs::create_dir_all(&out_path);
+            if created_dirs.insert(out_path.clone()) {
+                let _ = std::fs::create_dir_all(&out_path);
+            }
             continue;
         }
         if let Some(parent) = out_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if !created_dirs.contains(parent) {
+                let _ = std::fs::create_dir_all(parent);
+                created_dirs.insert(parent.to_path_buf());
+            }
         }
         let _ = archive.extract_entry_to_file(&entry, &out_path, MAX_ENTRY_BYTES);
     }

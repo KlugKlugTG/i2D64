@@ -258,12 +258,12 @@ pub const DARWIN_EACCES: i32 = 13;
 pub const DARWIN_EINTR: i32 = 4;
 
 /// Guest `malloc` (host allocator; see module docs).
+/// Uses `calloc` so uninitialized struct fields in C++/ObjC guest heap
+/// objects never read recycled Android Scudo heap garbage.
 pub fn guest_malloc(size: GuestUSize) -> MutVoidPtr {
     #[cfg(unix)]
     {
-        // SAFETY: malloc with any size is sound; size 0 is bumped to 1
-        // because Darwin malloc(0) returns a unique pointer.
-        let p = unsafe { malloc(size.max(1) as usize) };
+        let p = unsafe { calloc(1, size.max(1) as usize) };
         MutVoidPtr::from_bits(p as usize as GuestUSize)
     }
     #[cfg(not(unix))]

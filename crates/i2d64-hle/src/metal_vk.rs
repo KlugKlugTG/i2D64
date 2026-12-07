@@ -2668,6 +2668,112 @@ pub fn s_alGetSourcei(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+// ---- CoreGraphicsGeometry / CGAffineTransform / CoreText / UIKit helpers --------
+
+/// Write an identity `CGAffineTransform` (`[1, 0, 0, 1, tx, ty]`, 48 bytes) to indirect return `x8` (`sret`).
+pub fn s_CGAffineTransformIdentityRet(_env: &mut Environment, regs: &mut Regs) {
+    let sret = regs.x[8];
+    if sret >= 0x1000 {
+        unsafe {
+            crate::guest_zero(sret, 48);
+            guest_write_u64(sret, 1.0f64.to_bits());
+            guest_write_u64(sret + 24, 1.0f64.to_bits());
+        }
+    }
+    regs.set_ret_int(sret);
+}
+
+pub fn s_CGRectGetWidth(_env: &mut Environment, regs: &mut Regs) {
+    regs.v[0] = regs.v[2];
+}
+
+pub fn s_CGRectGetHeight(_env: &mut Environment, regs: &mut Regs) {
+    regs.v[0] = regs.v[3];
+}
+
+pub fn s_CGRectGetMinX(_env: &mut Environment, _regs: &mut Regs) {}
+
+pub fn s_CGRectGetMidX(_env: &mut Environment, regs: &mut Regs) {
+    let x = f64::from_bits(regs.v[0][0]);
+    let w = f64::from_bits(regs.v[2][0]);
+    regs.set_ret_f64(x + w * 0.5);
+}
+
+pub fn s_CGRectGetMaxX(_env: &mut Environment, regs: &mut Regs) {
+    let x = f64::from_bits(regs.v[0][0]);
+    let w = f64::from_bits(regs.v[2][0]);
+    regs.set_ret_f64(x + w);
+}
+
+pub fn s_CGRectGetMinY(_env: &mut Environment, regs: &mut Regs) {
+    regs.v[0] = regs.v[1];
+}
+
+pub fn s_CGRectGetMidY(_env: &mut Environment, regs: &mut Regs) {
+    let y = f64::from_bits(regs.v[1][0]);
+    let h = f64::from_bits(regs.v[3][0]);
+    regs.set_ret_f64(y + h * 0.5);
+}
+
+pub fn s_CGRectGetMaxY(_env: &mut Environment, regs: &mut Regs) {
+    let y = f64::from_bits(regs.v[1][0]);
+    let h = f64::from_bits(regs.v[3][0]);
+    regs.set_ret_f64(y + h);
+}
+
+pub fn s_CTFontCreate(env: &mut Environment, regs: &mut Regs) {
+    let f = crate::state(env).objc.alloc_object("UIFont");
+    regs.set_ret_int(f);
+}
+
+pub fn s_CTFontMetric(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_f64(14.0);
+}
+
+pub fn s_UIImagePNGRepresentation(env: &mut Environment, regs: &mut Regs) {
+    let d = crate::state(env).objc.alloc_object("NSData");
+    regs.set_ret_int(d);
+}
+
+fn hm_uidevice_model(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let s = crate::state(env).objc.alloc_nsstring("iPhone");
+    regs.set_ret_int(s);
+}
+
+fn hm_uidevice_sysname(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let s = crate::state(env).objc.alloc_nsstring("iOS");
+    regs.set_ret_int(s);
+}
+
+fn hm_uidevice_uuid(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let u = crate::state(env).objc.alloc_object("NSUUID");
+    regs.set_ret_int(u);
+}
+
+fn hm_uidevice_battery(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_f32(1.0);
+}
+
+fn hm_shared_singleton(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let cls_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&recv)
+        .map(|(name, _)| name.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let obj = crate::state(env).objc.alloc_object(&cls_name);
+    regs.set_ret_int(obj);
+}
+
+fn hm_empty_array(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let arr = crate::state(env).objc.alloc_object("NSArray");
+    regs.set_ret_int(arr);
+}
+
+fn hm_avaudiosession_rate(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_f64(44100.0);
+}
+
 pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     let entries: &[(&'static str, HostFn)] = &[
         // Metal
@@ -3106,6 +3212,80 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("alDopplerFactor", s_glNoop),
         ("alSpeedOfSound", s_glNoop),
         ("alGetError", s_glNoop),
+        // CoreGraphicsGeometry & CGAffineTransform & CoreText & UIImage helpers
+        ("CGRectGetWidth", s_CGRectGetWidth),
+        ("CGRectGetHeight", s_CGRectGetHeight),
+        ("CGRectGetMinX", s_CGRectGetMinX),
+        ("CGRectGetMidX", s_CGRectGetMidX),
+        ("CGRectGetMaxX", s_CGRectGetMaxX),
+        ("CGRectGetMinY", s_CGRectGetMinY),
+        ("CGRectGetMidY", s_CGRectGetMidY),
+        ("CGRectGetMaxY", s_CGRectGetMaxY),
+        ("CGRectIsEmpty", s_glNoop),
+        ("CGRectIsNull", s_glNoop),
+        ("CGRectIsInfinite", s_glNoop),
+        ("CGRectEqualToRect", s_glNoop),
+        ("CGPointEqualToPoint", s_glNoop),
+        ("CGSizeEqualToSize", s_glNoop),
+        ("CGRectContainsPoint", s_glNoop),
+        ("CGRectIntersectsRect", s_glNoop),
+        ("CGAffineTransformMake", s_CGAffineTransformIdentityRet),
+        (
+            "CGAffineTransformMakeTranslation",
+            s_CGAffineTransformIdentityRet,
+        ),
+        ("CGAffineTransformMakeScale", s_CGAffineTransformIdentityRet),
+        (
+            "CGAffineTransformMakeRotation",
+            s_CGAffineTransformIdentityRet,
+        ),
+        ("CGAffineTransformTranslate", s_CGAffineTransformIdentityRet),
+        ("CGAffineTransformScale", s_CGAffineTransformIdentityRet),
+        ("CGAffineTransformRotate", s_CGAffineTransformIdentityRet),
+        ("CGAffineTransformConcat", s_CGAffineTransformIdentityRet),
+        ("CGAffineTransformInvert", s_CGAffineTransformIdentityRet),
+        ("CGAffineTransformIsIdentity", crate::foundation::s_CFGetTypeID),
+        (
+            "CGAffineTransformEqualToTransform",
+            crate::foundation::s_CFGetTypeID,
+        ),
+        ("CGColorCreate", s_CGColorSpaceCreateDeviceRGB),
+        ("CGColorCreateGenericRGB", s_CGColorSpaceCreateDeviceRGB),
+        ("CGColorRelease", crate::foundation::s_CFRelease),
+        ("CGColorRetain", crate::foundation::s_CFRetain),
+        ("CGPathCreateMutable", s_CGColorSpaceCreateDeviceRGB),
+        ("CGPathCreateWithRect", s_CGColorSpaceCreateDeviceRGB),
+        ("CGPathRelease", crate::foundation::s_CFRelease),
+        ("CGContextBeginPath", s_glNoop),
+        ("CGContextMoveToPoint", s_glNoop),
+        ("CGContextAddLineToPoint", s_glNoop),
+        ("CGContextAddArc", s_glNoop),
+        ("CGContextClosePath", s_glNoop),
+        ("CGContextDrawPath", s_glNoop),
+        ("CGContextFillPath", s_glNoop),
+        ("CGContextStrokePath", s_glNoop),
+        ("CGContextStrokeRect", s_glNoop),
+        ("CGContextClip", s_glNoop),
+        ("CGContextSetLineWidth", s_glNoop),
+        ("CTFontCreateWithName", s_CTFontCreate),
+        ("CTFontCreateWithFontDescriptor", s_CTFontCreate),
+        ("CTFontCreateUIFontForLanguage", s_CTFontCreate),
+        ("CTFontGetAscent", s_CTFontMetric),
+        ("CTFontGetDescent", s_CTFontMetric),
+        ("CTFontGetLeading", s_CTFontMetric),
+        ("CTFontGetSize", s_CTFontMetric),
+        ("CTFontGetGlyphsForCharacters", s_glNoop),
+        ("CTFontGetAdvancesForGlyphs", s_CTFontMetric),
+        ("CTFontGetBoundingRectsForGlyphs", s_glNoop),
+        ("CTLineCreateWithAttributedString", s_CTFontCreate),
+        ("CTLineDraw", s_glNoop),
+        ("CTLineGetTypographicBounds", s_CTFontMetric),
+        ("CTFramesetterCreateWithAttributedString", s_CTFontCreate),
+        ("CTFramesetterCreateFrame", s_CTFontCreate),
+        ("CTFrameDraw", s_glNoop),
+        ("UIImagePNGRepresentation", s_UIImagePNGRepresentation),
+        ("UIImageJPEGRepresentation", s_UIImagePNGRepresentation),
+        ("UIImageWriteToSavedPhotosAlbum", s_glNoop),
     ];
     tables.extend_from_slice(entries);
 }
@@ -3132,6 +3312,8 @@ pub fn init(env: &mut Environment) {
         "MTLSamplerState",
         "MTLVertexDescriptor",
         "MTKView",
+        "GLKView",
+        "GLKViewController",
         "CALayer",
         "CAMetalLayer",
         "CAMetalDrawable",
@@ -3157,13 +3339,56 @@ pub fn init(env: &mut Environment) {
         "UIEvent",
         "UIResponder",
         "UIStoryboard",
+        "UINib",
         "UIAlertController",
+        "UIAlertView",
+        "UIActionSheet",
+        "UIWebView",
+        "WKWebView",
+        "UITextField",
+        "UITextView",
+        "UIScrollView",
+        "UITableView",
+        "UICollectionView",
+        "UIActivityIndicatorView",
+        "UIPasteboard",
         "UIGestureRecognizer",
         "UITapGestureRecognizer",
         "UIPanGestureRecognizer",
+        "UIPinchGestureRecognizer",
+        "UIRotationGestureRecognizer",
+        "UISwipeGestureRecognizer",
+        "UILongPressGestureRecognizer",
         "AVAudioSession",
         "AVAudioPlayer",
+        "AVPlayer",
+        "AVPlayerItem",
+        "AVPlayerLayer",
+        "AVURLAsset",
+        "MPMoviePlayerController",
+        "MPMusicPlayerController",
+        "MPVolumeView",
         "GCController",
+        "GKLocalPlayer",
+        "GKScore",
+        "GKAchievement",
+        "GKLeaderboard",
+        "GKGameCenterViewController",
+        "SKPaymentQueue",
+        "SKProductsRequest",
+        "SKProduct",
+        "SKPayment",
+        "SKMutablePayment",
+        "SKPaymentTransaction",
+        "SKStoreReviewController",
+        "SKStoreProductViewController",
+        "ASIdentifierManager",
+        "CTTelephonyNetworkInfo",
+        "CTCarrier",
+        "CMMotionManager",
+        "CMAccelerometerData",
+        "CMGyroData",
+        "CMDeviceMotion",
     ];
     for c in classes {
         let cls = crate::state(env).objc.ensure_class(c, Some("NSObject"));
@@ -3555,6 +3780,109 @@ pub fn init(env: &mut Environment) {
         "UIDevice",
         "systemVersion",
         MethodImp::Host(hm_uidevice_sysver),
+    );
+    objc.add_instance_method("UIDevice", "systemName", MethodImp::Host(hm_uidevice_sysname));
+    for sel in ["model", "localizedModel", "name"] {
+        objc.add_instance_method("UIDevice", sel, MethodImp::Host(hm_uidevice_model));
+    }
+    objc.add_instance_method(
+        "UIDevice",
+        "identifierForVendor",
+        MethodImp::Host(hm_uidevice_uuid),
+    );
+    objc.add_instance_method(
+        "UIDevice",
+        "batteryLevel",
+        MethodImp::Host(hm_uidevice_battery),
+    );
+    objc.add_instance_method(
+        "UIDevice",
+        "userInterfaceIdiom",
+        MethodImp::Host(hm_mtldevice_false),
+    );
+
+    // AdSupport / GameKit / StoreKit / AVAudioSession / UIPasteboard / UIFont
+    objc.add_class_method(
+        "ASIdentifierManager",
+        "sharedManager",
+        MethodImp::Host(hm_shared_singleton),
+    );
+    objc.add_instance_method(
+        "ASIdentifierManager",
+        "advertisingIdentifier",
+        MethodImp::Host(hm_uidevice_uuid),
+    );
+    objc.add_instance_method(
+        "ASIdentifierManager",
+        "isAdvertisingTrackingEnabled",
+        MethodImp::Host(hm_mtldevice_false),
+    );
+    objc.add_class_method(
+        "GKLocalPlayer",
+        "localPlayer",
+        MethodImp::Host(hm_shared_singleton),
+    );
+    objc.add_instance_method(
+        "GKLocalPlayer",
+        "isAuthenticated",
+        MethodImp::Host(hm_mtldevice_false),
+    );
+    objc.add_class_method(
+        "SKPaymentQueue",
+        "defaultQueue",
+        MethodImp::Host(hm_shared_singleton),
+    );
+    objc.add_class_method(
+        "SKPaymentQueue",
+        "canMakePayments",
+        MethodImp::Host(hm_mtldevice_false),
+    );
+    objc.add_instance_method(
+        "SKPaymentQueue",
+        "transactions",
+        MethodImp::Host(hm_empty_array),
+    );
+    objc.add_class_method(
+        "AVAudioSession",
+        "sharedInstance",
+        MethodImp::Host(hm_shared_singleton),
+    );
+    for sel in [
+        "setCategory:error:",
+        "setCategory:withOptions:error:",
+        "setActive:error:",
+        "setActive:withOptions:error:",
+    ] {
+        objc.add_instance_method("AVAudioSession", sel, MethodImp::Host(hm_mtldevice_true));
+    }
+    objc.add_instance_method(
+        "AVAudioSession",
+        "otherAudioPlaying",
+        MethodImp::Host(hm_mtldevice_false),
+    );
+    objc.add_instance_method(
+        "AVAudioSession",
+        "sampleRate",
+        MethodImp::Host(hm_avaudiosession_rate),
+    );
+    objc.add_class_method(
+        "UIPasteboard",
+        "generalPasteboard",
+        MethodImp::Host(hm_shared_singleton),
+    );
+    for sel in [
+        "systemFontOfSize:",
+        "boldSystemFontOfSize:",
+        "italicSystemFontOfSize:",
+        "fontWithName:size:",
+    ] {
+        objc.add_class_method("UIFont", sel, MethodImp::Host(hm_shared_singleton));
+    }
+    objc.add_class_method("UIFont", "familyNames", MethodImp::Host(hm_empty_array));
+    objc.add_class_method(
+        "UIFont",
+        "fontNamesForFamilyName:",
+        MethodImp::Host(hm_empty_array),
     );
 
     for vcls in ["UIView", "UIWindow", "UILabel", "UIButton", "UIImageView", "MTKView"] {

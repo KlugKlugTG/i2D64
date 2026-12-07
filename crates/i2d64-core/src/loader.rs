@@ -586,11 +586,15 @@ fn load_image(
                     || macho
                         .section("__TEXT", "__stub_helper")
                         .is_some_and(|s| current >= s.addr && current < s.addr + s.size);
+                let in_unslid_image = slide != 0
+                    && current >= preferred_base
+                    && current < preferred_base.saturating_add(span);
                 let already_bound = current != 0
                     && !points_to_stub_helper
-                    && (env.host_stub_index(current).is_some()
-                        || env.hle_variables.values().any(|&v| v == current)
-                        || env.defined_symbols.values().any(|&v| v == current));
+                    && !in_unslid_image
+                    && (macho.chained_fixups.is_some()
+                        || macho.dyld_info.is_some()
+                        || env.host_stub_index(current).is_some());
                 if already_bound {
                     continue;
                 }

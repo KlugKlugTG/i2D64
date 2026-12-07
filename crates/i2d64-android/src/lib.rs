@@ -1182,7 +1182,18 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
         settings.trace_hle_calls,
         settings.verbose_log
     );
-    let info = match load_app_info(&source_path) {
+    let app_dir = match i2d64_ipa::ensure_ipa_extracted(&source_path, &extract_root) {
+        Ok(dir) => dir,
+        Err(e) => {
+            report_crash(
+                "Game",
+                &format!("Failed to extract IPA bundle: {}", e),
+                None,
+            );
+            return;
+        }
+    };
+    let info = match load_app_info(&app_dir).or_else(|_| load_app_info(&source_path)) {
         Ok(i) => i,
         Err(e) => {
             report_crash("Game", &format!("Failed to read bundle: {}", e), None);
@@ -1209,18 +1220,6 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
         );
         return;
     }
-
-    let app_dir = match i2d64_ipa::ensure_ipa_extracted(&source_path, &extract_root) {
-        Ok(dir) => dir,
-        Err(e) => {
-            report_crash(
-                &info.title,
-                &format!("Failed to extract IPA bundle: {}", e),
-                None,
-            );
-            return;
-        }
-    };
     i2d64_log::log_info!("bundle ready at {}", app_dir.display());
 
     // Immediately preload and display the game's splash screen(s) (max 2).
