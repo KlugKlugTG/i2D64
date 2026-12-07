@@ -33,18 +33,30 @@ use i2d64_core::env::Environment;
 use i2d64_core::mem::{ConstVoidPtr, GuestUSize, MutVoidPtr, MAX_C_STRING};
 use i2d64_core::memory::DARWIN_EINVAL;
 
+pub mod dispatch_pthread;
+pub mod foundation;
 pub mod libc;
+pub mod metal_vk;
+pub mod objc;
 
 /// All HLE state for one guest run. Stored in
 /// [Environment::hle_state]; the environment lock serializes access.
 pub struct State {
     pub libc: libc::LibcState,
+    pub objc: objc::ObjCState,
+    pub dispatch: dispatch_pthread::DispatchPthreadState,
+    pub foundation: foundation::FoundationState,
+    pub graphics: metal_vk::GraphicsState,
 }
 
 impl State {
     pub fn new() -> State {
         State {
             libc: libc::LibcState::new(),
+            objc: objc::ObjCState::new(),
+            dispatch: dispatch_pthread::DispatchPthreadState::new(),
+            foundation: foundation::FoundationState::new(),
+            graphics: metal_vk::GraphicsState::new(),
         }
     }
 }
@@ -231,9 +243,17 @@ pub fn register_all(env: &mut Environment) {
     let _ = state(env);
     let mut tables: Vec<(&'static str, i2d64_core::abi::HostFn)> = Vec::new();
     libc::register(&mut tables);
+    objc::register(&mut tables);
+    dispatch_pthread::register(&mut tables);
+    foundation::register(&mut tables);
+    metal_vk::register(&mut tables);
     env.dyld.register_all(&tables);
     env.syscall_fn = Some(libc::syscall_dispatch);
     libc::init(env);
+    objc::init(env);
+    dispatch_pthread::init(env);
+    foundation::init(env);
+    metal_vk::init(env);
 }
 
 #[cfg(test)]

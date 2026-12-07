@@ -37,9 +37,8 @@ full guest execution with on-screen rendering (UIKit) is the current frontier �
   dyld info, exports trie, symtab, encryption detection, `LC_MAIN`/`LC_UNIXTHREAD` entry points.
 - **dyld fixup engines** — classic rebase/bind opcodes plus chained fixups
   (dyld3 formats incl. threaded binds).
-- **HLE libc** — 282 `s_*` functions: stdio with real buffering semantics, filesystem,
-  signals, `sysctl`, `mach_vm_*`, `setjmp`, plus xnu syscall dispatch with
-  Linux→Darwin errno translation.
+- **Metal-to-Vulkan Bridge (`MetalVkBridge`) & OpenGL ES / UIKit Renderer** — probes the Android Vulkan 1.1 hardware driver (`libvulkan.so`), implements `MTLCreateSystemDefaultDevice`, `MTLDevice`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLRenderCommandEncoder`, `MTLBuffer`, `MTLTexture`, `MTLLibrary`, `CAMetalLayer`, `MTKView`, OpenGL ES (`EAGLContext`/`CAEAGLLayer`), CoreGraphics, and UIKit (`UIApplicationMain`, `UIWindow`, `UIView`, `UITouch`, `CADisplayLink`) with a 60 FPS OpenGL ES 2.0 framebuffer blitter, HUD, and virtual gamepad.
+- **Objective-C, Blocks/GCD, Foundation & HLE libc** — `libobjc.A.dylib` (`__objc_classlist` Mach-O metadata loader, `objc_msgSend`, ARC), `libdispatch` / `libsystem_blocks`, `CoreFoundation` / `Foundation` (`NSBundle`, `NSString`, `NSDictionary`, `NSArray`, `NSData`, `NSUserDefaults`, `NSFileManager`), and 282 `libSystem.B.dylib` C functions.
 - **Auto-stub mode** — optionally fake a return of `0` for unimplemented symbols so a run
   can continue past the first missing API. Every faked call is logged, counted and
   surfaced in crash reports; off by default.
@@ -54,7 +53,7 @@ full guest execution with on-screen rendering (UIKit) is the current frontier �
 
 Grab the current dev build — a single APK, no zip:
 
-➡️ **[`i2d64-debug.apk`](https://github.com/RadekParek/i2D64/releases/download/dev-latest/i2d64-debug.apk)**
+**[`i2d64-debug.apk`](https://github.com/RadekParek/i2D64/releases/download/dev-latest/i2d64-debug.apk)**
 (from the [`dev-latest`](https://github.com/RadekParek/i2D64/releases/tag/dev-latest) latest release)
 
 1. Install the APK on an **ARM64** Android device (allow installs from your browser/files app).

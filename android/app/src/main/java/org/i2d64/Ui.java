@@ -1,169 +1,261 @@
 package org.i2d64;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
+import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * Shared theme helpers for the i2D64 shell UI: dark surface,
- * Rust-orange accent, rounded cards. Everything is built
- * programmatically so the shell stays dependency-free (framework
- * widgets only, no AndroidX).
+ * Design system and iOS squircle icon renderer for the i2D64 frontend.
  */
 final class Ui {
 
-    static final int BG = 0xFF121212;
-    static final int CARD = 0xFF1E1E1E;
-    static final int CARD_STROKE = 0xFF2E2E2E;
-    static final int ACCENT = 0xFFF74C00;
-    static final int TEXT = 0xFFFFFFFF;
-    static final int TEXT_DIM = 0xFFB0B0B0;
-    static final int TEXT_FAINT = 0xFF808080;
-    static final int OK = 0xFF57C785;
-    static final int WARN = 0xFFFFC24B;
-    static final int FAIL = 0xFFFF6B6B;
+    static final int BG = 0xFF0A0D12;
+    static final int SURFACE = 0xFF111620;
+    static final int CARD = 0xFF161C28;
+    static final int CARD_ALT = 0xFF1C2434;
+    static final int BORDER = 0xFF252F42;
+
+    static final int ACCENT = 0xFFFF5500;
+    static final int ACCENT_DARK = 0xFFCC4400;
+    static final int TEXT = 0xFFF1F5F9;
+    static final int TEXT_SUB = 0xFF94A3B8;
+    static final int TEXT_DIM = 0xFF64748B;
+
+    static final int OK = 0xFF10B981;
+    static final int WARN = 0xFFF59E0B;
+    static final int FAIL = 0xFFEF4444;
 
     private Ui() {
     }
 
-    static int dp(Context ctx, float value) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, value,
-                ctx.getResources().getDisplayMetrics());
+    static int dp(Context ctx, float dp) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, dp, ctx.getResources().getDisplayMetrics()));
     }
 
-    static GradientDrawable rounded(Context ctx, int fill, int stroke, float radiusDp) {
+    static GradientDrawable roundedBox(Context ctx, int fillColor, int strokeColor, float radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
-        d.setColor(fill);
+        d.setColor(fillColor);
         d.setCornerRadius(dp(ctx, radiusDp));
-        if (stroke != 0) {
-            d.setStroke(dp(ctx, 1), stroke);
+        if (strokeColor != 0) {
+            d.setStroke(Math.max(1, dp(ctx, 1)), strokeColor);
         }
         return d;
     }
 
-    /** Vertical card container with padding and card background. */
     static LinearLayout card(Context ctx) {
-        LinearLayout layout = new LinearLayout(ctx);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setBackground(roundCard(ctx));
+        LinearLayout box = new LinearLayout(ctx);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(roundedBox(ctx, CARD, BORDER, 14));
         int p = dp(ctx, 14);
-        layout.setPadding(p, p, p, p);
-        return layout;
+        box.setPadding(p, p, p, p);
+        return box;
     }
 
-    static GradientDrawable roundCard(Context ctx) {
-        return rounded(ctx, CARD, CARD_STROKE, 14);
+    static TextView sectionHeader(Context ctx, String text) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text.toUpperCase());
+        tv.setTextColor(TEXT_SUB);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setLetterSpacing(0.08f);
+        tv.setPadding(dp(ctx, 2), dp(ctx, 10), dp(ctx, 2), dp(ctx, 6));
+        return tv;
     }
 
-    static TextView text(Context ctx, String value, float sp, int color) {
-        TextView t = new TextView(ctx);
-        t.setText(value);
-        t.setTextSize(sp);
-        t.setTextColor(color);
-        return t;
+    static TextView title(Context ctx, String text, float sp) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextColor(TEXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        return tv;
     }
 
-    static TextView title(Context ctx, String value) {
-        TextView t = text(ctx, value, 20, TEXT);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        return t;
+    static TextView body(Context ctx, String text) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextColor(TEXT_SUB);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        return tv;
     }
 
-    static TextView sectionTitle(Context ctx, String value) {
-        TextView t = text(ctx, value, 13, ACCENT);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setLetterSpacing(0.08f);
-        return t;
+    static TextView mono(Context ctx, String text, float sp) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextColor(TEXT);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+        tv.setTypeface(Typeface.MONOSPACE);
+        return tv;
     }
 
-    static TextView mono(Context ctx, String value, float sp) {
-        TextView t = text(ctx, value, sp, TEXT);
-        t.setTypeface(Typeface.MONOSPACE);
-        t.setTextIsSelectable(true);
-        return t;
-    }
-
-    /** Orange filled action button. */
-    static Button primaryButton(Context ctx, String label) {
-        Button b = new Button(ctx);
+    static TextView primaryButton(Context ctx, String label) {
+        TextView b = new TextView(ctx);
         b.setText(label);
-        b.setTextSize(15);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(0xFFFFFFFF);
-        b.setAllCaps(false);
-        b.setBackground(rounded(ctx, ACCENT, 0, 10));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(roundedBox(ctx, ACCENT, 0, 10));
+        b.setPadding(dp(ctx, 16), dp(ctx, 10), dp(ctx, 16), dp(ctx, 10));
         return b;
     }
 
-    /** Outlined ghost button (dark fill, orange text). */
-    static Button ghostButton(Context ctx, String label) {
-        Button b = new Button(ctx);
+    static TextView secondaryButton(Context ctx, String label) {
+        TextView b = new TextView(ctx);
         b.setText(label);
-        b.setTextSize(14);
-        b.setTextColor(ACCENT);
-        b.setAllCaps(false);
-        b.setBackground(rounded(ctx, 0x00000000, ACCENT, 10));
+        b.setTextColor(TEXT);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(roundedBox(ctx, CARD_ALT, BORDER, 10));
+        b.setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 14), dp(ctx, 10));
         return b;
     }
 
-    /** Small pill chip used for arch badges etc. */
-    static TextView chip(Context ctx, String label, int fg, int stroke) {
-        TextView t = text(ctx, label, 11, fg);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 4));
-        t.setBackground(rounded(ctx, 0x00000000, stroke, 999));
-        return t;
+    static TextView chip(Context ctx, String label, int color) {
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextColor(color);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        int fill = (color & 0x00FFFFFF) | 0x22000000;
+        int stroke = (color & 0x00FFFFFF) | 0x55000000;
+        tv.setBackground(roundedBox(ctx, fill, stroke, 6));
+        tv.setPadding(dp(ctx, 7), dp(ctx, 3), dp(ctx, 7), dp(ctx, 3));
+        return tv;
     }
 
-    static LinearLayout.LayoutParams matchWidth(Context ctx) {
-        return new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-    }
-
-    static LinearLayout.LayoutParams withTopMargin(Context ctx, float dpValue) {
-        LinearLayout.LayoutParams lp = matchWidth(ctx);
-        lp.topMargin = dp(ctx, dpValue);
-        return lp;
-    }
-
-    static LinearLayout.LayoutParams withMargins(Context ctx, float l, float t, float r, float b) {
-        LinearLayout.LayoutParams lp = matchWidth(ctx);
-        lp.setMargins(dp(ctx, l), dp(ctx, t), dp(ctx, r), dp(ctx, b));
-        return lp;
-    }
-
-    static View spacer(Context ctx, float heightDp) {
+    static View divider(Context ctx) {
         View v = new View(ctx);
-        v.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, heightDp)));
+        v.setBackgroundColor(BORDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, dp(ctx, 1)));
+        lp.topMargin = dp(ctx, 8);
+        lp.bottomMargin = dp(ctx, 8);
+        v.setLayoutParams(lp);
         return v;
     }
 
-    /** Label/value row used in details and about cards. */
     static LinearLayout keyValueRow(Context ctx, String key, String value) {
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.TOP);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(ctx, 5), 0, dp(ctx, 5));
 
-        TextView k = text(ctx, key, 13, TEXT_FAINT);
-        k.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams kp = new LinearLayout.LayoutParams(
-                dp(ctx, 118), LinearLayout.LayoutParams.WRAP_CONTENT);
-        row.addView(k, kp);
+        TextView k = new TextView(ctx);
+        k.setText(key);
+        k.setTextColor(TEXT_SUB);
+        k.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        k.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.38f));
 
-        TextView v = text(ctx, value, 13, TEXT);
+        TextView v = new TextView(ctx);
+        v.setText(value);
+        v.setTextColor(TEXT);
+        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        v.setTypeface(Typeface.MONOSPACE);
+        v.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        v.setSingleLine(false);
         v.setLayoutParams(new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.62f));
+
+        row.addView(k);
         row.addView(v);
         return row;
+    }
+
+    /**
+     * Render a raw icon bitmap into an iOS-style rounded squircle with a crisp inner border.
+     */
+    static Bitmap toSquircleBitmap(Bitmap src, int sizePx) {
+        if (src == null || sizePx <= 0) {
+            return null;
+        }
+        Bitmap out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+
+        BitmapShader shader = new BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        Matrix m = new Matrix();
+        float sx = (float) sizePx / Math.max(1, src.getWidth());
+        float sy = (float) sizePx / Math.max(1, src.getHeight());
+        m.setScale(sx, sy);
+        shader.setLocalMatrix(m);
+        paint.setShader(shader);
+
+        float r = sizePx * 0.225f;
+        RectF rect = new RectF(0, 0, sizePx, sizePx);
+        canvas.drawRoundRect(rect, r, r, paint);
+
+        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+        border.setStyle(Paint.Style.STROKE);
+        border.setStrokeWidth(Math.max(1f, sizePx * 0.02f));
+        border.setColor(0x33FFFFFF);
+        RectF inset = new RectF(1f, 1f, sizePx - 1f, sizePx - 1f);
+        canvas.drawRoundRect(inset, r, r, border);
+        return out;
+    }
+
+    /**
+     * Generate a sleek iOS squircle icon with a 2-letter monogram when an IPA
+     * has no embedded bitmap icon.
+     */
+    static Bitmap generateMonogramSquircle(String title, int sizePx) {
+        Bitmap out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        int hash = (title != null ? title.hashCode() : 0) & 0x7FFFFFFF;
+        int[][] palettes = new int[][]{
+                {0xFF1E293B, 0xFF0F172A},
+                {0xFF312E81, 0xFF1E1B4B},
+                {0xFF065F46, 0xFF064E3B},
+                {0xFF7C2D12, 0xFF431407},
+                {0xFF1E3A8A, 0xFF172554},
+        };
+        int[] pal = palettes[hash % palettes.length];
+        bg.setShader(new LinearGradient(0, 0, sizePx, sizePx, pal[0], pal[1], Shader.TileMode.CLAMP));
+
+        float r = sizePx * 0.225f;
+        RectF rect = new RectF(0, 0, sizePx, sizePx);
+        canvas.drawRoundRect(rect, r, r, bg);
+
+        Paint border = new Paint(Paint.ANTI_ALIAS_FLAG);
+        border.setStyle(Paint.Style.STROKE);
+        border.setStrokeWidth(Math.max(1.5f, sizePx * 0.025f));
+        border.setColor(0x44FF5500);
+        RectF inset = new RectF(1f, 1f, sizePx - 1f, sizePx - 1f);
+        canvas.drawRoundRect(inset, r, r, border);
+
+        String initials = "64";
+        if (title != null && !title.trim().isEmpty()) {
+            String clean = title.trim().toUpperCase();
+            initials = clean.length() >= 2 ? clean.substring(0, 2) : clean;
+        }
+        Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        tp.setColor(0xFFF8FAFC);
+        tp.setTypeface(Typeface.DEFAULT_BOLD);
+        tp.setTextAlign(Paint.Align.CENTER);
+        tp.setTextSize(sizePx * 0.36f);
+        Paint.FontMetrics fm = tp.getFontMetrics();
+        float cy = sizePx * 0.5f - (fm.ascent + fm.descent) * 0.5f;
+        canvas.drawText(initials, sizePx * 0.5f, cy, tp);
+        return out;
     }
 }

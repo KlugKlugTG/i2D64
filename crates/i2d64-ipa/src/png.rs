@@ -210,26 +210,24 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
     }
 
     let row_bytes = width as usize * bytes_per_pixel;
-    let expected_len = if is_cgbi {
-        row_bytes * height as usize
-    } else {
-        (row_bytes + 1) * height as usize
-    };
+    let filtered_len = (row_bytes + 1) * height as usize;
+    let raw_row_len = row_bytes * height as usize;
+    let max_decompress = filtered_len + 64;
     let raw = if is_cgbi {
-        inflate(&idat, expected_len).map_err(|e| PngError::Inflate(e.to_string()))?
+        inflate(&idat, max_decompress)
+            .or_else(|_| zlib_decompress(&idat, max_decompress))
+            .map_err(|e| PngError::Inflate(e.to_string()))?
     } else {
-        zlib_decompress(&idat, expected_len)
+        zlib_decompress(&idat, max_decompress)
+            .or_else(|_| inflate(&idat, max_decompress))
             .map_err(|e| PngError::Inflate(e.to_string()))?
     };
-    if raw.len() < expected_len {
-        return Err(PngError::Truncated);
-    }
 
-    // Un-filter rows (standard PNG only; CgBI rows are stored raw).
-    let mut unfiltered = vec![0u8; row_bytes * height as usize];
-    if is_cgbi {
-        unfiltered.copy_from_slice(&raw[..row_bytes * height as usize]);
-    } else {
+    // Real Xcode CgBI PNGs have a 1-byte filter prefix per row
+    // (filtered_len bytes); synthetic raw-row CgBI fixtures have
+    // raw_row_len bytes without filter bytes. Support both.
+    let mut unfiltered = vec![0u8; raw_row_len];
+    if raw.len() >= filtered_len {
         for y in 0..height as usize {
             let row_start = y * (row_bytes + 1);
             let filter = raw[row_start];
@@ -266,14 +264,18 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                 unfiltered[dst_start + x] = src[x].wrapping_add(predictor);
             }
         }
+    } else if is_cgbi && raw.len() >= raw_row_len {
+        unfiltered.copy_from_slice(&raw[..raw_row_len]);
+    } else {
+        return Err(PngError::Truncated);
     }
 
     // Expand to RGBA.
     let mut rgba = vec![0u8; pixel_count * 4];
     for i in 0..pixel_count {
         let dst = i * 4;
-        let pixel: [u8; 4] = if is_cgbi {
-            // CgBI: premultiplied BGRA (bit depth 8 always).
+        let pixel: [u8; 4] = if is_cgbi && bit_depth == 8 && color_type == 6 {
+            // CgBI 32-bit: premultiplied BGRA.
             let s = i * 4;
             let (pb, pg, pr, a) = (
                 unfiltered[s],
@@ -287,6 +289,10 @@ pub fn decode(data: &[u8]) -> Result<Image, PngError> {
                 unpremultiply(pb, a),
                 a,
             ]
+        } else if is_cgbi && bit_depth == 8 && color_type == 2 {
+            // CgBI 24-bit (opaque App Store icon): BGR -> RGBA.
+            let s = i * 3;
+            [unfiltered[s + 2], unfiltered[s + 1], unfiltered[s], 255]
         } else if bit_depth == 16 {
             let s = i * channels * 2;
             let hi = |ch: usize| unfiltered[s + ch * 2];

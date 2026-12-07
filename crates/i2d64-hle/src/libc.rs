@@ -15,19 +15,19 @@
 //! (signal delivery, `ptrace`-style calls) the function returns the
 //! same errno a sandboxed iOS app would get.
 
-use crate::{fail, fail_ptr, guest_read, guest_string, guest_write, guest_write_string, set_errno, state};
+use crate::{fail, fail_ptr, guest_read, guest_strdup, guest_string, guest_write, guest_write_string, set_errno, state};
 use i2d64_core::abi::{set_patch_error, HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::{GuestUSize, MutPtr};
 use i2d64_core::memory::{
     guest_aligned_alloc, guest_calloc, guest_free, guest_malloc, guest_realloc,
-    translate_errno, DARWIN_EACCES, DARWIN_EBADF, DARWIN_EINVAL, DARWIN_ENOENT, DARWIN_ENOSYS,
+    translate_errno, DARWIN_EACCES, DARWIN_EBADF, DARWIN_EINTR, DARWIN_EINVAL, DARWIN_ENOENT, DARWIN_ENOSYS,
 };
 use i2d64_log::{log_error, log_once, log_warn};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -73,7 +73,6 @@ pub const DEILSEQ: i32 = 92;
 const FILE_MAGIC: u64 = 0x494c_4531_3233_3435; // "ILE12345" (internal)
 const DIR_MAGIC: u64 = 0x4944_4952_3132_3334; // "IDIR1234" (internal)
 const GUEST_FILE_SIZE: usize = 256;
-const GUEST_DIR_SIZE: usize = 256;
 
 pub struct StdioFile {
     pub guest_fd: i32,
@@ -331,7 +330,6 @@ fn local_tz() -> (i64, String) {
     // SAFETY: tzset/localtime_r are standard libc calls; we pass
     // valid pointers and only read the results.
     unsafe {
-        libc::tzset();
         let mut tm: libc::tm = std::mem::zeroed();
         let t = libc::time(std::ptr::null_mut());
         if libc::localtime_r(&t, &mut tm).is_null() {
@@ -663,7 +661,7 @@ fn s_strncat(_env: &mut Environment, regs: &mut Regs) {
 fn s_strcmp(_env: &mut Environment, regs: &mut Regs) {
     let a = read_cstr_arg(regs, 0).unwrap_or_default();
     let b = read_cstr_arg(regs, 1).unwrap_or_default();
-    regs.set_ret_i32(c_str_cmp(&a, &b));
+    regs.set_ret_i32(c_str_cmp(a.as_bytes(), b.as_bytes()));
 }
 
 fn s_strncmp(_env: &mut Environment, regs: &mut Regs) {
@@ -1505,23 +1503,41 @@ fn s_bsearch(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+static PRNG_SEED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x5deece66d);
+
+fn next_prng_u31() -> i32 {
+    use std::sync::atomic::Ordering;
+    let mut cur = PRNG_SEED.load(Ordering::Relaxed);
+    loop {
+        let next = cur
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        match PRNG_SEED.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return ((next >> 33) & 0x7fff_ffff) as i32,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 fn s_rand(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: host rand() is a plain function.
-    let v = unsafe { libc::rand() };
-    regs.set_ret_i64(v as i64);
+    regs.set_ret_i64(next_prng_u31() as i64);
 }
 fn s_srand(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: host srand().
-    unsafe { libc::srand(regs.arg_u32(0)) };
+    let seed = (regs.arg_u32(0) as u64) | 1;
+    PRNG_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
 }
 fn s_random(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: host random().
-    let v = unsafe { libc::random() };
-    regs.set_ret_i64(v as i64);
+    regs.set_ret_i64(next_prng_u31() as i64);
 }
 fn s_srandom(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: host srandom().
-    unsafe { libc::srandom(regs.arg_u32(0)) };
+    let seed = (regs.arg_u32(0) as u64) | 1;
+    PRNG_SEED.store(seed, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn arc4_bytes(n: usize) -> Vec<u8> {
@@ -1529,14 +1545,8 @@ fn arc4_bytes(n: usize) -> Vec<u8> {
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = f.read_exact(&mut buf);
     } else {
-        // Fallback: host rand seeded from the clock.
-        let seed = now_unix().0 as u32 ^ std::process::id();
-        // SAFETY: host srand/rand.
-        unsafe {
-            libc::srand(seed);
-            for b in buf.iter_mut() {
-                *b = libc::rand() as u8;
-            }
+        for b in buf.iter_mut() {
+            *b = (next_prng_u31() & 0xff) as u8;
         }
     }
     buf
@@ -1584,16 +1594,14 @@ fn run_atexit_handlers(env: &mut Environment) {
     }
 }
 
-fn s_exit(env: &mut Environment, regs: &mut Regs) -> ! {
+fn s_exit(env: &mut Environment, regs: &mut Regs) {
     let code = regs.arg_i32(0);
     run_atexit_handlers(env);
-    // Flush stdio like real exit() does, then terminate: returning
-    // to guest code after exit() would be wrong.
     flush_all_stdio(env);
     env.exit_process(code);
 }
 
-fn s__exit(env: &mut Environment, regs: &mut Regs) -> ! {
+fn s__exit(env: &mut Environment, regs: &mut Regs) {
     let code = regs.arg_i32(0);
     env.exit_process(code);
 }
@@ -1718,9 +1726,12 @@ fn s_time(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_clock(_env: &mut Environment, regs: &mut Regs) {
-    // SAFETY: host clock().
-    let v = unsafe { libc::clock() };
-    regs.set_ret_i64(v as i64);
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed_us = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as i64;
+    regs.set_ret_i64(elapsed_us);
 }
 
 const CLOCKS_PER_SEC_DARWIN: i64 = 1_000_000;
@@ -1828,7 +1839,7 @@ fn s_localtime_r(env: &mut Environment, regs: &mut Regs) {
 fn s_localtime(env: &mut Environment, regs: &mut Regs) {
     // localtime(time_t*) — pointer argument, static result.
     let t_ptr = regs.arg_int(0);
-    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) } as i64 };
+    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) as i64 } };
     let offset = state(env).libc.tz_offset_secs;
     let tm = tm_from_unix(t, offset, -1);
     let buf = static_tm_buffer();
@@ -1851,7 +1862,7 @@ fn s_gmtime_r(env: &mut Environment, regs: &mut Regs) {
 }
 fn s_gmtime(env: &mut Environment, regs: &mut Regs) {
     let t_ptr = regs.arg_int(0);
-    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) } as i64 };
+    let t = if t_ptr == 0 { 0 } else { unsafe { crate::guest_read_u64(t_ptr) as i64 } };
     let tm = tm_from_unix(t, 0, 0);
     let buf = static_tm_buffer();
     write_tm(buf, &tm, static_zone_string());
@@ -2302,7 +2313,7 @@ fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32>
     while written < data.len() {
         match host_write_fd(host_fd, &data[written..]) {
             Ok(0) => {
-                result = Err(i2d64_core::memory::DARWIN_ENOSPC);
+                result = Err(DENOSPC);
                 break;
             }
             Ok(n) => written += n,
@@ -2916,7 +2927,9 @@ fn s_tmpfile(env: &mut Environment, regs: &mut Regs) {
         }
     };
     // SAFETY: mkstemp writes the generated name into its buffer.
-    let host_fd = unsafe { libc::mkstemp(cpath.as_mut_ptr()) };
+    let raw_cpath = cpath.into_raw();
+    let host_fd = unsafe { libc::mkstemp(raw_cpath) };
+    let cpath = unsafe { std::ffi::CString::from_raw(raw_cpath) };
     if host_fd < 0 {
         fail_ptr(env, regs, host_errno_darwin());
         return;
@@ -3664,13 +3677,13 @@ fn s_vsnprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(out.len() as i64);
 }
 
-fn write_all_guest_fd(env: &Environment, guest_fd: i32, bytes: &[u8]) -> Result<usize, i32> {
+fn write_all_guest_fd(env: &mut Environment, guest_fd: i32, bytes: &[u8]) -> Result<usize, i32> {
     let s = state(env);
     let host_fd = s.libc.host_fd(guest_fd).ok_or(DARWIN_EBADF)?;
     let mut written = 0usize;
     while written < bytes.len() {
         match host_write_fd(host_fd, &bytes[written..]) {
-            Ok(0) => return Err(i2d64_core::memory::DARWIN_ENOSPC),
+            Ok(0) => return Err(DENOSPC),
             Ok(n) => written += n,
             Err(e) => {
                 if e == i2d64_core::memory::DARWIN_EINTR {
@@ -4250,30 +4263,7 @@ const DO_DIRECTORY: i32 = 0x0010_0000;
 const DO_CLOEXEC: i32 = 0x0100_0000;
 const DO_EXEC: i32 = 0x4000_0000;
 
-/// Normalize `path` (absolute or relative to guest `cwd`) into an
-/// absolute guest path, clamping `..` at the root like the sandbox.
-fn normalize_guest_path(cwd: &str, path: &str) -> String {
-    let full = if path.starts_with('/') {
-        path.to_string()
-    } else {
-        format!("{cwd}/{path}")
-    };
-    let mut out: Vec<&str> = Vec::new();
-    for comp in full.split('/') {
-        match comp {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    if out.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", out.join("/"))
-    }
-}
+
 
 fn resolve_guest(env: &mut Environment, path: &str) -> PathBuf {
     let sandbox = env.sandbox_root.clone();
@@ -6487,6 +6477,7 @@ fn getopt_run(
             getopt_finish(env, regs, &st, '?' as i64);
             return;
         }
+        let spec_pos = spec_pos.unwrap_or(0);
         let needs_arg = spec[spec_pos + 1..].starts_with(':');
         if needs_arg {
             if st.optpos + 1 < bytes.len() {
@@ -7557,7 +7548,7 @@ fn s_realpath(env: &mut Environment, regs: &mut Regs) {
                 .or_else(|_| canon.strip_prefix(&sandbox))
                 .map(|rel| format!("/{}", rel.to_string_lossy()));
             match guest {
-                Some(guest) => {
+                Ok(guest) => {
                     let dst = if buf != 0 {
                         buf
                     } else {
@@ -7573,7 +7564,7 @@ fn s_realpath(env: &mut Environment, regs: &mut Regs) {
                     unsafe { guest_write_string(dst, &guest) };
                     regs.set_ret_int(dst);
                 }
-                None => fail_ptr(env, regs, DARWIN_EACCES),
+                Err(_) => fail_ptr(env, regs, DARWIN_EACCES),
             }
         }
         Err(e) => fail_ptr(env, regs, translate_errno(e.raw_os_error().unwrap_or(5))),

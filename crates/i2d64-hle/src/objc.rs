@@ -1,0 +1,1299 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+//! Objective-C runtime (`libobjc.A.dylib`) high-level emulation.
+//!
+//! Responsibilities:
+//! - Interning selectors (`SEL`) as real guest C strings so guest code
+//!   that dereferences a `SEL` as `const char *` works natively.
+//! - Managing both host-defined HLE classes (`NSObject`, `NSString`,
+//!   `UIApplication`, `UIWindow`, `CAMetalLayer`, `MTLDevice`, ...)
+//!   and guest-defined classes parsed from Mach-O `__objc_classlist`,
+//!   `__objc_classrefs`, `__objc_superrefs`, and `__objc_selrefs`.
+//! -Allocating Objective-C instances in guest memory with an `isa`
+//!   header at offset `0` so guest ivar accesses (`*(obj + ivar_off)`)
+//!   and `object_getClass` work directly.
+//! - Dispatching `objc_msgSend`, `objc_msgSendSuper`, and
+//!   `objc_msgSendSuper2` across host HLE methods and guest IMPs.
+
+use crate::{guest_read_u32, guest_read_u64, guest_strdup, guest_string, guest_write_u64};
+use i2d64_core::abi::{self, HostFn, Regs};
+use i2d64_core::env::Environment;
+use i2d64_core::mem::GuestUSize;
+use i2d64_core::memory::guest_malloc;
+use i2d64_log::{log_dbg, log_info};
+use std::collections::HashMap;
+
+/// Host method implementation signature: receives `(env, regs, self_ptr, sel_name)`.
+pub type HostMethod = fn(&mut Environment, &mut Regs, GuestUSize, &str);
+
+#[derive(Clone, Copy)]
+pub enum MethodImp {
+    Host(HostMethod),
+    Guest(GuestUSize),
+}
+
+#[derive(Default)]
+pub struct ClassInfo {
+    pub name: String,
+    pub class_ptr: GuestUSize,
+    pub metaclass_ptr: GuestUSize,
+    pub superclass: Option<String>,
+    pub instance_size: usize,
+    pub instance_methods: HashMap<String, MethodImp>,
+    pub class_methods: HashMap<String, MethodImp>,
+}
+
+pub struct ObjCHeapObject {
+    pub class_name: String,
+    pub ref_count: u32,
+    pub props: HashMap<String, u64>,
+    pub str_val: Option<String>,
+    pub bytes_val: Vec<u8>,
+    pub array_val: Vec<GuestUSize>,
+    pub dict_val: HashMap<String, GuestUSize>,
+    pub associated: HashMap<GuestUSize, GuestUSize>,
+}
+
+impl ObjCHeapObject {
+    pub fn new(class_name: &str) -> Self {
+        Self {
+            class_name: class_name.to_string(),
+            ref_count: 1,
+            props: HashMap::new(),
+            str_val: None,
+            bytes_val: Vec::new(),
+            array_val: Vec::new(),
+            dict_val: HashMap::new(),
+            associated: HashMap::new(),
+        }
+    }
+}
+
+pub struct ObjCState {
+    /// Selector name -> guest C-string address (`SEL`).
+    pub sel_to_addr: HashMap<String, GuestUSize>,
+    /// Guest `SEL` address -> selector name.
+    pub addr_to_sel: HashMap<GuestUSize, String>,
+    /// Class name -> ClassInfo.
+    pub classes: HashMap<String, ClassInfo>,
+    /// Guest class/metaclass pointer ->(class_name, is_metaclass).
+    pub ptr_to_class: HashMap<GuestUSize, (String, bool)>,
+    /// Live Objective-C instances keyed by guest pointer.
+    pub objects: HashMap<GuestUSize, ObjCHeapObject>,
+    /// CFConstantString addresses initialized in guest images.
+    pub cf_constant_strings: HashMap<GuestUSize, String>,
+}
+
+impl ObjCState {
+    pub fn new() -> Self {
+        Self {
+            sel_to_addr: HashMap::new(),
+            addr_to_sel: HashMap::new(),
+            classes: HashMap::new(),
+            ptr_to_class: HashMap::new(),
+            objects: HashMap::new(),
+            cf_constant_strings: HashMap::new(),
+        }
+    }
+
+    /// Intern a selector name and return its guest `SEL` pointer.
+    pub fn intern_sel(&mut self, name: &str) -> GuestUSize {
+        if let Some(&addr) = self.sel_to_addr.get(name) {
+            return addr;
+        }
+        let addr = guest_strdup(name);
+        self.sel_to_addr.insert(name.to_string(), addr);
+        self.addr_to_sel.insert(addr, name.to_string());
+        addr
+    }
+
+    /// Resolve a `SEL` pointer to its selector string. If the guest
+    /// passed an un-interned C string pointer directly, read and intern it.
+    pub fn sel_name(&mut self, sel: GuestUSize) -> String {
+        if sel == 0 {
+            return String::new();
+        }
+        if let Some(s) = self.addr_to_sel.get(&sel) {
+            return s.clone();
+        }
+        let s = unsafe { guest_string(sel) }.unwrap_or_default();
+        if !s.is_empty() {
+            self.sel_to_addr.entry(s.clone()).or_insert(sel);
+            self.addr_to_sel.insert(sel, s.clone());
+        }
+        s
+    }
+
+    /// Ensure a class exists (allocating 64-byte class + metaclass records
+    /// in guest memory if needed) and return its guest `Class` pointer.
+    pub fn ensure_class(&mut self, name: &str, superclass: Option<&str>) -> GuestUSize {
+        if let Some(info) = self.classes.get(name) {
+            return info.class_ptr;
+        }
+        let class_mem = guest_malloc(128).to_bits();
+        let meta_mem = guest_malloc(128).to_bits();
+        unsafe {
+            crate::guest_zero(class_mem, 128);
+            crate::guest_zero(meta_mem, 128);
+            // isa of class points to metaclass.
+            guest_write_u64(class_mem, meta_mem);
+            guest_write_u64(meta_mem, meta_mem);
+        }
+        let info = ClassInfo {
+            name: name.to_string(),
+            class_ptr: class_mem,
+            metaclass_ptr: meta_mem,
+            superclass: superclass.map(|s| s.to_string()),
+            instance_size: 128,
+            instance_methods: HashMap::new(),
+            class_methods: HashMap::new(),
+        };
+        self.ptr_to_class
+            .insert(class_mem, (name.to_string(), false));
+        self.ptr_to_class.insert(meta_mem, (name.to_string(), true));
+        self.classes.insert(name.to_string(), info);
+        class_mem
+    }
+
+    pub fn add_instance_method(&mut self, class_name: &str, sel: &str, imp: MethodImp) {
+        self.ensure_class(class_name, Some("NSObject"));
+        let _ = self.intern_sel(sel);
+        if let Some(cls) = self.classes.get_mut(class_name) {
+            cls.instance_methods.insert(sel.to_string(), imp);
+        }
+    }
+
+    pub fn add_class_method(&mut self, class_name: &str, sel: &str, imp: MethodImp) {
+        self.ensure_class(class_name, Some("NSObject"));
+        let _ = self.intern_sel(sel);
+        if let Some(cls) = self.classes.get_mut(class_name) {
+            cls.class_methods.insert(sel.to_string(), imp);
+        }
+    }
+
+    /// Allocate a new Objective-C object of `class_name` in guest memory.
+    pub fn alloc_object(&mut self, class_name: &str) -> GuestUSize {
+        let class_ptr = self.ensure_class(class_name, Some("NSObject"));
+        let size = self
+            .classes
+            .get(class_name)
+            .map(|c| c.instance_size.max(128))
+            .unwrap_or(128);
+        let obj = guest_malloc(size as GuestUSize).to_bits();
+        if obj == 0 {
+            return 0;
+        }
+        unsafe {
+            crate::guest_zero(obj, size);
+            guest_write_u64(obj, class_ptr);
+        }
+        self.objects.insert(obj, ObjCHeapObject::new(class_name));
+        obj
+    }
+
+    /// Allocate an `NSString` in guest memory holding `text`.
+    pub fn alloc_nsstring(&mut self, text: &str) -> GuestUSize {
+        let obj = self.alloc_object("NSString");
+        if let Some(entry) = self.objects.get_mut(&obj) {
+            entry.str_val = Some(text.to_string());
+        }
+        obj
+    }
+
+    /// Read the Rust `String` value of an `NSString` or `CFConstantString`.
+    pub fn read_nsstring(&self, ptr: GuestUSize) -> Option<String> {
+        if ptr == 0 {
+            return None;
+        }
+        if let Some(obj) = self.objects.get(&ptr) {
+            if let Some(s) = &obj.str_val {
+                return Some(s.clone());
+            }
+        }
+        if let Some(s) = self.cf_constant_strings.get(&ptr) {
+            return Some(s.clone());
+        }
+        // Check if `ptr` is an inline Darwin CFConstantString struct:
+        // { isa: u64, flags: u32, _pad: u32, cstr_ptr: u64, length: u64 }
+        unsafe {
+            let cstr_ptr = guest_read_u64(ptr + 16);
+            let len = guest_read_u64(ptr + 24) as usize;
+            if cstr_ptr > 0x10000 && len < 65536 {
+                if let Some(s) = guest_string(cstr_ptr) {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve a method along the class hierarchy.
+    pub fn lookup_method(
+        &self,
+        start_class: &str,
+        sel: &str,
+        is_class_method: bool,
+    ) -> Option<MethodImp> {
+        let mut cur = Some(start_class.to_string());
+        let mut depth = 0;
+        while let Some(name) = cur {
+            if depth > 32 {
+                break;
+            }
+            depth += 1;
+            if let Some(cls) = self.classes.get(&name) {
+                let table = if is_class_method {
+                    &cls.class_methods
+                } else {
+                    &cls.instance_methods
+                };
+                if let Some(&imp) = table.get(sel) {
+                    return Some(imp);
+                }
+                cur = cls.superclass.clone();
+            } else {
+                break;
+            }
+        }
+        // Fallback to NSObject methods if not yet tried.
+        if start_class != "NSObject" {
+            if let Some(ns) = self.classes.get("NSObject") {
+                let table = if is_class_method {
+                    &ns.class_methods
+                } else {
+                    &ns.instance_methods
+                };
+                if let Some(&imp) = table.get(sel) {
+                    return Some(imp);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Callback invoked by `i2d64_core::loader` whenever a Mach-O image finishes
+/// mapping & fixups: binds `__objc_selrefs`, registers `__objc_classlist`,
+/// and populates `__objc_classrefs` / `__objc_superrefs`.
+pub fn on_image_loaded(env: &mut Environment, image_index: usize) {
+    let (slide, macho_clone) = {
+        let Some(img) = env.images.get(image_index) else {
+            return;
+        };
+        (img.slide, img.macho.clone())
+    };
+
+    // 1. Bind __objc_selrefs: each 8-byte slot points to a selector C string;
+    //    replace the slot with the canonical interned SEL address.
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
+        if let Some(sec) = macho_clone.section(seg_name, "__objc_selrefs") {
+            let base = sec.addr.wrapping_add(slide as u64);
+            let count = (sec.size / 8) as usize;
+            for i in 0..count {
+                let slot = base + (i as GuestUSize) * 8;
+                let raw_ptr = unsafe { guest_read_u64(slot) };
+                if raw_ptr != 0 {
+                    if let Some(sel_str) = unsafe { guest_string(raw_ptr) } {
+                        let interned = crate::state(env).objc.intern_sel(&sel_str);
+                        unsafe { guest_write_u64(slot, interned) };
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Parse __objc_classlist: register guest classes and their method lists.
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
+        if let Some(sec) = macho_clone.section(seg_name, "__objc_classlist") {
+            let base = sec.addr.wrapping_add(slide as u64);
+            let count = (sec.size / 8) as usize;
+            for i in 0..count {
+                let slot = base + (i as GuestUSize) * 8;
+                let cls_ptr = unsafe { guest_read_u64(slot) };
+                if cls_ptr != 0 {
+                    register_guest_objc_class(env, cls_ptr, slide);
+                }
+            }
+        }
+    }
+
+    // 3. Populate __objc_classrefs for any external HLE classes that remained 0.
+    for seg_name in ["__DATA", "__DATA_CONST", "__AUTH"] {
+        if let Some(sec) = macho_clone.section(seg_name, "__objc_classrefs") {
+            let base = sec.addr.wrapping_add(slide as u64);
+            let count = (sec.size / 8) as usize;
+            for i in 0..count {
+                let slot = base + (i as GuestUSize) * 8;
+                let val = unsafe { guest_read_u64(slot) };
+                if val != 0 && !crate::state(env).objc.ptr_to_class.contains_key(&val) {
+                    register_guest_objc_class(env, val, slide);
+                }
+            }
+        }
+    }
+}
+
+/// Parse an Objective-C 2.0 `objc_class` + `class_ro_t` structure in guest memory.
+fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, _slide: i64) {
+    if cls_ptr < 0x10000 {
+        return;
+    }
+    // objc_class layout (64-bit):
+    // +0:  isa (metaclass ptr)
+    // +8:  superclass ptr
+    // +16: cache (2 words)
+    // +32: bits (mask off FAST_DATA_MASK 0x00007ffffffffff8 to get class_ro_t*)
+    let (meta_ptr, super_ptr, bits) = unsafe {
+        (
+            guest_read_u64(cls_ptr),
+            guest_read_u64(cls_ptr + 8),
+            guest_read_u64(cls_ptr + 32),
+        )
+    };
+    let ro_ptr = bits & 0x0000_7fff_ffff_fff8;
+    if ro_ptr < 0x10000 {
+        return;
+    }
+    // class_ro_t layout (64-bit):
+    // +0:  flags (u32)
+    // +4:  instanceStart (u32)
+    // +8:  instanceSize (u32)
+    // +12: reserved (u32)
+    // +16: ivarLayout (u64)
+    // +24: name (const char*)
+    // +32: baseMethodList (method_list_t*)
+    let (instance_size, name_ptr, method_list_ptr) = unsafe {
+        (
+            guest_read_u32(ro_ptr + 8) as usize,
+            guest_read_u64(ro_ptr + 24),
+            guest_read_u64(ro_ptr + 32),
+        )
+    };
+    let Some(class_name) = (unsafe { guest_string(name_ptr) }) else {
+        return;
+    };
+    if class_name.is_empty() {
+        return;
+    }
+
+    let super_name = if super_ptr != 0 {
+        crate::state(env)
+            .objc
+            .ptr_to_class
+            .get(&super_ptr)
+            .map(|(n, _)| n.clone())
+            .or_else(|| Some("NSObject".to_string()))
+    } else {
+        Some("NSObject".to_string())
+    };
+
+    {
+        let objc = &mut crate::state(env).objc;
+        objc.ptr_to_class
+            .insert(cls_ptr, (class_name.clone(), false));
+        if meta_ptr != 0 {
+            objc.ptr_to_class
+                .insert(meta_ptr, (class_name.clone(), true));
+        }
+        let entry = objc.classes.entry(class_name.clone()).or_insert_with(|| ClassInfo {
+            name: class_name.clone(),
+            class_ptr: cls_ptr,
+            metaclass_ptr: meta_ptr,
+            superclass: super_name.clone(),
+            instance_size: instance_size.max(128),
+            instance_methods: HashMap::new(),
+            class_methods: HashMap::new(),
+        });
+        entry.class_ptr = cls_ptr;
+        if meta_ptr != 0 {
+            entry.metaclass_ptr = meta_ptr;
+        }
+        entry.instance_size = instance_size.max(128);
+    }
+
+    // Parse instance method_list_t at `method_list_ptr`.
+    parse_guest_method_list(env, &class_name, method_list_ptr, false);
+
+    // Also parse class methods from metaclass's class_ro_t if present.
+    if meta_ptr >= 0x10000 {
+        let meta_bits = unsafe { guest_read_u64(meta_ptr + 32) };
+        let meta_ro = meta_bits & 0x0000_7fff_ffff_fff8;
+        if meta_ro >= 0x10000 {
+            let meta_methods = unsafe { guest_read_u64(meta_ro + 32) };
+            parse_guest_method_list(env, &class_name, meta_methods, true);
+        }
+    }
+
+    log_info!(
+        "registered guest ObjC class {} ({:#x}, size={})",
+        class_name,
+        cls_ptr,
+        instance_size
+    );
+}
+
+fn parse_guest_method_list(
+    env: &mut Environment,
+    class_name: &str,
+    list_ptr: GuestUSize,
+    is_class_methods: bool,
+) {
+    if list_ptr < 0x10000 {
+        return;
+    }
+    // entsize_and_flags: u32, count: u32
+    let (entsize_and_flags, count) =
+        unsafe { (guest_read_u32(list_ptr), guest_read_u32(list_ptr + 4)) };
+    if count == 0 || count > 8192 {
+        return;
+    }
+    let is_relative = (entsize_and_flags & 0x8000_0000) != 0;
+    let entsize = (entsize_and_flags & 0x0000_fffc).max(if is_relative { 12 } else { 24 }) as GuestUSize;
+    for i in 0..count as GuestUSize {
+        let entry = list_ptr + 8 + i * entsize;
+        let (sel_str, imp_addr) = if is_relative {
+            // Relative method list (dyld3 / modern Xcode):
+            // i32 name_offset (points to char* or SEL*), i32 types_offset, i32 imp_offset
+            let name_off = unsafe { guest_read_u32(entry) as i32 as i64 };
+            let imp_off = unsafe { guest_read_u32(entry + 8) as i32 as i64 };
+            let name_target = (entry as i64 + name_off) as GuestUSize;
+            let imp_target = (entry as i64 + 8 + imp_off) as GuestUSize;
+            // name_target may be a direct C string or a pointer to a SEL ref.
+            let maybe_ptr = unsafe { guest_read_u64(name_target) };
+            let s = if let Some(s) = crate::state(env).objc.addr_to_sel.get(&maybe_ptr).cloned() {
+                Some(s)
+            } else if maybe_ptr > 0x10000 && maybe_ptr < 0x8000_0000_0000 {
+                unsafe { guest_string(maybe_ptr) }.or_else(|| unsafe { guest_string(name_target) })
+            } else {
+                unsafe { guest_string(name_target) }
+            };
+            (s, imp_target)
+        } else {
+            // Classic 24-byte method_t: { SEL name, const char *types, IMP imp }
+            let name_ptr = unsafe { guest_read_u64(entry) };
+            let imp_ptr = unsafe { guest_read_u64(entry + 16) };
+            let s = unsafe { guest_string(name_ptr) };
+            (s, imp_ptr)
+        };
+        if let Some(sel) = sel_str {
+            if !sel.is_empty() && imp_addr >= 0x10000 {
+                let objc = &mut crate::state(env).objc;
+                if is_class_methods {
+                    objc.add_class_method(class_name, &sel, MethodImp::Guest(imp_addr));
+                } else {
+                    objc.add_instance_method(class_name, &sel, MethodImp::Guest(imp_addr));
+                }
+            }
+        }
+    }
+}
+
+/// Invoke an Objective-C message from Rust host code (`[receiver sel]` with up to 2 args).
+pub fn msg_send_0(env: &mut Environment, receiver: GuestUSize, sel_name: &str) -> u64 {
+    let mut regs = Regs::new();
+    regs.x[0] = receiver;
+    regs.x[1] = crate::state(env).objc.intern_sel(sel_name);
+    s_objc_msgSend(env, &mut regs);
+    regs.x[0]
+}
+
+pub fn msg_send_1(
+    env: &mut Environment,
+    receiver: GuestUSize,
+    sel_name: &str,
+    arg0: u64,
+) -> u64 {
+    let mut regs = Regs::new();
+    regs.x[0] = receiver;
+    regs.x[1] = crate::state(env).objc.intern_sel(sel_name);
+    regs.x[2] = arg0;
+    s_objc_msgSend(env, &mut regs);
+    regs.x[0]
+}
+
+pub fn msg_send_2(
+    env: &mut Environment,
+    receiver: GuestUSize,
+    sel_name: &str,
+    arg0: u64,
+    arg1: u64,
+) -> u64 {
+    let mut regs = Regs::new();
+    regs.x[0] = receiver;
+    regs.x[1] = crate::state(env).objc.intern_sel(sel_name);
+    regs.x[2] = arg0;
+    regs.x[3] = arg1;
+    s_objc_msgSend(env, &mut regs);
+    regs.x[0]
+}
+
+// ---------------------------------------------------------------------------
+// Core libobjc C entry points
+// ---------------------------------------------------------------------------
+
+pub fn s_sel_registerName(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let name = unsafe { guest_string(ptr) }.unwrap_or_default();
+    let sel = crate::state(env).objc.intern_sel(&name);
+    regs.set_ret_int(sel);
+}
+
+pub fn s_sel_getName(env: &mut Environment, regs: &mut Regs) {
+    let sel = regs.arg_int(0);
+    let name = crate::state(env).objc.sel_name(sel);
+    let addr = crate::state(env).objc.intern_sel(&name);
+    regs.set_ret_int(addr);
+}
+
+pub fn s_sel_isEqual(env: &mut Environment, regs: &mut Regs) {
+    let a = regs.arg_int(0);
+    let b = regs.arg_int(1);
+    if a == b {
+        regs.set_ret_int(1);
+        return;
+    }
+    let na = crate::state(env).objc.sel_name(a);
+    let nb = crate::state(env).objc.sel_name(b);
+    regs.set_ret_int((!na.is_empty() && na == nb) as u64);
+}
+
+pub fn s_objc_getClass(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let name = unsafe { guest_string(ptr) }.unwrap_or_default();
+    if name.is_empty() {
+        regs.set_ret_int(0);
+        return;
+    }
+    let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
+    regs.set_ret_int(cls);
+}
+
+pub fn s_objc_getMetaClass(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    let name = unsafe { guest_string(ptr) }.unwrap_or_default();
+    let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
+    let meta = crate::state(env)
+        .objc
+        .classes
+        .get(&name)
+        .map(|c| c.metaclass_ptr)
+        .unwrap_or(cls);
+    regs.set_ret_int(meta);
+}
+
+pub fn s_objc_allocateClassPair(env: &mut Environment, regs: &mut Regs) {
+    let super_ptr = regs.arg_int(0);
+    let name_ptr = regs.arg_int(1);
+    let name = unsafe { guest_string(name_ptr) }.unwrap_or_else(|| "AnonClass".to_string());
+    let super_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&super_ptr)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let cls = crate::state(env).objc.ensure_class(&name, Some(&super_name));
+    regs.set_ret_int(cls);
+}
+
+pub fn s_objc_registerClassPair(_env: &mut Environment, _regs: &mut Regs) {}
+
+pub fn s_class_addMethod(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let sel_ptr = regs.arg_int(1);
+    let imp_ptr = regs.arg_int(2);
+    let sel = crate::state(env).objc.sel_name(sel_ptr);
+    if let Some((class_name, is_meta)) =
+        crate::state(env).objc.ptr_to_class.get(&cls_ptr).cloned()
+    {
+        if is_meta {
+            crate::state(env)
+                .objc
+                .add_class_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+        } else {
+            crate::state(env)
+                .objc
+                .add_instance_method(&class_name, &sel, MethodImp::Guest(imp_ptr));
+        }
+    }
+    regs.set_ret_int(1);
+}
+
+pub fn s_class_getName(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let cstr = crate::state(env).objc.intern_sel(&name);
+    regs.set_ret_int(cstr);
+}
+
+pub fn s_class_getSuperclass(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let super_name = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&cls_ptr)
+            .and_then(|(n, _)| objc.classes.get(n))
+            .and_then(|c| c.superclass.clone())
+    };
+    if let Some(sn) = super_name {
+        let sptr = crate::state(env).objc.ensure_class(&sn, None);
+        regs.set_ret_int(sptr);
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+pub fn s_class_getInstanceSize(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let size = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&cls_ptr)
+            .and_then(|(n, _)| objc.classes.get(n))
+            .map(|c| c.instance_size)
+            .unwrap_or(128)
+    };
+    regs.set_ret_int(size as u64);
+}
+
+pub fn s_class_respondsToSelector(_env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    regs.set_ret_int((cls_ptr != 0) as u64);
+}
+
+pub fn s_class_createInstance(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let class_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let obj = crate::state(env).objc.alloc_object(&class_name);
+    regs.set_ret_int(obj);
+}
+
+pub fn s_object_getClass(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if obj == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    if let Some((name, is_meta)) = crate::state(env).objc.ptr_to_class.get(&obj).cloned() {
+        if !is_meta {
+            let meta = crate::state(env)
+                .objc
+                .classes
+                .get(&name)
+                .map(|c| c.metaclass_ptr)
+                .unwrap_or(obj);
+            regs.set_ret_int(meta);
+            return;
+        }
+    }
+    if let Some(heap_obj) = crate::state(env).objc.objects.get(&obj) {
+        let name = heap_obj.class_name.clone();
+        let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
+        regs.set_ret_int(cls);
+        return;
+    }
+    let isa = unsafe { guest_read_u64(obj) };
+    regs.set_ret_int(isa);
+}
+
+pub fn s_object_getClassName(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    let name = if let Some(h) = crate::state(env).objc.objects.get(&obj) {
+        h.class_name.clone()
+    } else if let Some((n, _)) = crate::state(env).objc.ptr_to_class.get(&obj) {
+        n.clone()
+    } else {
+        "NSObject".to_string()
+    };
+    let cstr = crate::state(env).objc.intern_sel(&name);
+    regs.set_ret_int(cstr);
+}
+
+pub fn s_objc_alloc(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    if cls_ptr == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let class_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let obj = crate::state(env).objc.alloc_object(&class_name);
+    regs.set_ret_int(obj);
+}
+
+pub fn s_objc_alloc_init(env: &mut Environment, regs: &mut Regs) {
+    s_objc_alloc(env, regs);
+    let obj = regs.x[0];
+    if obj != 0 {
+        let initialized = msg_send_0(env, obj, "init");
+        regs.set_ret_int(if initialized != 0 { initialized } else { obj });
+    }
+}
+
+pub fn s_objc_opt_new(env: &mut Environment, regs: &mut Regs) {
+    s_objc_alloc_init(env, regs);
+}
+
+pub fn s_objc_opt_self(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    regs.set_ret_int(obj);
+}
+
+pub fn s_objc_opt_class(env: &mut Environment, regs: &mut Regs) {
+    s_object_getClass(env, regs);
+}
+
+pub fn s_objc_opt_isKindOfClass(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    regs.set_ret_int((obj != 0) as u64);
+}
+
+pub fn s_objc_opt_respondsToSelector(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    let sel = regs.arg_int(1);
+    if obj == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    regs.x[2] = sel;
+    hm_nsobject_responds_to_selector(env, regs, obj, "respondsToSelector:");
+}
+
+pub fn s_objc_retain(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if let Some(entry) = crate::state(env).objc.objects.get_mut(&obj) {
+        entry.ref_count = entry.ref_count.saturating_add(1);
+    }
+    regs.set_ret_int(obj);
+}
+
+pub fn s_objc_release(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if let Some(entry) = crate::state(env).objc.objects.get_mut(&obj) {
+        entry.ref_count = entry.ref_count.saturating_sub(1);
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_autorelease(_env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    regs.set_ret_int(obj);
+}
+
+pub fn s_objc_storeStrong(_env: &mut Environment, regs: &mut Regs) {
+    let slot = regs.arg_int(0);
+    let val = regs.arg_int(1);
+    if slot != 0 {
+        unsafe { guest_write_u64(slot, val) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_storeWeak(_env: &mut Environment, regs: &mut Regs) {
+    let slot = regs.arg_int(0);
+    let val = regs.arg_int(1);
+    if slot != 0 {
+        unsafe { guest_write_u64(slot, val) };
+    }
+    regs.set_ret_int(val);
+}
+
+pub fn s_objc_loadWeakRetained(_env: &mut Environment, regs: &mut Regs) {
+    let slot = regs.arg_int(0);
+    let val = if slot != 0 {
+        unsafe { guest_read_u64(slot) }
+    } else {
+        0
+    };
+    regs.set_ret_int(val);
+}
+
+pub fn s_objc_destroyWeak(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_copyWeak(_env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let src = regs.arg_int(1);
+    if dst != 0 && src != 0 {
+        let val = unsafe { guest_read_u64(src) };
+        unsafe { guest_write_u64(dst, val) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_moveWeak(env: &mut Environment, regs: &mut Regs) {
+    s_objc_copyWeak(env, regs);
+}
+
+pub fn s_objc_autoreleasePoolPush(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0xdead_beef);
+}
+
+pub fn s_objc_autoreleasePoolPop(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_sync_enter(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_sync_exit(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_setAssociatedObject(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    let key = regs.arg_int(1);
+    let val = regs.arg_int(2);
+    if let Some(entry) = crate::state(env).objc.objects.get_mut(&obj) {
+        entry.associated.insert(key, val);
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_getAssociatedObject(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    let key = regs.arg_int(1);
+    let val = crate::state(env)
+        .objc
+        .objects
+        .get(&obj)
+        .and_then(|e| e.associated.get(&key).copied())
+        .unwrap_or(0);
+    regs.set_ret_int(val);
+}
+
+pub fn s_objc_removeAssociatedObjects(env: &mut Environment, regs: &mut Regs) {
+    let obj = regs.arg_int(0);
+    if let Some(entry) = crate::state(env).objc.objects.get_mut(&obj) {
+        entry.associated.clear();
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_objc_enumerationMutation(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_ivar_getOffset(_env: &mut Environment, regs: &mut Regs) {
+    let ivar = regs.arg_int(0);
+    if ivar == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    // ivar_t first field is `int32_t *offset`
+    let off_ptr = unsafe { guest_read_u64(ivar) };
+    let off = if off_ptr >= 0x10000 {
+        unsafe { guest_read_u32(off_ptr) as u64 }
+    } else {
+        32
+    };
+    regs.set_ret_int(off);
+}
+
+pub fn s_NSStringFromClass(env: &mut Environment, regs: &mut Regs) {
+    let cls_ptr = regs.arg_int(0);
+    let name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let ns = crate::state(env).objc.alloc_nsstring(&name);
+    regs.set_ret_int(ns);
+}
+
+pub fn s_NSClassFromString(env: &mut Environment, regs: &mut Regs) {
+    let ns_ptr = regs.arg_int(0);
+    let name = crate::state(env)
+        .objc
+        .read_nsstring(ns_ptr)
+        .unwrap_or_else(|| "NSObject".to_string());
+    let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
+    regs.set_ret_int(cls);
+}
+
+pub fn s_NSStringFromSelector(env: &mut Environment, regs: &mut Regs) {
+    let sel = regs.arg_int(0);
+    let name = crate::state(env).objc.sel_name(sel);
+    let ns = crate::state(env).objc.alloc_nsstring(&name);
+    regs.set_ret_int(ns);
+}
+
+pub fn s_NSSelectorFromString(env: &mut Environment, regs: &mut Regs) {
+    let ns_ptr = regs.arg_int(0);
+    let name = crate::state(env)
+        .objc
+        .read_nsstring(ns_ptr)
+        .unwrap_or_default();
+    let sel = crate::state(env).objc.intern_sel(&name);
+    regs.set_ret_int(sel);
+}
+
+/// `objc_msgSend(id self, SEL _cmd, ...)`
+pub fn s_objc_msgSend(env: &mut Environment, regs: &mut Regs) {
+    let receiver = regs.x[0];
+    let sel_ptr = regs.x[1];
+    if receiver == 0 {
+        regs.x[0] = 0;
+        regs.x[1] = 0;
+        regs.x[2] = 0;
+        regs.x[3] = 0;
+        regs.v[0] = [0, 0];
+        regs.v[1] = [0, 0];
+        regs.v[2] = [0, 0];
+        regs.v[3] = [0, 0];
+        return;
+    }
+
+    let sel_name = crate::state(env).objc.sel_name(sel_ptr);
+    let (class_name, is_class_method) = resolve_receiver_class(env, receiver);
+
+    log_dbg!(
+        "objc_msgSend: {}[{} {}] (self={:#x})",
+        if is_class_method { "+" } else { "-" },
+        class_name,
+        sel_name,
+        receiver
+    );
+
+    dispatch_method(env, regs, receiver, &class_name, &sel_name, is_class_method);
+}
+
+/// `objc_msgSendSuper(objc_super *super, SEL _cmd, ...)`
+pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
+    let super_struct = regs.x[0];
+    let sel_ptr = regs.x[1];
+    if super_struct == 0 {
+        regs.x[0] = 0;
+        return;
+    }
+    let receiver = unsafe { guest_read_u64(super_struct) };
+    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) };
+    regs.x[0] = receiver;
+    let sel_name = crate::state(env).objc.sel_name(sel_ptr);
+    let (super_name, is_meta) = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .cloned()
+        .unwrap_or_else(|| ("NSObject".to_string(), false));
+    dispatch_method(env, regs, receiver, &super_name, &sel_name, is_meta);
+}
+
+/// `objc_msgSendSuper2(objc_super *super, SEL _cmd, ...)` — `super->super_class`
+/// is the *current* class; dispatch starts at its superclass.
+pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
+    let super_struct = regs.x[0];
+    let sel_ptr = regs.x[1];
+    if super_struct == 0 {
+        regs.x[0] = 0;
+        return;
+    }
+    let receiver = unsafe { guest_read_u64(super_struct) };
+    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) };
+    regs.x[0] = receiver;
+    let sel_name = crate::state(env).objc.sel_name(sel_ptr);
+    let (cur_name, is_meta) = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .cloned()
+        .unwrap_or_else(|| ("NSObject".to_string(), false));
+    let parent_name = crate::state(env)
+        .objc
+        .classes
+        .get(&cur_name)
+        .and_then(|c| c.superclass.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    dispatch_method(env, regs, receiver, &parent_name, &sel_name, is_meta);
+}
+
+fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (String, bool) {
+    let objc = &mut crate::state(env).objc;
+    if let Some((name, is_meta)) = objc.ptr_to_class.get(&receiver) {
+        return (name.clone(), !*is_meta || true);
+    }
+    if let Some(obj) = objc.objects.get(&receiver) {
+        return (obj.class_name.clone(), false);
+    }
+    if objc.cf_constant_strings.contains_key(&receiver) {
+        return ("NSString".to_string(), false);
+    }
+    // Inspect isa pointer at offset 0 of the guest object.
+    if receiver >= 0x10000 {
+        let isa = unsafe { guest_read_u64(receiver) & 0x0000_7fff_ffff_fff8 };
+        if let Some((name, is_meta)) = objc.ptr_to_class.get(&isa) {
+            return (name.clone(), *is_meta);
+        }
+    }
+    ("NSObject".to_string(), false)
+}
+
+fn dispatch_method(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    class_name: &str,
+    sel_name: &str,
+    is_class_method: bool,
+) {
+    let imp = crate::state(env)
+        .objc
+        .lookup_method(class_name, sel_name, is_class_method);
+    match imp {
+        Some(MethodImp::Host(func)) => {
+            func(env, regs, receiver, sel_name);
+        }
+        Some(MethodImp::Guest(addr)) => {
+            let stack_top = env.threads.current_stack_top();
+            let _ = abi::call_guest_function(env, addr, regs, &[], stack_top);
+        }
+        None => {
+            // Dynamic KVC / property accessor fallback for unknown selectors:
+            // `setFoo:` stores `x[2]` under property `foo`; `foo` reads it back.
+            if let Some(rest) = sel_name.strip_prefix("set") {
+                if let Some(prop) = rest.strip_suffix(':') {
+                    if !prop.is_empty() && !prop.contains(':') {
+                        let key = format!(
+                            "{}{}",
+                            prop[..1].to_ascii_lowercase(),
+                            &prop[1..]
+                        );
+                        let val = regs.x[2];
+                        if let Some(obj) = crate::state(env).objc.objects.get_mut(&receiver) {
+                            obj.props.insert(key, val);
+                        }
+                        regs.x[0] = 0;
+                        return;
+                    }
+                }
+            }
+            if !sel_name.contains(':') {
+                if let Some(val) = crate::state(env)
+                    .objc
+                    .objects
+                    .get(&receiver)
+                    .and_then(|o| o.props.get(sel_name).copied())
+                {
+                    regs.x[0] = val;
+                    return;
+                }
+            }
+            if sel_name.starts_with("init") {
+                regs.x[0] = receiver;
+                return;
+            }
+            if is_class_method && (sel_name.starts_with("shared") || sel_name.starts_with("default") || sel_name.starts_with("current") || sel_name.starts_with("main")) {
+                let singleton = crate::state(env).objc.alloc_object(class_name);
+                regs.x[0] = singleton;
+                return;
+            }
+            regs.x[0] = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in NSObject methods
+// ---------------------------------------------------------------------------
+
+fn hm_nsobject_alloc(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let class_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&receiver)
+        .map(|(n, _)| n.clone())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let obj = crate::state(env).objc.alloc_object(&class_name);
+    regs.set_ret_int(obj);
+}
+
+fn hm_nsobject_new(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, sel: &str) {
+    hm_nsobject_alloc(env, regs, receiver, sel);
+    let obj = regs.x[0];
+    if obj != 0 {
+        let initialized = msg_send_0(env, obj, "init");
+        regs.set_ret_int(if initialized != 0 { initialized } else { obj });
+    }
+}
+
+fn hm_nsobject_init(_env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    regs.set_ret_int(receiver);
+}
+
+fn hm_nsobject_self(_env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    regs.set_ret_int(receiver);
+}
+
+fn hm_nsobject_class(env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    regs.x[0] = receiver;
+    s_object_getClass(env, regs);
+}
+
+fn hm_nsobject_responds_to_selector(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let target_sel = regs.x[2];
+    let sel_name = crate::state(env).objc.sel_name(target_sel);
+    let (class_name, is_class_method) = resolve_receiver_class(env, receiver);
+    let found = crate::state(env)
+        .objc
+        .lookup_method(&class_name, &sel_name, is_class_method)
+        .is_some();
+    // For guest classes (e.g., AppDelegate), report true Only when actually defined;
+    // for HLE system classes, report true for common methods.
+    regs.set_ret_int(found as u64);
+}
+
+fn hm_nsobject_is_equal(_env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    let other = regs.x[2];
+    regs.set_ret_int((receiver == other) as u64);
+}
+
+fn hm_nsobject_hash(_env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
+    regs.set_ret_int(receiver);
+}
+
+fn hm_nsobject_description(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let (cls, _) = resolve_receiver_class(env, receiver);
+    let desc = format!("<{}: {:#x}>", cls, receiver);
+    let ns = crate::state(env).objc.alloc_nsstring(&desc);
+    regs.set_ret_int(ns);
+}
+
+pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
+    let entries: &[(&'static str, HostFn)] = &[
+        ("objc_msgSend", s_objc_msgSend),
+        ("objc_msgSendSuper", s_objc_msgSendSuper),
+        ("objc_msgSendSuper2", s_objc_msgSendSuper2),
+        ("sel_registerName", s_sel_registerName),
+        ("sel_getUid", s_sel_registerName),
+        ("sel_getName", s_sel_getName),
+        ("sel_isEqual", s_sel_isEqual),
+        ("objc_getClass", s_objc_getClass),
+        ("objc_lookUpClass", s_objc_getClass),
+        ("objc_getRequiredClass", s_objc_getClass),
+        ("objc_getMetaClass", s_objc_getMetaClass),
+        ("objc_allocateClassPair", s_objc_allocateClassPair),
+        ("objc_registerClassPair", s_objc_registerClassPair),
+        ("class_addMethod", s_class_addMethod),
+        ("class_replaceMethod", s_class_addMethod),
+        ("class_getName", s_class_getName),
+        ("class_getSuperclass", s_class_getSuperclass),
+        ("class_getInstanceSize", s_class_getInstanceSize),
+        ("class_respondsToSelector", s_class_respondsToSelector),
+        ("class_createInstance", s_class_createInstance),
+        ("object_getClass", s_object_getClass),
+        ("object_getClassName", s_object_getClassName),
+        ("objc_alloc", s_objc_alloc),
+        ("objc_allocWithZone", s_objc_alloc),
+        ("objc_alloc_init", s_objc_alloc_init),
+        ("objc_opt_new", s_objc_opt_new),
+        ("objc_opt_self", s_objc_opt_self),
+        ("objc_opt_class", s_objc_opt_class),
+        ("objc_opt_isKindOfClass", s_objc_opt_isKindOfClass),
+        ("objc_opt_respondsToSelector", s_objc_opt_respondsToSelector),
+        ("objc_retain", s_objc_retain),
+        ("objc_release", s_objc_release),
+        ("objc_autorelease", s_objc_autorelease),
+        ("objc_autoreleaseReturnValue", s_objc_autorelease),
+        ("objc_retainAutoreleasedReturnValue", s_objc_retain),
+        ("objc_unsafeClaimAutoreleasedReturnValue", s_objc_autorelease),
+        ("objc_retainAutorelease", s_objc_retain),
+        ("objc_retainAutoreleaseReturnValue", s_objc_retain),
+        ("objc_retainBlock", s_objc_retain),
+        ("objc_storeStrong", s_objc_storeStrong),
+        ("objc_storeWeak", s_objc_storeWeak),
+        ("objc_initWeak", s_objc_storeWeak),
+        ("objc_loadWeakRetained", s_objc_loadWeakRetained),
+        ("objc_loadWeak", s_objc_loadWeakRetained),
+        ("objc_destroyWeak", s_objc_destroyWeak),
+        ("objc_copyWeak", s_objc_copyWeak),
+        ("objc_moveWeak", s_objc_moveWeak),
+        ("objc_autoreleasePoolPush", s_objc_autoreleasePoolPush),
+        ("objc_autoreleasePoolPop", s_objc_autoreleasePoolPop),
+        ("objc_sync_enter", s_objc_sync_enter),
+        ("objc_sync_exit", s_objc_sync_exit),
+        ("objc_setAssociatedObject", s_objc_setAssociatedObject),
+        ("objc_getAssociatedObject", s_objc_getAssociatedObject),
+        ("objc_removeAssociatedObjects", s_objc_removeAssociatedObjects),
+        ("objc_enumerationMutation", s_objc_enumerationMutation),
+        ("ivar_getOffset", s_ivar_getOffset),
+        ("NSStringFromClass", s_NSStringFromClass),
+        ("NSClassFromString", s_NSClassFromString),
+        ("NSStringFromSelector", s_NSStringFromSelector),
+        ("NSSelectorFromString", s_NSSelectorFromString),
+    ];
+    tables.extend_from_slice(entries);
+}
+
+pub fn init(env: &mut Environment) {
+    env.on_image_loaded = Some(on_image_loaded);
+
+    // Register base NSObject class & methods, plus exported OBJC_CLASS_$_* symbols.
+    let objc = &mut crate::state(env).objc;
+    let nsobj_cls = objc.ensure_class("NSObject", None);
+    let nsobj_meta = objc.classes.get("NSObject").unwrap().metaclass_ptr;
+    objc.add_class_method("NSObject", "alloc", MethodImp::Host(hm_nsobject_alloc));
+    objc.add_class_method(
+        "NSObject",
+        "allocWithZone:",
+        MethodImp::Host(hm_nsobject_alloc),
+    );
+    objc.add_class_method("NSObject", "new", MethodImp::Host(hm_nsobject_new));
+    objc.add_class_method("NSObject", "class", MethodImp::Host(hm_nsobject_self));
+    objc.add_class_method("NSObject", "self", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method("NSObject", "init", MethodImp::Host(hm_nsobject_init));
+    objc.add_instance_method("NSObject", "self", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method("NSObject", "class", MethodImp::Host(hm_nsobject_class));
+    objc.add_instance_method("NSObject", "retain", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method("NSObject", "release", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method("NSObject", "autorelease", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method("NSObject", "copy", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method("NSObject", "mutableCopy", MethodImp::Host(hm_nsobject_self));
+    objc.add_instance_method(
+        "NSObject",
+        "respondsToSelector:",
+        MethodImp::Host(hm_nsobject_responds_to_selector),
+    );
+    objc.add_instance_method("NSObject", "isEqual:", MethodImp::Host(hm_nsobject_is_equal));
+    objc.add_instance_method("NSObject", "hash", MethodImp::Host(hm_nsobject_hash));
+    objc.add_instance_method(
+        "NSObject",
+        "description",
+        MethodImp::Host(hm_nsobject_description),
+    );
+
+    env.register_hle_variable("_OBJC_CLASS_$_NSObject", nsobj_cls);
+    env.register_hle_variable("_OBJC_METACLASS_$_NSObject", nsobj_meta);
+    let empty_cache = guest_malloc(32).to_bits();
+    unsafe { crate::guest_zero(empty_cache, 32) };
+    env.register_hle_variable("__objc_empty_cache", empty_cache);
+    env.register_hle_variable("__objc_empty_vtable", empty_cache);
+}

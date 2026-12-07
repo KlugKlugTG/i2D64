@@ -45,12 +45,6 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;35.0.0 platform-tools"
 
-      - name: Set up Android NDK (r26)
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        with:
-          ndk-version: r26
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -70,8 +64,7 @@ jobs:
       - name: Build APK
         run: |
           cd android
-          gradle wrapper --gradle-version 8.10.2 --distribution-type bin
-          bash ../.github/scripts/cargo-annotated.sh ./gradlew assembleDebug --stacktrace
+          bash ../.github/scripts/cargo-annotated.sh gradle assembleDebug --parallel --build-cache --stacktrace
 
       - name: Prepare APK
         run: |
@@ -105,9 +98,9 @@ jobs:
             gh release create dev-latest --prerelease=false --latest --title "i2D64 Latest APK (dev-latest)" --notes "$NOTES" i2d64-debug.apk
           fi
           {
-            echo "## 📱 i2D64 Android APK Ready"
+            echo "## i2D64 Android APK Ready"
             echo ""
-            echo "👉 **[Download \`i2d64-debug.apk\` directly (${APK_SIZE}, no \`.zip\`)](${APK_URL})**"
+            echo "**[Download \`i2d64-debug.apk\` directly (${APK_SIZE}, no \`.zip\`)](${APK_URL})**"
             echo ""
             echo "- **Release Page:** [${RELEASE_URL}](${RELEASE_URL})"
             echo "- **SHA-256:** \`${APK_SHA256}\`"

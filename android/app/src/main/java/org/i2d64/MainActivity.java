@@ -2,9 +2,10 @@ package org.i2d64;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.Typeface;
-import android.graphics.drawable.ColorDrawable;
 import android.os.Bundle;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -13,58 +14,65 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 /**
- * i2D64 shell activity: header, tab content area and bottom
- * navigation (Library / Settings / Logs / About). The real work
- * lives in the Rust core behind {@link NativeBridge}; this class
- * only owns the window chrome and screen switching.
+ * Primary frontend shell for i2D64.
  */
-public class MainActivity extends Activity {
+public final class MainActivity extends Activity {
 
     private static final int TAB_LIBRARY = 0;
     private static final int TAB_SETTINGS = 1;
     private static final int TAB_LOGS = 2;
-    private static final int TAB_ABOUT = 3;
+    private static final int TAB_SYSTEM = 3;
 
-    private FrameLayout content;
-    private final TextView[] navButtons = new TextView[4];
-
+    private FrameLayout contentArea;
     private LibraryScreen libraryScreen;
     private SettingsScreen settingsScreen;
     private LogsScreen logsScreen;
     private AboutScreen aboutScreen;
-    private View detailsScreen;
+    private View detailsView;
+
+    private final TextView[] tabLabels = new TextView[4];
+    private final View[] tabIndicators = new View[4];
     private int currentTab = TAB_LIBRARY;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().setBackgroundDrawable(new ColorDrawable(Ui.BG));
 
-        // Push persisted settings into the native core first, so
-        // every screen (and the first native call) sees them.
         SettingsScreen.applyFromPrefs(this);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Ui.BG);
-        setContentView(root);
 
-        root.addView(buildHeader(), Ui.matchWidth(this));
+        root.addView(buildHeader(), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        content = new FrameLayout(this);
-        root.addView(content, new LinearLayout.LayoutParams(
+        View topSep = new View(this);
+        topSep.setBackgroundColor(Ui.BORDER);
+        root.addView(topSep, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
+
+        contentArea = new FrameLayout(this);
+        root.addView(contentArea, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        root.addView(buildBottomNav(), Ui.matchWidth(this));
+        View botSep = new View(this);
+        botSep.setBackgroundColor(Ui.BORDER);
+        root.addView(botSep, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
 
-        libraryScreen = new LibraryScreen(this, this);
+        root.addView(buildBottomNav(), new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        libraryScreen = new LibraryScreen(this, this::showAppDetails);
         settingsScreen = new SettingsScreen(this);
         logsScreen = new LogsScreen(this);
         aboutScreen = new AboutScreen(this);
 
-        showTab(TAB_LIBRARY);
-        // First run: populate the library so the tab is alive
-        // immediately instead of showing an empty list.
+        setContentView(root);
+        switchTab(TAB_LIBRARY);
         libraryScreen.scan();
     }
 
@@ -72,130 +80,131 @@ public class MainActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        int padH = Ui.dp(this, 16);
-        header.setPadding(padH, Ui.dp(this, 12), padH, Ui.dp(this, 12));
-        header.setBackgroundColor(0xFF1A1A1A);
+        header.setBackgroundColor(Ui.SURFACE);
+        int hPad = Ui.dp(this, 14);
+        int vPad = Ui.dp(this, 11);
+        header.setPadding(hPad, vPad, hPad, vPad);
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.mipmap.ic_launcher);
-        int logoSize = Ui.dp(this, 36);
-        header.addView(logo, new LinearLayout.LayoutParams(logoSize, logoSize));
+        int sz = Ui.dp(this, 32);
+        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(sz, sz);
+        llp.rightMargin = Ui.dp(this, 10);
+        header.addView(logo, llp);
 
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        textLp.leftMargin = Ui.dp(this, 10);
-        texts.setLayoutParams(textLp);
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        TextView title = Ui.text(this, "i2D64", 20, Ui.TEXT);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        texts.addView(title);
+        TextView name = Ui.title(this, "i2D64", 17);
+        titles.addView(name);
 
-        TextView subtitle = Ui.text(this, "iOS apps on Android", 12, Ui.TEXT_DIM);
-        texts.addView(subtitle);
-        header.addView(texts);
+        TextView sub = Ui.mono(this, "64-BIT IOS EMULATOR", 10);
+        sub.setTextColor(Ui.TEXT_SUB);
+        titles.addView(sub);
+        header.addView(titles);
+
+        TextView badge = Ui.chip(this, "METAL -> VULKAN", Ui.ACCENT);
+        header.addView(badge);
+
         return header;
     }
 
     private View buildBottomNav() {
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(LinearLayout.HORIZONTAL);
-        nav.setBackgroundColor(0xFF1A1A1A);
-        int pad = Ui.dp(this, 8);
-        nav.setPadding(pad, pad, pad, pad);
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setBackgroundColor(Ui.SURFACE);
 
-        String[] labels = {"Library", "Settings", "Logs", "About"};
-        for (int i = 0; i < labels.length; i++) {
-            TextView tab = Ui.text(this, labels[i], 14, Ui.TEXT_DIM);
+        String[] names = {"LIBRARY", "SETTINGS", "LOGS", "SYSTEM"};
+        for (int i = 0; i < names.length; i++) {
+            final int idx = i;
+            LinearLayout tab = new LinearLayout(this);
+            tab.setOrientation(LinearLayout.VERTICAL);
             tab.setGravity(Gravity.CENTER);
-            tab.setTypeface(Typeface.DEFAULT_BOLD);
             tab.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-            final int index = i;
-            tab.setOnClickListener(v -> showTab(index));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) {
-                lp.leftMargin = Ui.dp(this, 6);
-            }
-            nav.addView(tab, lp);
-            navButtons[i] = tab;
+
+            View indicator = new View(this);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    Ui.dp(this, 28), Ui.dp(this, 3));
+            ilp.bottomMargin = Ui.dp(this, 5);
+            indicator.setLayoutParams(ilp);
+            tab.addView(indicator);
+            tabIndicators[i] = indicator;
+
+            TextView label = new TextView(this);
+            label.setText(names[i]);
+            label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            label.setTypeface(Typeface.DEFAULT_BOLD);
+            label.setLetterSpacing(0.06f);
+            tab.addView(label);
+            tabLabels[i] = label;
+
+            tab.setOnClickListener(v -> switchTab(idx));
+            bar.addView(tab, new LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         }
-        return nav;
+        return bar;
     }
 
-    private void updateNavSelection() {
-        for (int i = 0; i < navButtons.length; i++) {
-            boolean selected = i == currentTab;
-            navButtons[i].setTextColor(selected ? 0xFFFFFFFF : Ui.TEXT_DIM);
-            navButtons[i].setBackground(selected
-                    ? Ui.rounded(this, Ui.ACCENT, 0, 10)
-                    : Ui.rounded(this, 0x00000000, 0, 10));
-        }
-    }
-
-    void showTab(int tab) {
+    private void switchTab(int tab) {
         currentTab = tab;
-        detailsScreen = null;
-        content.removeAllViews();
-        View screen;
+        detailsView = null;
+        contentArea.removeAllViews();
+
+        for (int i = 0; i < 4; i++) {
+            boolean active = (i == tab);
+            tabLabels[i].setTextColor(active ? Ui.TEXT : Ui.TEXT_DIM);
+            tabIndicators[i].setBackground(Ui.roundedBox(
+                    this, active ? Ui.ACCENT : 0x00000000, 0, 2));
+        }
+
         switch (tab) {
+            case TAB_LIBRARY:
+                contentArea.addView(libraryScreen);
+                break;
             case TAB_SETTINGS:
-                screen = settingsScreen;
+                contentArea.addView(settingsScreen);
                 break;
             case TAB_LOGS:
-                screen = logsScreen;
+                logsScreen.refresh();
+                contentArea.addView(logsScreen);
                 break;
-            case TAB_ABOUT:
-                screen = aboutScreen;
+            case TAB_SYSTEM:
+                aboutScreen.refresh();
+                contentArea.addView(aboutScreen);
                 break;
-            case TAB_LIBRARY:
-            default:
-                screen = libraryScreen;
-                break;
-        }
-        content.addView(screen);
-        updateNavSelection();
-        if (screen == logsScreen) {
-            logsScreen.onShow();
         }
     }
 
-    void openDetails(AppEntry entry) {
-        detailsScreen = new AppDetailsScreen(this, this, entry);
-        currentTab = TAB_LIBRARY;
-        content.removeAllViews();
-        content.addView(detailsScreen);
-        updateNavSelection();
+    void showAppDetails(AppEntry app, Bitmap preloadedIcon) {
+        detailsView = new AppDetailsScreen(this, this, app, preloadedIcon);
+        contentArea.removeAllViews();
+        contentArea.addView(detailsView);
     }
 
     void showLibrary() {
-        showTab(TAB_LIBRARY);
+        switchTab(TAB_LIBRARY);
     }
 
     @Override
     public void onBackPressed() {
-        if (detailsScreen != null) {
+        if (detailsView != null) {
             showLibrary();
-        } else {
-            super.onBackPressed();
+            return;
         }
+        if (currentTab != TAB_LIBRARY) {
+            switchTab(TAB_LIBRARY);
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (libraryScreen != null) {
-            libraryScreen.onActivityResult(requestCode, resultCode, data);
-        }
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions,
-                                            int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == LibraryScreen.REQ_PERM_STORAGE) {
-            libraryScreen.scan();
+            libraryScreen.onPickerResult(requestCode, resultCode, data);
         }
     }
 }

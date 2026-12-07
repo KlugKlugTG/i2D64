@@ -346,11 +346,8 @@ fn load_image(
     if macho.encryption.is_encrypted() {
         return Err(LoadError::Encrypted);
     }
-    if macho.looks_like_swift(data) {
-        return Err(LoadError::Swift(
-            "Swift apps are not supported yet: this app links the Swift runtime"
-                .to_string(),
-        ));
+    if macho.looks_like_swift(data) && !env.settings.auto_stub {
+        log_warn!("Swift sections detected in {:?}; continuing with HLE runtime stubs", path);
     }
 
     let image_name = path
@@ -366,10 +363,9 @@ fn load_image(
     let mut lib_kinds: Vec<LibKind> = Vec::with_capacity(macho.dylibs.len());
     for dylib in &macho.dylibs {
         if dylib.name.contains("libswift") {
-            return Err(LoadError::Swift(
-                "Swift apps are not supported yet: this app links the Swift runtime"
-                    .to_string(),
-            ));
+            log_info!("routing Swift runtime library {} to HLE", dylib.name);
+            lib_kinds.push(LibKind::Hle);
+            continue;
         }
         match resolve_dependency(env, &macho, dylib, path, bundle_dir.as_deref(), opts) {
             Ok(kind) => lib_kinds.push(kind),
@@ -638,7 +634,11 @@ fn resolve_dependency(
         }
     }
 
-    if is_hle_library(name) {
+    if is_hle_library(name)
+        || name.starts_with("/System/Library/")
+        || name.starts_with("/usr/lib/")
+        || env.settings.auto_stub
+    {
         return Ok(LibKind::Hle);
     }
     Err(LoadError::MissingDylib {
