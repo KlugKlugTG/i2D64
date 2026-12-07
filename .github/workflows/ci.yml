@@ -79,19 +79,36 @@ jobs:
           ls -lh i2d64-debug.apk
 
       - name: Publish dev release (APK download)
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTES="Latest dev build of i2D64 from main @ ${GITHUB_SHA}
+          APK_SIZE="$(ls -lh i2d64-debug.apk | awk '{print $5}')"
+          APK_SHA256="$(sha256sum i2d64-debug.apk | awk '{print $1}')"
+          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/dev-latest/i2d64-debug.apk"
+          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/dev-latest"
+          NOTES="Latest Android APK build of **i2D64** (\`${GITHUB_REF_NAME}\` @ \`${GITHUB_SHA}\`)
 
-          Download \`i2d64-debug.apk\` directly (no zip), sideload it,
-          then add \`.ipa\` files from the Library tab.
+          ### Direct APK Download (No ZIP)
+          - [**Download \`i2d64-debug.apk\` (${APK_SIZE})**](${APK_URL})
+          - **SHA-256:** \`${APK_SHA256}\`
 
-          Built by GitHub Actions run ${GITHUB_RUN_ID}."
+          Sideload \`i2d64-debug.apk\` on an ARM64 Android 8.0+ device, then add \`.ipa\` files from the **Library** tab.
+
+          Built by GitHub Actions run \`${GITHUB_RUN_ID}\`."
+          git tag -f dev-latest "${GITHUB_SHA}"
+          git push -f origin dev-latest
           if gh release view dev-latest >/dev/null 2>&1; then
             gh release upload dev-latest i2d64-debug.apk --clobber
-            gh release edit dev-latest --title "i2d64 dev-latest" --notes "$NOTES"
+            gh release edit dev-latest --prerelease=false --latest --title "i2D64 Latest APK (dev-latest)" --notes "$NOTES"
           else
-            gh release create dev-latest --prerelease --title "i2d64 dev-latest" --notes "$NOTES" i2d64-debug.apk
+            gh release create dev-latest --prerelease=false --latest --title "i2D64 Latest APK (dev-latest)" --notes "$NOTES" i2d64-debug.apk
           fi
+          {
+            echo "## 📱 i2D64 Android APK Ready"
+            echo ""
+            echo "👉 **[Download \`i2d64-debug.apk\` directly (${APK_SIZE}, no \`.zip\`)](${APK_URL})**"
+            echo ""
+            echo "- **Release Page:** [${RELEASE_URL}](${RELEASE_URL})"
+            echo "- **SHA-256:** \`${APK_SHA256}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
