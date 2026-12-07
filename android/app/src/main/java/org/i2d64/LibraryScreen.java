@@ -282,9 +282,10 @@ final class LibraryScreen extends LinearLayout {
                 name += ".ipa";
             }
             boolean ok = copyUriToFile(uri, new File(libraryDir(), name));
+            final String addedName = name;
             main.post(() -> {
                 if (ok) {
-                    Toast.makeText(activity, "Added " + name, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity, "Added " + addedName, Toast.LENGTH_SHORT).show();
                     scan();
                 } else {
                     statusText.setText("Could not read the picked file.");
