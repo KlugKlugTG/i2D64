@@ -3424,3 +3424,20 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         _ => [0b00000; 7],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_rgba_90_cw_swaps_dimensions() {
+        let src = vec![
+            10, 20, 30, 255, // (0,0)
+            40, 50, 60, 255, // (0,1)
+        ];
+        let (nw, nh, out) = rotate_rgba_90_cw(&src, 1, 2);
+        assert_eq!((nw, nh), (2, 1));
+        assert_eq!(out.len(), 8);
+    }
+}
+
