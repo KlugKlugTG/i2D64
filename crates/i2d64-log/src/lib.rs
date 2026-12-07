@@ -439,9 +439,13 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn ring_keeps_last_lines() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init(Config {
             level: Some(Level::Info),
             ..Config::default()
@@ -458,6 +462,7 @@ mod tests {
 
     #[test]
     fn level_filtering() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init(Config {
             level: Some(Level::Warn),
             ..Config::default()
@@ -472,6 +477,7 @@ mod tests {
 
     #[test]
     fn debug_module_prefix_enables() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init(Config {
             level: Some(Level::Info),
             debug_modules: vec!["i2d64_hle::uikit".to_string()],
