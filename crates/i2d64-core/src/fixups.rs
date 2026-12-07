@@ -1181,7 +1181,7 @@ mod tests {
             REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1,
             REBASE_OPCODE_DONE,
         ];
-        apply_rebase(&mut arena, &[base], slide, &stream).unwrap();
+        apply_rebase(&mut arena, &[base], &stream, slide).unwrap();
         assert_eq!(arena.get_u64(base + 0x10), 0x1000_5100);
         assert_eq!(arena.get_u64(base + 0x38), 0x1000_5200);
     }
