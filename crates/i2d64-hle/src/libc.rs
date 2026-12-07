@@ -7425,7 +7425,7 @@ fn s_NSGetArgc(env: &mut Environment, regs: &mut Regs) {
     }
     let cell = guest_malloc(8).to_bits();
     if cell != 0 {
-        unsafe { crate::guest_write_i32(cell, argc.max(1)) };
+        unsafe { crate::guest_write_u32(cell, argc.max(1) as u32) };
     }
     regs.set_ret_int(cell);
 }
