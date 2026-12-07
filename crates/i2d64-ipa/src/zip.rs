@@ -105,7 +105,7 @@ fn rd64(data: &[u8], off: usize) -> Result<u64, ZipError> {
 
 fn normalize_zip_name(raw: &[u8]) -> String {
     let s = String::from_utf8_lossy(raw);
-    let mut norm = s.replace('\', "/");
+    let mut norm = s.replace('\\', "/");
     while let Some(rest) = norm.strip_prefix("./") {
         norm = rest.to_string();
     }
