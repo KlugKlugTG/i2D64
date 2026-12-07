@@ -118,7 +118,6 @@ impl HuffTable {
         for l in 1..17usize {
             if self.maxcode[l] >= 0 && code <= self.maxcode[l] {
                 let idx = (self.valptr[l] + (code - self.mincode[l])) as usize;
-                reader.drop_bits(l as u32 - 1);
                 return self.symbols.get(idx).copied().ok_or(JpegError::BadHuffman);
             }
             code = (code << 1) | reader.next_bit()? as i32;

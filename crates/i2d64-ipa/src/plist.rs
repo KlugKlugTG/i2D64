@@ -492,20 +492,12 @@ pub fn parse_xml(data: &[u8]) -> Result<Value, PlistError> {
         .map_err(|_| PlistError::Xml("plist is not valid UTF-8".to_string()))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut parser = XmlParser { text, pos: 0 };
-    // Skip prolog/declaration tags until <plist>.
-    loop {
-        parser.skip_ws();
-        if parser.pos >= text.len() {
-            return Err(PlistError::Empty);
-        }
-        if parser.starts_with("<plist") {
-            let (_name, _close, _self) = parser.read_tag()?;
-            break;
-        }
-        if parser.peek() == Some(b'<') {
-            let _ = parser.read_tag()?;
-            continue;
-        }
+    parser.skip_ws();
+    if parser.pos >= text.len() {
+        return Err(PlistError::Empty);
+    }
+    let (name, close, _) = parser.read_tag()?;
+    if close || name != "plist" {
         return Err(parser.err("expected <plist>"));
     }
     parser.parse_value()
