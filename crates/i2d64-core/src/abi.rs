@@ -484,7 +484,7 @@ pub fn call_guest_function(
             }
         }
         regs.sp = sp;
-        if unsafe { CURRENT_ENV == 0 } {
+        if current_env_ptr().is_null() {
             set_current_env(env);
         }
         ensure_signal_handlers_installed();
