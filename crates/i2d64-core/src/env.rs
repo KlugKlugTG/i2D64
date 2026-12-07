@@ -269,6 +269,13 @@ pub struct Environment {
     /// Called after an image's fixups are applied (the HLE layer uses
     /// this to register ObjC classes/categories/protocols).
     pub on_image_loaded: Option<fn(&mut Environment, usize)>,
+    /// Called by the loader when a data/class symbol might be dynamically
+    /// synthesized by the HLE layer (e.g. `_OBJC_CLASS_$_*`, `_NS*`).
+    pub on_resolve_hle_variable: Option<fn(&mut Environment, &str) -> Option<GuestUSize>>,
+    /// Pending guest stop captured inside `dispatch_from_asm` when
+    /// escaping an active `i2d64_call_guest_asm` frame without unwinding
+    /// across assembly/Mach-O frames.
+    pub pending_stop: Mutex<Option<GuestStop>>,
     pub threads: ThreadManager,
     /// App sandbox root: guest paths are mapped under here.
     pub sandbox_root: PathBuf,
@@ -314,6 +321,8 @@ impl Environment {
             current_dispatch_index: 0,
             syscall_fn: None,
             on_image_loaded: None,
+            on_resolve_hle_variable: None,
+            pending_stop: Mutex::new(None),
             threads: ThreadManager::new(),
             sandbox_root: std::env::temp_dir(),
             app_bundle: None,
@@ -360,7 +369,14 @@ impl Environment {
     /// `env` must point at a live Environment for the duration of the
     /// call (the trampolines guarantee this via `I2D64_CURRENT_ENV`),
     /// and `regs` at a valid saved register file.
-    pub unsafe fn dispatch_from_asm(env: *mut Environment, index: u32, regs: *mut Regs) {
+    pub fn take_pending_stop(&self) -> Option<GuestStop> {
+        self.pending_stop
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub unsafe fn dispatch_from_asm(env: *mut Environment, index: u32, regs: *mut Regs) -> u64 {
         // SAFETY: forwarded from the caller contract above.
         let env_ref = unsafe { &*env };
         let _guard = env_ref.lock_env();
@@ -369,18 +385,25 @@ impl Environment {
         let env_mut = unsafe { &mut *env };
         // SAFETY: regs is the trampoline's saved register file.
         let regs_mut = unsafe { &mut *regs };
-        // A GuestStop panic (guest exit() or an unimplemented-symbol
-        // stop in test mode) must not unwind through the hand-written
-        // trampoline frames — they carry no unwind info. Catch it
-        // here: in a real guest run, terminate the guest process;
-        // in test mode, resume the unwind toward the host-side
-        // catcher (tests call dispatch host-side, so no asm frame
-        // is crossed).
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             env_mut.dispatch_locked(index, regs_mut);
         })) {
-            Ok(()) => {}
+            Ok(()) => 0,
             Err(payload) => {
+                if crate::abi::has_active_guest_frame() {
+                    let stop = match payload.downcast::<GuestStop>() {
+                        Ok(s) => *s,
+                        Err(_) => GuestStop {
+                            reason: "guest HLE panic".to_string(),
+                            exit_code: None,
+                        },
+                    };
+                    *env_mut
+                        .pending_stop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(stop);
+                    return crate::abi::i2d64_pop_host_sp();
+                }
                 if let Some(stop) = payload.downcast_ref::<GuestStop>() {
                     if !env_mut.panic_on_stop {
                         use std::io::Write;
@@ -773,9 +796,32 @@ impl Environment {
 
     /// Allocate (or reuse) a trampoline stub for `symbol`. Returns
     /// `None` if the symbol is not registered or the pool is full.
+    pub fn current_dispatch_symbol(&self) -> Option<&str> {
+        self.dyld.name_of(self.current_dispatch_index)
+    }
+
     pub fn host_stub_for_symbol(&mut self, symbol: &str) -> Option<u64> {
-        let index = self.dyld.lookup(symbol)?;
-        self.host_stub_for_index(index)
+        if let Some(index) = self.dyld.lookup(symbol) {
+            return self.host_stub_for_index(index);
+        }
+        let clean = symbol.strip_prefix('_').unwrap_or(symbol);
+        if clean.starts_with("objc_msgSend$") {
+            if let Some(base_idx) = self.dyld.lookup("objc_msgSend") {
+                if let Some(entry) = self.dyld.entry(base_idx).cloned() {
+                    let idx = self.dyld.register(clean, entry.func);
+                    return self.host_stub_for_index(idx);
+                }
+            }
+        }
+        if clean.starts_with("objc_msgSendSuper2$") {
+            if let Some(base_idx) = self.dyld.lookup("objc_msgSendSuper2") {
+                if let Some(entry) = self.dyld.entry(base_idx).cloned() {
+                    let idx = self.dyld.register(clean, entry.func);
+                    return self.host_stub_for_index(idx);
+                }
+            }
+        }
+        None
     }
 
     pub fn host_stub_for_index(&mut self, index: u32) -> Option<u64> {

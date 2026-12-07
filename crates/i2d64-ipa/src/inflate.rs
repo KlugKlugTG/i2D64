@@ -313,6 +313,131 @@ fn inflate_block(
     }
 }
 
+/// Inflate at most `max_output` bytes from a raw DEFLATE stream, returning
+/// `Ok(out)` as soon as `max_output` bytes have been produced so callers
+/// that only need the Mach-O header/load commands of a large executable
+/// do not have to decompress the entire binary.
+pub fn inflate_prefix(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {
+    let mut reader = BitReader::new(data);
+    let mut out: Vec<u8> = Vec::with_capacity(max_output.min(262_144));
+    while out.len() < max_output {
+        let bfinal = match reader.bits(1) {
+            Ok(v) => v,
+            Err(_) if !out.is_empty() => break,
+            Err(e) => return Err(e),
+        };
+        let btype = match reader.bits(2) {
+            Ok(v) => v,
+            Err(_) if !out.is_empty() => break,
+            Err(e) => return Err(e),
+        };
+        match btype {
+            0 => {
+                reader.align_byte();
+                let len = (reader.byte()? as usize) | ((reader.byte()? as usize) << 8);
+                let nlen = (reader.byte()? as usize) | ((reader.byte()? as usize) << 8);
+                if len != (!nlen & 0xffff) {
+                    return Err(InflateError::BadStoredLength);
+                }
+                for _ in 0..len {
+                    if out.len() >= max_output {
+                        return Ok(out);
+                    }
+                    match reader.byte() {
+                        Ok(b) => out.push(b),
+                        Err(_) if !out.is_empty() => return Ok(out),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            1 => {
+                let mut lit_lengths = [0u8; 288];
+                for (i, l) in lit_lengths.iter_mut().enumerate() {
+                    *l = match i {
+                        0..=143 => 8,
+                        144..=255 => 9,
+                        256..=279 => 7,
+                        _ => 8,
+                    };
+                }
+                let lit = Huffman::new(&lit_lengths)?;
+                let dist_lengths = [5u8; 30];
+                let dist = Huffman::new(&dist_lengths)?;
+                match inflate_block(&mut reader, &lit, &dist, &mut out, max_output) {
+                    Ok(()) | Err(InflateError::OutputTooLarge) => {}
+                    Err(_) if !out.is_empty() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            2 => {
+                let hlit = reader.bits(5)? as usize + 257;
+                let hdist = reader.bits(5)? as usize + 1;
+                let hclen = reader.bits(4)? as usize + 4;
+                if hlit > 288 || hdist > 30 {
+                    return Err(InflateError::BadCodeLengthRepeat);
+                }
+                let mut code_lengths = [0u8; 19];
+                for i in 0..hclen {
+                    code_lengths[CLEN_ORDER[i]] = reader.bits(3)? as u8;
+                }
+                let code_huff = Huffman::new(&code_lengths)?;
+                let mut lengths = vec![0u8; hlit + hdist];
+                let mut i = 0usize;
+                while i < lengths.len() {
+                    let sym = code_huff.decode(&mut reader)?;
+                    match sym {
+                        0..=15 => {
+                            lengths[i] = sym as u8;
+                            i += 1;
+                        }
+                        16 => {
+                            if i == 0 {
+                                return Err(InflateError::BadCodeLengthRepeat);
+                            }
+                            let repeat = 3 + reader.bits(2)? as usize;
+                            let prev = lengths[i - 1];
+                            if i + repeat > lengths.len() {
+                                return Err(InflateError::BadCodeLengthRepeat);
+                            }
+                            for _ in 0..repeat {
+                                lengths[i] = prev;
+                                i += 1;
+                            }
+                        }
+                        17 => {
+                            let repeat = 3 + reader.bits(3)? as usize;
+                            if i + repeat > lengths.len() {
+                                return Err(InflateError::BadCodeLengthRepeat);
+                            }
+                            i += repeat;
+                        }
+                        18 => {
+                            let repeat = 11 + reader.bits(7)? as usize;
+                            if i + repeat > lengths.len() {
+                                return Err(InflateError::BadCodeLengthRepeat);
+                            }
+                            i += repeat;
+                        }
+                        other => return Err(InflateError::BadLengthSymbol(other as u32)),
+                    }
+                }
+                let lit = Huffman::new(&lengths[..hlit])?;
+                let dist = Huffman::new(&lengths[hlit..])?;
+                match inflate_block(&mut reader, &lit, &dist, &mut out, max_output) {
+                    Ok(()) | Err(InflateError::OutputTooLarge) => {}
+                    Err(_) if !out.is_empty() => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            other => return Err(InflateError::BadBlockType(other as u8)),
+        }
+        if bfinal == 1 || out.len() >= max_output {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Inflate a zlib stream (RFC 1950). The Adler-32 trailer is not
 /// verified (callers that care check sizes/CRCs themselves).
 pub fn zlib_decompress(data: &[u8], max_output: usize) -> Result<Vec<u8>, InflateError> {

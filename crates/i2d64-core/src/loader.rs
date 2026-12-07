@@ -230,6 +230,11 @@ impl LoaderResolver<'_> {
         if let Some(addr) = lookup_symbol(&self.env.hle_variables, symbol).copied() {
             return Ok(addr);
         }
+        if let Some(hook) = self.env.on_resolve_hle_variable {
+            if let Some(addr) = hook(self.env, symbol) {
+                return Ok(addr);
+            }
+        }
         // HLE registry?
         if let Some(stub) = self.env.host_stub_for_symbol(symbol) {
             return Ok(stub);
@@ -547,19 +552,28 @@ fn load_image(
         patch_image(env, &macho, image_index)?;
     }
 
-    // --- final protections ---------------------------------------------------
+    // --- HLE notification (ObjC image registration) -------------------------
+    if let Some(callback) = env.on_image_loaded {
+        callback(env, image_index);
+    }
+
+    // --- final protections & I-cache flush ----------------------------------
     for (i, segment) in macho.segments.iter().enumerate() {
         if segment.name == "__PAGEZERO" || segment.vmsize == 0 {
             continue;
         }
         let runtime_addr = segments_runtime[i];
-        env.memory
-            .protect(runtime_addr, segment.vmsize, segment.initprot)?;
-    }
-
-    // --- HLE notification (ObjC image registration) -------------------------
-    if let Some(callback) = env.on_image_loaded {
-        callback(env, image_index);
+        if segment.is_executable() {
+            crate::memory::flush_icache(runtime_addr, segment.vmsize);
+        }
+        let prot = if segment.is_executable() {
+            segment.initprot | PROT_READ | PROT_EXEC
+        } else {
+            // Keep data segments (including __DATA_CONST / __AUTH) writable so
+            // lazy selector/class realization and C++ initializers never fault.
+            segment.initprot | PROT_READ | PROT_WRITE
+        };
+        let _ = env.memory.protect(runtime_addr, segment.vmsize, prot);
     }
 
     log_info!("loaded {image_name} ({} segments)", macho.segments.len());
@@ -922,7 +936,8 @@ fn patch_image(
             ));
         };
         let Some(branch) = encode_patch_branch(addr, stub) else {
-            return Err(LoadError::PatchOutOfRange(addr));
+            log_warn!("patch site at {addr:#x} out of 128MB range of stub {stub:#x}; skipping");
+            continue;
         };
         // SAFETY: addr is inside a mapped executable segment.
         unsafe {
@@ -964,6 +979,81 @@ pub fn run_main(
         threads.register_current(memory, true, entry, 0)?;
     }
 
+    // Build guest argc / argv[] / envp[] / apple[] / ProgramVars in guest memory
+    // BEFORE running __mod_init_func initializers, since both initializers and
+    // LC_MAIN entry expect (argc, argv, envp, apple, vars) in x0..x4.
+    let mut stack_image: Vec<u8> = Vec::new();
+    let mut push_u64 = |v: u64, image: &mut Vec<u8>| image.extend_from_slice(&v.to_le_bytes());
+    let alloc_cstr = |s: &str| -> GuestUSize {
+        let ptr = crate::memory::guest_malloc(s.len() as GuestUSize + 1);
+        if !ptr.is_null() {
+            unsafe {
+                crate::mem::write_c_string(ptr, s.as_bytes());
+            }
+        }
+        ptr.to_bits()
+    };
+    let alloc_ptr_array = |items: &[GuestUSize]| -> GuestUSize {
+        let bytes = ((items.len() + 1) * 8) as GuestUSize;
+        let ptr = crate::memory::guest_malloc(bytes).to_bits();
+        if ptr != 0 {
+            unsafe {
+                for (i, &val) in items.iter().enumerate() {
+                    ((ptr + (i as u64) * 8) as *mut u64).write_unaligned(val);
+                }
+                ((ptr + (items.len() as u64) * 8) as *mut u64).write_unaligned(0);
+            }
+        }
+        ptr
+    };
+    let argv_addrs: Vec<GuestUSize> = if args.is_empty() {
+        vec![alloc_cstr("app")]
+    } else {
+        args.iter().map(|a| alloc_cstr(a)).collect()
+    };
+    let envp_addrs: Vec<GuestUSize> = env_vars.iter().map(|a| alloc_cstr(a)).collect();
+    let bundle = env
+        .app_bundle
+        .as_ref()
+        .map(|b| b.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let apple_cstr = alloc_cstr(&bundle);
+    let argc = argv_addrs.len() as u64;
+    let argv_ptr = alloc_ptr_array(&argv_addrs);
+    let envp_ptr = alloc_ptr_array(&envp_addrs);
+    let apple_ptr = alloc_ptr_array(&[apple_cstr]);
+
+    // Allocate ProgramVars { mh, NXArgcPtr, NXArgvPtr, environPtr, __prognamePtr }
+    let prog_vars = crate::memory::guest_malloc(64).to_bits();
+    if prog_vars != 0 {
+        let main_base = env.images[main_index].runtime_base;
+        let argc_slot = prog_vars + 40;
+        let argv_slot = prog_vars + 48;
+        let envp_slot = prog_vars + 56;
+        unsafe {
+            (argc_slot as *mut u64).write_unaligned(argc);
+            (argv_slot as *mut u64).write_unaligned(argv_ptr);
+            (envp_slot as *mut u64).write_unaligned(envp_ptr);
+            (prog_vars as *mut u64).write_unaligned(main_base);
+            ((prog_vars + 8) as *mut u64).write_unaligned(argc_slot);
+            ((prog_vars + 16) as *mut u64).write_unaligned(argv_slot);
+            ((prog_vars + 24) as *mut u64).write_unaligned(envp_slot);
+            ((prog_vars + 32) as *mut u64).write_unaligned(argv_ptr);
+        }
+    }
+
+    push_u64(argc, &mut stack_image);
+    for a in &argv_addrs {
+        push_u64(*a, &mut stack_image);
+    }
+    push_u64(0, &mut stack_image);
+    for e in &envp_addrs {
+        push_u64(*e, &mut stack_image);
+    }
+    push_u64(0, &mut stack_image);
+    push_u64(apple_cstr, &mut stack_image);
+    push_u64(0, &mut stack_image);
+
     // Initializers, dependencies first (env.images is in load order).
     let init_fns: Vec<GuestUSize> = env
         .images
@@ -973,6 +1063,11 @@ pub fn run_main(
     for (i, func) in init_fns.iter().enumerate() {
         log_info!("running initializer {i} at {func:#x}");
         let mut regs = Regs::new();
+        regs.x[0] = argc;
+        regs.x[1] = argv_ptr;
+        regs.x[2] = envp_ptr;
+        regs.x[3] = apple_ptr;
+        regs.x[4] = prog_vars;
         let stack_top = env.threads.current_stack_top();
         match call_catching(env, *func, &mut regs, &[], stack_top) {
             Ok(()) => {}
@@ -980,62 +1075,16 @@ pub fn run_main(
         }
     }
 
-    // Build the LC_MAIN stack image: argc, argv[], 0, envp[], 0,
-    // apple[], 0. Strings live in guest allocations.
-    let mut stack_image: Vec<u8> = Vec::new();
-    let mut push_u64 = |v: u64, image: &mut Vec<u8>| image.extend_from_slice(&v.to_le_bytes());
-    let alloc_cstr = |s: &str| -> GuestUSize {
-        let ptr = crate::memory::guest_malloc(s.len() as GuestUSize + 1);
-        if !ptr.is_null() {
-            // SAFETY: fresh allocation of len+1 bytes.
-            unsafe {
-                crate::mem::write_c_string(ptr, s.as_bytes());
-            }
-        }
-        ptr.to_bits()
-    };
-    let argv_addrs: Vec<GuestUSize> = args.iter().map(|a| alloc_cstr(a)).collect();
-    let envp_addrs: Vec<GuestUSize> = env_vars.iter().map(|a| alloc_cstr(a)).collect();
-    let bundle = env
-        .app_bundle
-        .as_ref()
-        .map(|b| b.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let apple_addr = alloc_cstr(&bundle);
-    push_u64(args.len() as u64, &mut stack_image);
-    for a in &argv_addrs {
-        push_u64(*a, &mut stack_image);
-    }
-    push_u64(0, &mut stack_image);
-    for e in &envp_addrs {
-        push_u64(*e, &mut stack_image);
-    }
-    push_u64(0, &mut stack_image);
-    push_u64(apple_addr, &mut stack_image);
-    push_u64(0, &mut stack_image);
-
-    let is_unixthread = env
-        .main_macho
-        .as_ref()
-        .map(|m| m.entry_is_unixthread)
-        .unwrap_or(false);
     let mut regs = Regs::new();
+    regs.x[0] = argc;
+    regs.x[1] = argv_ptr;
+    regs.x[2] = envp_ptr;
+    regs.x[3] = apple_ptr;
+    regs.x[4] = prog_vars;
     let stack_top = env.threads.current_stack_top();
-    if is_unixthread {
-        // Older crt1 style: argc/argv in registers.
-        regs.x[0] = args.len() as u64;
-        regs.x[1] = argv_addrs.first().copied().unwrap_or(0);
-        regs.x[2] = envp_addrs.first().copied().unwrap_or(0);
-        regs.x[3] = apple_addr;
-        match call_catching(env, entry, &mut regs, &[], stack_top) {
-            Ok(()) => Ok(RunOutcome::Exited(regs.x[0] as i32)),
-            Err(outcome) => Ok(outcome),
-        }
-    } else {
-        match call_catching(env, entry, &mut regs, &stack_image, stack_top) {
-            Ok(()) => Ok(RunOutcome::Exited(regs.x[0] as i32)),
-            Err(outcome) => Ok(outcome),
-        }
+    match call_catching(env, entry, &mut regs, &stack_image, stack_top) {
+        Ok(()) => Ok(RunOutcome::Exited(regs.x[0] as i32)),
+        Err(outcome) => Ok(outcome),
     }
 }
 

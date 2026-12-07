@@ -229,7 +229,7 @@ impl ArchReport {
 /// Split a fat binary into slices, or report a thin binary as one slice.
 pub fn parse_fat_slices(data: &[u8]) -> Result<Vec<ArchSlice>, MachOError> {
     let magic = u32le(data, 0)?;
-    if magic == MH_MAGIC_64 {
+    if magic == MH_MAGIC_64 || magic == 0xfeed_face {
         let cputype = u32le(data, 4)?;
         let cpusubtype = u32le(data, 8)?;
         return Ok(vec![ArchSlice {
@@ -239,9 +239,6 @@ pub fn parse_fat_slices(data: &[u8]) -> Result<Vec<ArchSlice>, MachOError> {
             size: data.len() as u64,
             align: 0,
         }]);
-    }
-    if magic == 0xfeed_face {
-        return Err(MachOError::ThirtyTwoBit);
     }
     if magic == FAT_MAGIC {
         let nfat = u32be(data, 4)? as usize;

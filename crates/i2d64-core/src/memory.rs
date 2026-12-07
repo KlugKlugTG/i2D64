@@ -502,6 +502,33 @@ impl MemoryManager {
                     self.record(cand, rounded, PROT_NONE, label);
                     return Ok(cand);
                 }
+                if p as isize != -1 {
+                    unsafe {
+                        let _ = munmap(p, rounded as usize);
+                    }
+                }
+            }
+            // Fallback: let the kernel pick an unmapped range with alignment padding.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let fb_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let fb_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+            let over = rounded + align;
+            let p = unsafe {
+                mmap(
+                    aligned_hint as *mut std::ffi::c_void,
+                    over as usize,
+                    PROT_NONE,
+                    fb_flags,
+                    -1,
+                    0,
+                )
+            };
+            if p as isize != -1 {
+                let raw = p as usize as GuestUSize;
+                let aligned = crate::mem::align_up(raw, align);
+                self.record(aligned, rounded, PROT_NONE, label);
+                return Ok(aligned);
             }
             Err(MemError::NoFreeRange(size))
         }
@@ -565,6 +592,21 @@ impl MemoryManager {
         {
             let _ = (addr, size);
             Err(MemError::UnsupportedPlatform)
+        }
+    }
+}
+
+impl Drop for MemoryManager {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            for r in self.regions.drain(..) {
+                if r.base != 0 && r.size != 0 {
+                    unsafe {
+                        let _ = munmap(r.base as *mut std::ffi::c_void, r.size as usize);
+                    }
+                }
+            }
         }
     }
 }

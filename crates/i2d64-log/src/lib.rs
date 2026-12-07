@@ -26,9 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// How many log lines are kept for crash reports.
-pub const LOG_RING_CAPACITY: usize = 512;
+pub const LOG_RING_CAPACITY: usize = 1024;
 /// How many traced guest->host calls are kept for crash reports.
-pub const CALL_RING_CAPACITY: usize = 64;
+pub const CALL_RING_CAPACITY: usize = 256;
 /// How many log lines a crash report includes at most.
 pub const CRASH_LOG_LINES: usize = 200;
 
@@ -88,7 +88,7 @@ impl Default for Config {
         Config {
             level: Some(Level::Info),
             debug_modules: Vec::new(),
-            trace_hle_calls: false,
+            trace_hle_calls: true,
             trace_transitions: false,
             log_file: None,
         }
@@ -166,7 +166,16 @@ static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
 /// when settings change between runs.
 pub fn init(config: Config) {
     let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(Logger::new(config));
+    if let Some(existing) = guard.as_mut() {
+        if config.log_file != existing.config.log_file {
+            existing.file = config.log_file.as_ref().and_then(|path| {
+                std::fs::File::create(path).ok()
+            });
+        }
+        existing.config = config;
+    } else {
+        *guard = Some(Logger::new(config));
+    }
 }
 
 fn with_logger<R>(f: impl FnOnce(&mut Logger) -> R) -> Option<R> {

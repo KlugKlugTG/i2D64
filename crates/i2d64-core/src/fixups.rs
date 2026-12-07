@@ -697,10 +697,10 @@ fn walk_chain(
     let stride: u64 = match format {
         DYLD_CHAINED_PTR_ARM64E
         | DYLD_CHAINED_PTR_ARM64E_USERLAND
-        | DYLD_CHAINED_PTR_ARM64E_USERLAND24
-        | DYLD_CHAINED_PTR_64
-        | DYLD_CHAINED_PTR_64_OFFSET => 8,
-        DYLD_CHAINED_PTR_ARM64E_OFFSET => 4,
+        | DYLD_CHAINED_PTR_ARM64E_USERLAND24 => 8,
+        DYLD_CHAINED_PTR_64
+        | DYLD_CHAINED_PTR_64_OFFSET
+        | DYLD_CHAINED_PTR_ARM64E_OFFSET => 4,
         other => return Err(FixupError::UnsupportedPointerFormat(other)),
     };
     let mut loc = first;

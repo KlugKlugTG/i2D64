@@ -204,6 +204,7 @@ pub struct Settings {
     pub debug_modules: Vec<String>,
     pub trace_hle_calls: bool,
     pub trace_transitions: bool,
+    pub verbose_log: bool,
     pub unimplemented_behavior: UnimplementedBehavior,
     /// Auto-stub unimplemented symbols instead of stopping the run.
     ///
@@ -237,8 +238,9 @@ impl Default for Settings {
             network_enabled: false,
             log_level: "info".to_string(),
             debug_modules: Vec::new(),
-            trace_hle_calls: false,
+            trace_hle_calls: true,
             trace_transitions: false,
+            verbose_log: false,
             unimplemented_behavior: UnimplementedBehavior::StopWithReport,
             auto_stub: false,
             crash_reports_enabled: true,

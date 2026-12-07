@@ -1449,10 +1449,10 @@ pub fn composite_frame(env: &mut Environment) {
             fb.fill_rect(0, 52, w, 2, [255, 85, 0, 255]);
             fb.draw_text(16, 18, &app_name.to_ascii_uppercase(), 2, [255, 255, 255, 255]);
 
-            // Runtime telemetry card
+            // Runtime status card
             fb.fill_rect(16, 74, w - 32, 136, [22, 28, 42, 255]);
-            fb.draw_text(28, 88, "METAL -> VULKAN PIPELINE ACTIVE", 1, [255, 105, 30, 255]);
-            fb.draw_text(28, 106, &format!("GPU: {}", vk_gpu), 1, [200, 212, 230, 255]);
+            fb.draw_text(28, 88, "IOS 64-BIT HLE RUNTIME ACTIVE", 1, [56, 189, 248, 255]);
+            fb.draw_text(28, 106, &format!("RENDERER: {}", vk_gpu), 1, [200, 212, 230, 255]);
             fb.draw_text(
                 28,
                 124,
