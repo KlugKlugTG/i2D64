@@ -1054,7 +1054,7 @@ mod tests {
     fn chained_arm64e_userland_rebase_and_bind() {
         let pref_base = 0x1000_0000u64;
         let runtime_base = pref_base + 0x8000;
-        let mut arena = Arena::new(pref_base, 0x8000);
+        let mut arena = Arena::new(runtime_base, 0x8000);
         // rebase ptr at +0x40: target=0x140 (offset), next=0, bind=0, auth=0
         let rebase_raw: u64 = 0x140;
         arena.put_u64(runtime_base + 0x40, rebase_raw);
@@ -1098,7 +1098,7 @@ mod tests {
         arena.put_u64(runtime_base + 0x40, rebase_raw | (1u64 << 51));
         // import at imports_offset: ordinal 1, weak 0, name_offset 0
         let ioff = 32 + 8 + 24;
-        put32(&mut data, ioff, 1 << 9 | 1);
+        put32(&mut data, ioff, 1);
         // symbols
         let soff = ioff + 4;
         data[soff..soff + symbols.len()].copy_from_slice(&symbols);
@@ -1128,9 +1128,10 @@ mod tests {
     fn chained_ptr64_vmaddr_rebase() {
         // format 2: target is vmaddr, slide added.
         let pref_base = 0x1000_0000u64;
-        let mut arena = Arena::new(pref_base, 0x4000);
+        let runtime_base = pref_base + 0x9000;
+        let mut arena = Arena::new(runtime_base, 0x4000);
         let target: u64 = 0x1000_0200;
-        arena.put_u64(pref_base + 0x20, target); // next=0, bind=0
+        arena.put_u64(runtime_base + 0x20, target); // next=0, bind=0
         let starts = vec![Some(SegmentStarts {
             pointer_format: DYLD_CHAINED_PTR_64,
             segment_offset: 0,
@@ -1150,13 +1151,13 @@ mod tests {
         }
         apply_chained(
             &mut arena,
-            &[pref_base + 0x9000],
-            pref_base + 0x9000,
+            &[runtime_base],
+            runtime_base,
             0x9000,
             &fixups,
             &mut NoResolve,
         )
         .unwrap();
-        assert_eq!(arena.get_u64(pref_base + 0x20), target + 0x9000);
+        assert_eq!(arena.get_u64(runtime_base + 0x20), target + 0x9000);
     }
 }
