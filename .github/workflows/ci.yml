@@ -2,8 +2,12 @@
 #
 # The Rust core (crates/i2d64-android) is cross-compiled for
 # aarch64-linux-android, packaged as jniLibs/arm64-v8a, and the
-# Gradle shell in android/ is assembled into a debug APK that is
-# uploaded as the workflow artifact. That APK is the only build
+# Gradle shell in android/ is assembled into a debug APK.
+#
+# On pushes to main (and manual runs from main) the APK is
+# published to the rolling "dev-latest" prerelease as a direct
+# download (i2d64-debug.apk) — no zip-wrapped artifacts. Pull
+# requests only verify the build. That APK is the only build
 # product of this workflow.
 name: Build APK
 
@@ -20,6 +24,8 @@ jobs:
   apk:
     name: Build APK (arm64)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -67,9 +73,25 @@ jobs:
           gradle wrapper --gradle-version 8.10.2 --distribution-type bin
           bash ../.github/scripts/cargo-annotated.sh ./gradlew assembleDebug --stacktrace
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: i2d64-apk-arm64
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+      - name: Prepare APK
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk i2d64-debug.apk
+          ls -lh i2d64-debug.apk
+
+      - name: Publish dev release (APK download)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="Latest dev build of i2D64 from main @ ${GITHUB_SHA}
+
+          Download \`i2d64-debug.apk\` directly (no zip), sideload it,
+          then add \`.ipa\` files from the Library tab.
+
+          Built by GitHub Actions run ${GITHUB_RUN_ID}."
+          if gh release view dev-latest >/dev/null 2>&1; then
+            gh release upload dev-latest i2d64-debug.apk --clobber
+            gh release edit dev-latest --title "i2d64 dev-latest" --notes "$NOTES"
+          else
+            gh release create dev-latest --prerelease --title "i2d64 dev-latest" --notes "$NOTES" i2d64-debug.apk
+          fi
