@@ -250,6 +250,15 @@ pub const BIND_TYPE_POINTER: u8 = 1;
 pub const BIND_TYPE_TEXT_ABSOLUTE32: u8 = 2;
 pub const BIND_TYPE_TEXT_PCREL32: u8 = 3;
 
+#[derive(Clone, Debug)]
+struct ThreadedBindEntry {
+    symbol: String,
+    lib_ordinal: i64,
+    addend: i64,
+    ty: u8,
+    weak: bool,
+}
+
 /// Apply a classic bind stream (non-lazy, weak or lazy — the loader
 /// resolves lazily-bound symbols eagerly through their stubs, so the
 /// semantics are identical). Returns one record per bound location.
@@ -260,21 +269,34 @@ pub fn apply_bind(
     resolver: &mut dyn BindResolver,
     weak: bool,
 ) -> Result<Vec<BindRecord>, FixupError> {
+    apply_bind_with_slide(mem, segment_bases, stream, resolver, weak, 0)
+}
+
+/// Apply a classic or threaded bind stream with `slide` for threaded
+/// rebases embedded in `BIND_SUBOPCODE_THREADED_APPLY` chains.
+pub fn apply_bind_with_slide(
+    mem: &mut dyn MemoryAccess,
+    segment_bases: &[u64],
+    stream: &[u8],
+    resolver: &mut dyn BindResolver,
+    weak: bool,
+    slide: i64,
+) -> Result<Vec<BindRecord>, FixupError> {
     let mut records = Vec::new();
     let mut pos = 0usize;
     let mut lib_ordinal: i64 = 0;
     let mut symbol = String::new();
+    let mut sym_weak = weak;
     let mut ty: u8 = BIND_TYPE_POINTER;
     let mut addend: i64 = 0;
     let mut seg_index = 0usize;
     let mut seg_offset: u64 = 0;
     // Threaded-bind ordinal table: SET_BIND_ORDINAL_TABLE_SIZE_ULEB
-    // announces how many following SET_SYMBOL opcodes fill the table;
-    // THREADED_APPLY then walks pointer chains in the segment whose
-    // low 16 bits are a table ordinal and whose remaining bits are
-    // the byte offset to the next pointer in the chain.
-    let mut threaded_table: Vec<String> = Vec::new();
-    let mut threaded_table_remaining: usize = 0;
+    // announces how many following DO_BIND opcodes fill the table;
+    // THREADED_APPLY then walks pointer chains in the segment.
+    let mut threaded_table: Vec<ThreadedBindEntry> = Vec::new();
+    let mut threaded_table_capacity: usize = 0;
+    let mut in_threaded_table = false;
 
     while pos < stream.len() {
         let byte = stream[pos];
@@ -282,7 +304,15 @@ pub fn apply_bind(
         let opcode = byte & BIND_OPCODE_MASK;
         let imm = byte & 0x0f;
         match opcode {
-            BIND_OPCODE_DONE => break,
+            BIND_OPCODE_DONE => {
+                // In `lazy_bind_off` streams each symbol ends with its
+                // own `BIND_OPCODE_DONE` (`0x00`); continuing until
+                // `stream.len()` binds every lazy symbol in the table
+                // and harmlessly skips any trailing 0x00 padding in
+                // regular `bind_off` streams.
+                in_threaded_table = false;
+                continue;
+            }
             BIND_OPCODE_SET_DYLIB_ORDINAL_IMM => lib_ordinal = imm as i64,
             BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB => {
                 lib_ordinal = read_uleb128(stream, &mut pos)? as i64;
@@ -293,6 +323,7 @@ pub fn apply_bind(
                 lib_ordinal = if v & 0x8 != 0 { v - 16 } else { v };
             }
             BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM => {
+                sym_weak = weak || (imm & 0x1 != 0);
                 let start = pos;
                 let end = stream[start..]
                     .iter()
@@ -301,10 +332,6 @@ pub fn apply_bind(
                     .ok_or(FixupError::TruncatedStream)?;
                 symbol = String::from_utf8_lossy(&stream[start..end]).into_owned();
                 pos = end + 1;
-                if threaded_table_remaining > 0 {
-                    threaded_table.push(symbol.clone());
-                    threaded_table_remaining -= 1;
-                }
             }
             BIND_OPCODE_SET_TYPE_IMM => ty = imm,
             BIND_OPCODE_SET_ADDEND_SLEB => addend = read_sleb128(stream, &mut pos)?,
@@ -313,51 +340,54 @@ pub fn apply_bind(
                 seg_offset = read_uleb128(stream, &mut pos)?;
             }
             BIND_OPCODE_ADD_ADDR_ULEB => {
-                seg_offset += read_uleb128(stream, &mut pos)?;
+                seg_offset = seg_offset.wrapping_add(read_uleb128(stream, &mut pos)?);
             }
             BIND_OPCODE_THREADED => {
                 match imm {
                     BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB => {
                         threaded_table.clear();
-                        threaded_table_remaining = read_uleb128(stream, &mut pos)? as usize;
+                        threaded_table_capacity = read_uleb128(stream, &mut pos)? as usize;
+                        in_threaded_table = true;
                     }
                     BIND_SUBOPCODE_THREADED_APPLY => {
+                        in_threaded_table = false;
                         let base = segment_base(segment_bases, seg_index)?;
                         let mut addr = base.wrapping_add(seg_offset);
                         let mut chain_offset = seg_offset;
-                        loop {
+                        for _ in 0..1_000_000u32 {
                             let threaded = mem.read_u64(addr)?;
-                            let ordinal = (threaded & 0xffff) as usize;
-                            let next = threaded >> 16;
-                            let sym = threaded_table
-                                .get(ordinal)
-                                .cloned()
-                                .ok_or(FixupError::BadChainedHeader("threaded bind ordinal"))?;
-                            let resolved = resolver.resolve(lib_ordinal, &sym, addend, ty)?;
-                            let value = resolved.wrapping_add(addend as u64);
-                            match ty {
-                                BIND_TYPE_POINTER => mem.write_u64(addr, value)?,
-                                BIND_TYPE_TEXT_ABSOLUTE32 => mem.write_u32(addr, value as u32)?,
-                                BIND_TYPE_TEXT_PCREL32 => {
-                                    let rel = (value as i64).wrapping_sub(addr as i64);
-                                    mem.write_u32(addr, rel as u32)?;
-                                }
-                                _ => {
-                                    return Err(FixupError::BadOpcode {
-                                        opcode,
-                                        offset: pos - 1,
-                                    })
-                                }
+                            let is_bind = (threaded & (1u64 << 62)) != 0;
+                            let next = ((threaded >> 51) & 0x7ff) * 8;
+                            if is_bind || !threaded_table.is_empty() && (threaded & (1u64 << 62) != 0 || threaded < 0x10000) {
+                                let ordinal = (threaded & 0xffff) as usize;
+                                let entry = threaded_table
+                                    .get(ordinal)
+                                    .cloned()
+                                    .ok_or(FixupError::BadChainedHeader("threaded bind ordinal"))?;
+                                let resolved = resolver.resolve(
+                                    entry.lib_ordinal,
+                                    &entry.symbol,
+                                    entry.addend,
+                                    entry.ty,
+                                )?;
+                                let value = resolved.wrapping_add(entry.addend as u64);
+                                mem.write_u64(addr, value)?;
+                                records.push(record(
+                                    seg_index,
+                                    chain_offset,
+                                    &entry.symbol,
+                                    entry.lib_ordinal,
+                                    entry.addend,
+                                    entry.ty,
+                                    entry.weak,
+                                ));
+                            } else {
+                                // Threaded rebase inside the chain: low 51 bits hold
+                                // target vmaddr (with optional high8 in bits 43..51).
+                                let target = threaded & 0x0007_ffff_ffff_ffff;
+                                let value = target.wrapping_add(slide as u64);
+                                mem.write_u64(addr, value)?;
                             }
-                            records.push(record(
-                                seg_index,
-                                chain_offset,
-                                &sym,
-                                lib_ordinal,
-                                addend,
-                                ty,
-                                weak,
-                            ));
                             if next == 0 {
                                 break;
                             }
@@ -372,6 +402,19 @@ pub fn apply_bind(
             | BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB
             | BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED
             | BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB => {
+                if opcode == BIND_OPCODE_DO_BIND
+                    && in_threaded_table
+                    && threaded_table.len() < threaded_table_capacity
+                {
+                    threaded_table.push(ThreadedBindEntry {
+                        symbol: symbol.clone(),
+                        lib_ordinal,
+                        addend,
+                        ty,
+                        weak: sym_weak,
+                    });
+                    continue;
+                }
                 let (count, skip, extra) = match opcode {
                     BIND_OPCODE_DO_BIND => (1u64, 0u64, 0u64),
                     BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB => {
@@ -398,8 +441,16 @@ pub fn apply_bind(
                         }
                         _ => return Err(FixupError::BadOpcode { opcode, offset: pos }),
                     }
-                    records.push(record(seg_index, seg_offset, &symbol, lib_ordinal, addend, ty, weak));
-                    seg_offset += 8 + skip;
+                    records.push(record(
+                        seg_index,
+                        seg_offset,
+                        &symbol,
+                        lib_ordinal,
+                        addend,
+                        ty,
+                        sym_weak,
+                    ));
+                    seg_offset = seg_offset.wrapping_add(8 + skip);
                     let _ = extra;
                 }
             }

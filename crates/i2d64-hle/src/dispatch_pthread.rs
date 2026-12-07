@@ -512,25 +512,45 @@ pub fn s_dlopen(env: &mut Environment, regs: &mut Regs) {
     log_dbg!("dlopen({:?})", path_str);
     // Try loading a real bundled framework/dylib if present in the app bundle.
     if !path_str.is_empty() {
+        let mut candidates = vec![std::path::PathBuf::from(&path_str)];
         if let Some(bundle) = env.app_bundle.clone() {
             let rel = path_str
                 .strip_prefix("@rpath/")
                 .or_else(|| path_str.strip_prefix("@executable_path/"))
                 .or_else(|| path_str.strip_prefix("@loader_path/"))
                 .unwrap_or(&path_str);
-            for candidate in [bundle.join("Frameworks").join(rel), bundle.join(rel)] {
-                if candidate.is_file() {
-                    if let Ok(bytes) = std::fs::read(&candidate) {
-                        let opts = i2d64_core::loader::LoadOptions {
-                            patch_code: true,
-                            app_bundle: Some(bundle.clone()),
-                        };
-                        if let Ok(idx) =
-                            i2d64_core::loader::load_main(env, &candidate, &bytes, &opts)
-                        {
-                            regs.set_ret_int((0x5000_0000 + idx) as u64);
-                            return;
+            candidates.push(bundle.join("Frameworks").join(rel));
+            candidates.push(bundle.join(rel));
+        }
+        for candidate in candidates {
+            if candidate.is_file() {
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    let opts = i2d64_core::loader::LoadOptions {
+                        patch_code: true,
+                        app_bundle: env.app_bundle.clone(),
+                    };
+                    if let Ok(idx) =
+                        i2d64_core::loader::load_dylib(env, &candidate, &bytes, &opts)
+                    {
+                        crate::objc::run_pending_objc_loads(env);
+                        let inits = env
+                            .images
+                            .get(idx)
+                            .map(|i| i.init_functions.clone())
+                            .unwrap_or_default();
+                        for func in inits {
+                            let mut iregs = Regs::new();
+                            let stack_top = env.threads.current_stack_top();
+                            let _ = abi::call_guest_function(
+                                env,
+                                func,
+                                &mut iregs,
+                                &[],
+                                stack_top,
+                            );
                         }
+                        regs.set_ret_int((0x5000_0000 + idx) as u64);
+                        return;
                     }
                 }
             }

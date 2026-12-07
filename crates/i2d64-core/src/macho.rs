@@ -825,6 +825,216 @@ impl MachO {
             .iter()
             .any(|s| s.name.starts_with("$s") || s.name.starts_with("_$s"))
     }
+
+    /// Look up an indirect symbol table entry (`LC_DYSYMTAB` `indirect_symoff`)
+    /// returning `(symbol_name, lib_ordinal, is_weak)`.
+    pub fn indirect_symbol_entry(
+        &self,
+        data: &[u8],
+        indirect_index: u32,
+    ) -> Option<(String, i64, bool)> {
+        let (symtab, dysym) = (self.symtab?, self.dysymtab?);
+        if indirect_index >= dysym.nindirectsyms {
+            return None;
+        }
+        let entry_off = dysym.indirect_symoff as usize + (indirect_index as usize) * 4;
+        let sym_index = u32le(data, entry_off).ok()?;
+        // INDIRECT_SYMBOL_LOCAL (0x80000000) or INDIRECT_SYMBOL_ABS (0x40000000)
+        if sym_index & 0xc000_0000 != 0 || sym_index >= symtab.nsyms {
+            return None;
+        }
+        let name = self.symbol_name(data, &symtab, sym_index)?;
+        if name.is_empty() {
+            return None;
+        }
+        let nlist_off = symtab.symoff as usize + (sym_index as usize) * 16;
+        let n_desc = data
+            .get(nlist_off + 6..nlist_off + 8)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .unwrap_or(0);
+        // N_WEAK_REF = 0x0040, N_WEAK_DEF = 0x0080
+        let is_weak = (n_desc & 0x00c0) != 0;
+        let lib_ordinal = self.symbol_lib_ordinal(data, &symtab, sym_index);
+        Some((name, lib_ordinal, is_weak))
+    }
+
+    /// Parse either a 64-bit (`MH_MAGIC_64`) or 32-bit (`0xfeed_face`) Mach-O
+    /// slice for inspection and pre-flight reporting (so 32-bit `arm32` apps
+    /// still show full segment/dylib/encryption/minos details in the UI).
+    pub fn parse_for_inspection(data: &[u8]) -> Result<MachO, MachOError> {
+        let magic = u32le(data, 0)?;
+        if magic == MH_MAGIC_64 {
+            return Self::parse(data);
+        }
+        if magic != 0xfeed_face {
+            return Err(MachOError::BadMagic(magic));
+        }
+        let cputype = u32le(data, 4)?;
+        let cpusubtype = u32le(data, 8)?;
+        let filetype = u32le(data, 12)?;
+        let ncmds = u32le(data, 16)? as usize;
+        let sizeofcmds = u32le(data, 20)? as usize;
+        let flags = u32le(data, 24)?;
+
+        let mut macho = MachO {
+            cputype,
+            cpusubtype,
+            filetype,
+            flags,
+            segments: Vec::new(),
+            id_name: None,
+            dylibs: Vec::new(),
+            rpaths: Vec::new(),
+            dyld_info: None,
+            chained_fixups: None,
+            exports_trie: None,
+            symtab: None,
+            dysymtab: None,
+            encryption: EncryptionInfo::default(),
+            entry_point: None,
+            entry_is_unixthread: false,
+            minos: None,
+            uuid: None,
+            code_signature: None,
+            function_starts: None,
+        };
+
+        let header_size = 28usize; // mach_header (32-bit) is 28 bytes
+        let cmds_end = header_size
+            .checked_add(sizeofcmds)
+            .ok_or(MachOError::Truncated("load commands"))?;
+        if cmds_end > data.len() {
+            return Err(MachOError::Truncated("load commands"));
+        }
+
+        let mut off = header_size;
+        for index in 0..ncmds {
+            let cmd = u32le(data, off)?;
+            let cmdsize = u32le(data, off + 4)? as usize;
+            if cmdsize < 8 || off + cmdsize > cmds_end {
+                return Err(MachOError::BadLoadCommand {
+                    index,
+                    cmd,
+                    cmdsize: cmdsize as u32,
+                });
+            }
+            match cmd {
+                0x1 => {
+                    // LC_SEGMENT (32-bit): cmd(4), cmdsize(4), segname(16),
+                    // vmaddr(4), vmsize(4), fileoff(4), filesize(4),
+                    // maxprot(4), initprot(4), nsects(4), flags(4) = 56 bytes
+                    if cmdsize >= 56 {
+                        let name = fixed_name(data, off + 8, 16);
+                        let vmaddr = u32le(data, off + 24)? as u64;
+                        let vmsize = u32le(data, off + 28)? as u64;
+                        let fileoff = u32le(data, off + 32)? as u64;
+                        let filesize = u32le(data, off + 36)? as u64;
+                        let maxprot = u32le(data, off + 40)? as i32;
+                        let initprot = u32le(data, off + 44)? as i32;
+                        let nsects = u32le(data, off + 48)? as usize;
+                        let seg_flags = u32le(data, off + 52)?;
+                        let mut sections = Vec::new();
+                        let mut soff = off + 56;
+                        for _ in 0..nsects {
+                            if soff + 68 > off + cmdsize {
+                                break;
+                            }
+                            sections.push(Section {
+                                name: fixed_name(data, soff, 16),
+                                segment: fixed_name(data, soff + 16, 16),
+                                addr: u32le(data, soff + 32)? as u64,
+                                size: u32le(data, soff + 36)? as u64,
+                                offset: u32le(data, soff + 40)?,
+                                align: u32le(data, soff + 44)?,
+                                flags: u32le(data, soff + 56)?,
+                                reserved1: u32le(data, soff + 60)?,
+                                reserved2: u32le(data, soff + 64)?,
+                                reserved3: 0,
+                            });
+                            soff += 68;
+                        }
+                        macho.segments.push(Segment {
+                            name,
+                            vmaddr,
+                            vmsize,
+                            fileoff,
+                            filesize,
+                            maxprot,
+                            initprot,
+                            flags: seg_flags,
+                            sections,
+                        });
+                    }
+                }
+                LC_ID_DYLIB => {
+                    let name_off = u32le(data, off + 8)? as usize;
+                    macho.id_name = Some(cstr(data, off + name_off)?);
+                }
+                LC_LOAD_DYLIB | LC_LOAD_WEAK_DYLIB | LC_REEXPORT_DYLIB | LC_LOAD_UPWARD_DYLIB => {
+                    let name_off = u32le(data, off + 8)? as usize;
+                    let name = cstr(data, off + name_off)?;
+                    let ordinal = macho.dylibs.len() as i64 + 1;
+                    macho.dylibs.push(DylibRef {
+                        ordinal,
+                        name,
+                        weak: cmd == LC_LOAD_WEAK_DYLIB,
+                        reexport: cmd == LC_REEXPORT_DYLIB,
+                    });
+                }
+                LC_RPATH => {
+                    let name_off = u32le(data, off + 8)? as usize;
+                    macho.rpaths.push(cstr(data, off + name_off)?);
+                }
+                LC_MAIN => {
+                    let entryoff = u64le(data, off + 8)?;
+                    macho.entry_point = Some(entryoff);
+                    macho.entry_is_unixthread = false;
+                }
+                LC_UNIXTHREAD => {
+                    // arm32 thread state: r0..r15; pc is r15 (index 15).
+                    let pc = u32le(data, off + 16 + 15 * 4).unwrap_or(0) as u64;
+                    macho.entry_point = Some(pc);
+                    macho.entry_is_unixthread = true;
+                }
+                0x21 | LC_ENCRYPTION_INFO_64 => {
+                    // LC_ENCRYPTION_INFO (0x21) or LC_ENCRYPTION_INFO_64 (0x2c)
+                    macho.encryption = EncryptionInfo {
+                        cryptoff: u32le(data, off + 8)?,
+                        cryptsize: u32le(data, off + 12)?,
+                        cryptid: u32le(data, off + 16)?,
+                    };
+                }
+                LC_VERSION_MIN_IPHONEOS => {
+                    let v = u32le(data, off + 8)?;
+                    macho.minos = Some(((v >> 16) & 0xffff, (v >> 8) & 0xff, v & 0xff));
+                }
+                LC_BUILD_VERSION => {
+                    let v = u32le(data, off + 12)?;
+                    if macho.minos.is_none() {
+                        macho.minos = Some(((v >> 16) & 0xffff, (v >> 8) & 0xff, v & 0xff));
+                    }
+                }
+                LC_UUID => {
+                    let mut uuid = [0u8; 16];
+                    if let Some(bytes) = data.get(off + 8..off + 24) {
+                        uuid.copy_from_slice(bytes);
+                    }
+                    macho.uuid = Some(uuid);
+                }
+                LC_SYMTAB => {
+                    macho.symtab = Some(Symtab {
+                        symoff: u32le(data, off + 8)?,
+                        nsyms: u32le(data, off + 12)?,
+                        stroff: u32le(data, off + 16)?,
+                        strsize: u32le(data, off + 20)?,
+                    });
+                }
+                _ => {}
+            }
+            off += cmdsize;
+        }
+        Ok(macho)
+    }
 }
 
 /// Look up `name` in a dyld export trie. Returns the preferred

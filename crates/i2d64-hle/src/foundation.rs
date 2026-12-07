@@ -490,8 +490,101 @@ fn hm_nsbundle_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _
     regs.set_ret_int(b);
 }
 
-fn hm_nsbundle_path(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let p = crate::state(env).foundation.bundle_path.clone();
+fn hm_nsbundle_with_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let path_ns = regs.x[2];
+    let path = crate::state(env)
+        .objc
+        .read_nsstring(path_ns)
+        .unwrap_or_default();
+    let b = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSBundle")
+    };
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&b) {
+        o.str_val = Some(path);
+    }
+    regs.set_ret_int(b);
+}
+
+fn hm_nsbundle_load(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let bpath = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.str_val.clone())
+        .unwrap_or_else(|| crate::state(env).foundation.bundle_path.clone());
+    let dir = std::path::Path::new(&bpath);
+    if dir.is_dir() {
+        let stem = dir
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let candidate = dir.join(&stem);
+        if candidate.is_file() {
+            if let Ok(bytes) = std::fs::read(&candidate) {
+                let opts = i2d64_core::loader::LoadOptions {
+                    patch_code: true,
+                    app_bundle: env.app_bundle.clone().or_else(|| Some(dir.to_path_buf())),
+                };
+                if let Ok(idx) = i2d64_core::loader::load_dylib(env, &candidate, &bytes, &opts) {
+                    crate::objc::run_pending_objc_loads(env);
+                    let inits = env
+                        .images
+                        .get(idx)
+                        .map(|i| i.init_functions.clone())
+                        .unwrap_or_default();
+                    for func in inits {
+                        let mut iregs = Regs::new();
+                        let stack_top = env.threads.current_stack_top();
+                        let _ = i2d64_core::abi::call_guest_function(
+                            env,
+                            func,
+                            &mut iregs,
+                            &[],
+                            stack_top,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    regs.set_ret_int(1);
+}
+
+fn hm_nsbundle_principal_class(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let bpath = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.str_val.clone())
+        .unwrap_or_default();
+    let stem = std::path::Path::new(&bpath)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "NSObject".to_string());
+    let cls = crate::state(env).objc.ensure_class(&stem, Some("NSObject"));
+    regs.set_ret_int(cls);
+}
+
+fn hm_nsbundle_class_named(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let name_ns = regs.x[2];
+    let name = crate::state(env)
+        .objc
+        .read_nsstring(name_ns)
+        .unwrap_or_else(|| "NSObject".to_string());
+    let cls = crate::state(env).objc.ensure_class(&name, Some("NSObject"));
+    regs.set_ret_int(cls);
+}
+
+fn hm_nsbundle_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let p = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.str_val.clone())
+        .unwrap_or_else(|| crate::state(env).foundation.bundle_path.clone());
     let ns = crate::state(env).objc.alloc_nsstring(&p);
     regs.set_ret_int(ns);
 }
@@ -515,10 +608,11 @@ fn hm_nsbundle_path_for_resource(
     env: &mut Environment,
     regs: &mut Regs,
     _recv: GuestUSize,
-    _sel: &str,
+    sel: &str,
 ) {
     let name_ns = regs.x[2];
     let ext_ns = regs.x[3];
+    let subdir_ns = if sel.contains("inDirectory:") { regs.x[4] } else { 0 };
     let name = crate::state(env)
         .objc
         .read_nsstring(name_ns)
@@ -527,15 +621,55 @@ fn hm_nsbundle_path_for_resource(
         .objc
         .read_nsstring(ext_ns)
         .unwrap_or_default();
+    let subdir = if subdir_ns != 0 {
+        crate::state(env).objc.read_nsstring(subdir_ns).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let bundle = crate::state(env).foundation.bundle_path.clone();
     let filename = if ext.is_empty() {
-        name
+        name.clone()
     } else {
         format!("{name}.{ext}")
     };
-    let full = format!("{bundle}/{filename}");
+    let base_dir = if subdir.is_empty() {
+        bundle.clone()
+    } else {
+        format!("{bundle}/{subdir}")
+    };
+    let full = format!("{base_dir}/{filename}");
+    if std::path::Path::new(&bundle).is_dir() {
+        let candidates = [
+            full.clone(),
+            format!("{base_dir}/{name}@2x.{ext}"),
+            format!("{base_dir}/{name}@3x.{ext}"),
+            format!("{bundle}/Base.lproj/{filename}"),
+            format!("{bundle}/en.lproj/{filename}"),
+        ];
+        for cand in &candidates {
+            if std::path::Path::new(cand).exists() {
+                let ns = crate::state(env).objc.alloc_nsstring(cand);
+                regs.set_ret_int(ns);
+                return;
+            }
+        }
+    }
     let ns = crate::state(env).objc.alloc_nsstring(&full);
     regs.set_ret_int(ns);
+}
+
+fn hm_nsbundle_info_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let key_ns = regs.x[2];
+    let key = crate::state(env).objc.read_nsstring(key_ns).unwrap_or_default();
+    hm_nsbundle_info_dict(env, regs, recv, "infoDictionary");
+    let dict = regs.x[0];
+    let val = crate::state(env)
+        .objc
+        .objects
+        .get(&dict)
+        .and_then(|o| o.dict_val.get(&key).copied())
+        .unwrap_or(0);
+    regs.set_ret_int(val);
 }
 
 fn hm_nsbundle_url_for_resource(
@@ -1159,6 +1293,43 @@ pub fn init(env: &mut Environment) {
         "bundleForClass:",
         MethodImp::Host(hm_nsbundle_main),
     );
+    objc.add_class_method(
+        "NSBundle",
+        "bundleWithPath:",
+        MethodImp::Host(hm_nsbundle_with_path),
+    );
+    objc.add_instance_method(
+        "NSBundle",
+        "initWithPath:",
+        MethodImp::Host(hm_nsbundle_with_path),
+    );
+    objc.add_class_method(
+        "NSBundle",
+        "bundleWithURL:",
+        MethodImp::Host(hm_nsbundle_with_path),
+    );
+    objc.add_instance_method(
+        "NSBundle",
+        "initWithURL:",
+        MethodImp::Host(hm_nsbundle_with_path),
+    );
+    objc.add_instance_method("NSBundle", "load", MethodImp::Host(hm_nsbundle_load));
+    objc.add_instance_method(
+        "NSBundle",
+        "loadAndReturnError:",
+        MethodImp::Host(hm_nsbundle_load),
+    );
+    objc.add_instance_method("NSBundle", "isLoaded", MethodImp::Host(hm_nsbundle_load));
+    objc.add_instance_method(
+        "NSBundle",
+        "principalClass",
+        MethodImp::Host(hm_nsbundle_principal_class),
+    );
+    objc.add_instance_method(
+        "NSBundle",
+        "classNamed:",
+        MethodImp::Host(hm_nsbundle_class_named),
+    );
     objc.add_instance_method("NSBundle", "bundlePath", MethodImp::Host(hm_nsbundle_path));
     objc.add_instance_method(
         "NSBundle",
@@ -1179,6 +1350,16 @@ pub fn init(env: &mut Environment) {
         "NSBundle",
         "infoDictionary",
         MethodImp::Host(hm_nsbundle_info_dict),
+    );
+    objc.add_instance_method(
+        "NSBundle",
+        "localizedInfoDictionary",
+        MethodImp::Host(hm_nsbundle_info_dict),
+    );
+    objc.add_instance_method(
+        "NSBundle",
+        "objectForInfoDictionaryKey:",
+        MethodImp::Host(hm_nsbundle_info_key),
     );
     objc.add_instance_method(
         "NSBundle",

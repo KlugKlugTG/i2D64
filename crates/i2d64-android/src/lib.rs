@@ -200,16 +200,33 @@ fn load_executable_bytes(path: &Path, info: &i2d64_ipa::AppInfo) -> Result<Vec<u
             }
         }
         Err(format!("executable '{}' not found in {}", info.executable_name, path.display()))
-    } else if ext == "ipa" || ext == "tipa" {
+    } else if ext == "ipa" || ext == "tipa" || ext == "zip" {
         let mut archive = i2d64_ipa::zip::FileZipArchive::open(path).map_err(|e| e.to_string())?;
         let entry = if info.bundle_rel_path.is_empty() {
             info.executable_name.clone()
         } else {
             format!("{}/{}", info.bundle_rel_path, info.executable_name)
         };
-        archive
-            .read_entry(&entry, 512 * 1024 * 1024)
-            .map_err(|e| e.to_string())
+        if let Ok(bytes) = archive.read_entry(&entry, 512 * 1024 * 1024) {
+            return Ok(bytes);
+        }
+        let all_names: Vec<String> = archive.entry_names().map(|s| s.to_string()).collect();
+        for cand in &all_names {
+            if cand.contains("/Frameworks/") || cand.contains("/PlugIns/") || cand.ends_with('/') {
+                continue;
+            }
+            if let Ok(hdr) = archive.read_entry_prefix(cand, 16) {
+                if hdr.len() >= 4 {
+                    let m = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                    if matches!(m, 0xfeed_facf | 0xfeed_face | 0xbeba_feca | 0xcafe_babe) {
+                        if let Ok(bytes) = archive.read_entry(cand, 512 * 1024 * 1024) {
+                            return Ok(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        Err(format!("executable '{}' not found in archive", entry))
     } else {
         std::fs::read(path).map_err(|e| e.to_string())
     }
@@ -224,7 +241,7 @@ fn parse_main_macho(data: &[u8]) -> Result<(i2d64_core::macho::ArchReport, MachO
         .or_else(|| report.slices.first().copied())
         .ok_or_else(|| "no Mach-O slices".to_string())?;
     let bytes = slice_bytes(data, &slice).ok_or_else(|| "slice out of bounds".to_string())?;
-    let macho = MachO::parse(bytes).map_err(|e| e.to_string())?;
+    let macho = MachO::parse_for_inspection(bytes).map_err(|e| e.to_string())?;
     Ok((report, macho))
 }
 
@@ -1009,6 +1026,7 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
     let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut env = Environment::new(settings);
         env.panic_on_stop = true;
+        env.sandbox_root = sandbox_home.clone();
         env.app_bundle = Some(app_dir.clone());
         i2d64_hle::register_all(&mut env);
         i2d64_hle::foundation::configure_bundle(
@@ -1028,12 +1046,13 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
         match load_main(&mut env, &exec_path, &exec_bytes, &opts) {
             Ok(_main_idx) => {
                 i2d64_log::log_info!(
-                    "loaded {} Mach-O image(s); invoking initializers + LC_MAIN",
+                    "loaded {} Mach-O image(s); invoking ObjC +load, initializers & LC_MAIN",
                     env.images.len()
                 );
                 if let Ok(mut fb) = display_buffer().lock() {
                     fb.status_line = format!("Running {}", info.title);
                 }
+                i2d64_hle::objc::run_pending_objc_loads(&mut env);
                 let args = vec![exec_path.to_string_lossy().to_string()];
                 let env_vars = vec![
                     format!("HOME={}", sandbox_home.to_string_lossy()),

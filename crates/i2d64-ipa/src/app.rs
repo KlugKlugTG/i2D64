@@ -136,8 +136,8 @@ fn extract_icon_from_assets_car(car: &[u8]) -> Option<Image> {
             }
             if let Some(end) = end_pos {
                 if let Ok(img) = png::decode(&car[i..end]) {
-                    let is_square = img.width.abs_diff(img.height) <= 4;
-                    if is_square && img.width >= 29 && img.width <= 1024 {
+                    let is_square = img.width.abs_diff(img.height) <= 8;
+                    if is_square && img.width >= 28 && img.width <= 1024 {
                         let replace = match &best {
                             None => true,
                             Some(cur) => img.width > cur.width,
@@ -151,57 +151,90 @@ fn extract_icon_from_assets_car(car: &[u8]) -> Option<Image> {
                 continue;
             }
         }
-        // Also check Apple CoreTheme "CELM" ("MLEC" LE) raw/zlib BGRA renditions.
-        if i >= 184 && i + 36 <= car.len() && &car[i..i + 4] == b"MLEC" {
-            // CSI header starts 184 bytes before CELM ("ISTC" in LE = "CTSI"):
-            // +12: width (u32), +16: height (u32)
-            let csi = i - 184;
-            let csi_w = u32::from_le_bytes([car[csi + 12], car[csi + 13], car[csi + 14], car[csi + 15]]);
-            let csi_h = u32::from_le_bytes([car[csi + 16], car[csi + 17], car[csi + 18], car[csi + 19]]);
-            let looks_like_icon = csi_w == csi_h && (40..=256).contains(&csi_w);
-            let comp_type = u32::from_le_bytes([car[i + 8], car[i + 9], car[i + 10], car[i + 11]]);
-            let payload_len = u32::from_le_bytes([car[i + 12], car[i + 13], car[i + 14], car[i + 15]]) as usize;
-            let payload_start = i + 16;
-            if looks_like_icon && payload_len > 0 && payload_len <= 512 * 1024 && payload_start + payload_len <= car.len() {
-                let payload = &car[payload_start..payload_start + payload_len];
-                let decoded_raw = if comp_type == 0 {
-                    Some(payload.to_vec())
-                } else {
-                    crate::inflate::zlib_decompress(payload, 1024 * 1024 * 4)
-                        .or_else(|_| crate::inflate::inflate(payload, 1024 * 1024 * 4))
-                        .ok()
-                };
-                if let Some(raw) = decoded_raw {
-                    for &dim in &[180u32, 167, 152, 120, 114, 87, 80, 76, 60, 58, 57, 40] {
-                        let expected = (dim * dim * 4) as usize;
-                        // Row stride in CoreTheme is aligned to 64 bytes or tightly packed.
-                        let aligned_row = ((dim * 4 + 63) & !63) as usize;
-                        let expected_aligned = aligned_row * dim as usize;
-                        if raw.len() == expected || raw.len() == expected_aligned {
-                            let stride = if raw.len() == expected_aligned { aligned_row } else { (dim * 4) as usize };
-                            let mut rgba = vec![0u8; expected];
-                            for y in 0..dim as usize {
-                                for x in 0..dim as usize {
-                                    let s = y * stride + x * 4;
-                                    let d = (y * dim as usize + x) * 4;
-                                    let (b, g, r, a) = (raw[s], raw[s + 1], raw[s + 2], raw[s + 3]);
-                                    rgba[d] = r;
-                                    rgba[d + 1] = g;
-                                    rgba[d + 2] = b;
-                                    rgba[d + 3] = a;
+        // Check CoreTheme "CTSI" ("ISTC" in file bytes) header followed by "CELM" ("MLEC" LE).
+        if i + 200 <= car.len() && &car[i..i + 4] == b"ISTC" {
+            let csi_w = u32::from_le_bytes([car[i + 12], car[i + 13], car[i + 14], car[i + 15]]);
+            let csi_h = u32::from_le_bytes([car[i + 16], car[i + 17], car[i + 18], car[i + 19]]);
+            let looks_like_icon = csi_w == csi_h && (28..=1024).contains(&csi_w);
+            if looks_like_icon {
+                let search_end = (i + 384).min(car.len().saturating_sub(16));
+                let mut m = i + 176;
+                while m <= search_end {
+                    if &car[m..m + 4] == b"MLEC" {
+                        let comp_type = u32::from_le_bytes([car[m + 8], car[m + 9], car[m + 10], car[m + 11]]);
+                        let payload_len = u32::from_le_bytes([car[m + 12], car[m + 13], car[m + 14], car[m + 15]]) as usize;
+                        let payload_start = m + 16;
+                        if payload_len > 0
+                            && payload_len <= 4 * 1024 * 1024
+                            && payload_start + payload_len <= car.len()
+                        {
+                            let payload = &car[payload_start..payload_start + payload_len];
+                            if let Some(img) = decode_icon(payload) {
+                                let replace = match &best {
+                                    None => true,
+                                    Some(cur) => img.width > cur.width,
+                                };
+                                if replace {
+                                    best = Some(img);
+                                }
+                                break;
+                            }
+                            let decoded_raw = if comp_type == 0 {
+                                Some(payload.to_vec())
+                            } else {
+                                crate::inflate::zlib_decompress(payload, 1024 * 1024 * 4)
+                                    .or_else(|_| crate::inflate::inflate(payload, 1024 * 1024 * 4))
+                                    .ok()
+                            };
+                            if let Some(raw) = decoded_raw {
+                                let dim = csi_w;
+                                let expected = (dim * dim * 4) as usize;
+                                let aligned_row = ((dim * 4 + 63) & !63) as usize;
+                                let expected_aligned = aligned_row * dim as usize;
+                                let aligned_row32 = ((dim * 4 + 31) & !31) as usize;
+                                let expected_aligned32 = aligned_row32 * dim as usize;
+                                if raw.len() == expected
+                                    || raw.len() == expected_aligned
+                                    || raw.len() == expected_aligned32
+                                {
+                                    let stride = if raw.len() == expected_aligned {
+                                        aligned_row
+                                    } else if raw.len() == expected_aligned32 {
+                                        aligned_row32
+                                    } else {
+                                        (dim * 4) as usize
+                                    };
+                                    let mut rgba = vec![0u8; expected];
+                                    for y in 0..dim as usize {
+                                        for x in 0..dim as usize {
+                                            let s = y * stride + x * 4;
+                                            let d = (y * dim as usize + x) * 4;
+                                            let (b, g, r, a) =
+                                                (raw[s], raw[s + 1], raw[s + 2], raw[s + 3]);
+                                            rgba[d] = r;
+                                            rgba[d + 1] = g;
+                                            rgba[d + 2] = b;
+                                            rgba[d + 3] = a;
+                                        }
+                                    }
+                                    let img = Image {
+                                        width: dim,
+                                        height: dim,
+                                        rgba,
+                                    };
+                                    let replace = match &best {
+                                        None => true,
+                                        Some(cur) => img.width > cur.width,
+                                    };
+                                    if replace {
+                                        best = Some(img);
+                                    }
                                 }
                             }
-                            let img = Image { width: dim, height: dim, rgba };
-                            let replace = match &best {
-                                None => true,
-                                Some(cur) => img.width > cur.width,
-                            };
-                            if replace {
-                                best = Some(img);
-                            }
-                            break;
                         }
+                        break;
                     }
+                    m += 4;
                 }
             }
         }
@@ -784,11 +817,30 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
         }
     }
     if icon.is_none() {
-        for art in ["iTunesArtwork@2x", "iTunesArtwork", "iTunesArtwork.png", "iTunesArtwork.jpg"] {
+        for art in [
+            "iTunesArtwork@3x",
+            "iTunesArtwork@2x",
+            "iTunesArtwork",
+            "iTunesArtwork.png",
+            "iTunesArtwork.jpg",
+        ] {
             if let Ok(bytes) = archive.read_entry(art, MAX_ICON_BYTES) {
                 if let Some(img) = decode_icon(&bytes) {
                     icon = Some(img);
                     break;
+                }
+            }
+        }
+    }
+    if icon.is_none() {
+        for entry_name in &all_names {
+            let base = entry_name.rsplit('/').next().unwrap_or(entry_name);
+            if base.to_ascii_lowercase().starts_with("itunesartwork") {
+                if let Ok(bytes) = archive.read_entry(entry_name, MAX_ICON_BYTES) {
+                    if let Some(img) = decode_icon(&bytes) {
+                        icon = Some(img);
+                        break;
+                    }
                 }
             }
         }
@@ -799,7 +851,7 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
         } else {
             format!("{app_prefix}/Assets.car")
         };
-        if let Ok(car_bytes) = archive.read_entry(&car_path, 16 * 1024 * 1024) {
+        if let Ok(car_bytes) = archive.read_entry(&car_path, 32 * 1024 * 1024) {
             icon = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 extract_icon_from_assets_car(&car_bytes)
             }))
@@ -809,29 +861,62 @@ pub fn scan_ipa(ipa_path: &Path) -> Result<AppInfo, AppError> {
     }
     if icon.is_none() {
         let mut tried = 0usize;
+        let mut rect_fallback: Option<Image> = None;
         for rel in &available {
-            if tried >= 24 {
+            if tried >= 64 {
                 break;
             }
             let lower = rel.to_ascii_lowercase();
             let top_level = !rel.contains('/');
-            let looks_like_icon = top_level || lower.contains("icon") || lower.contains("logo");
-            if looks_like_icon && (lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+            let looks_like_icon = top_level
+                || lower.contains("icon")
+                || lower.contains("logo")
+                || lower.contains("launch")
+                || lower.contains("default")
+                || lower.contains("splash");
+            if looks_like_icon
+                && (lower.ends_with(".png")
+                    || lower.ends_with(".jpg")
+                    || lower.ends_with(".jpeg"))
+            {
                 tried += 1;
                 let path = if app_prefix.is_empty() {
                     rel.clone()
                 } else {
                     format!("{app_prefix}/{rel}")
                 };
-                if let Ok(bytes) = archive.read_entry(&path, 2 * 1024 * 1024) {
+                if let Ok(bytes) = archive.read_entry(&path, 4 * 1024 * 1024) {
                     if let Some(img) = decode_icon(&bytes) {
-                        if img.width.abs_diff(img.height) <= 8 && img.width >= 29 {
+                        if img.width.abs_diff(img.height) <= 12 && img.width >= 28 {
                             icon = Some(img);
                             break;
+                        } else if rect_fallback.is_none() && img.width >= 48 && img.height >= 48 {
+                            let side = img.width.min(img.height);
+                            let x0 = (img.width - side) / 2;
+                            let y0 = (img.height - side) / 2;
+                            let mut sq = vec![0u8; (side * side * 4) as usize];
+                            for y in 0..side {
+                                for x in 0..side {
+                                    let p = img.pixel(x0 + x, y0 + y);
+                                    let dst = ((y * side + x) * 4) as usize;
+                                    sq[dst..dst + 4].copy_from_slice(&p);
+                                }
+                            }
+                            rect_fallback = Some(
+                                Image {
+                                    width: side,
+                                    height: side,
+                                    rgba: sq,
+                                }
+                                .scaled(256),
+                            );
                         }
                     }
                 }
             }
+        }
+        if icon.is_none() {
+            icon = rect_fallback;
         }
     }
 

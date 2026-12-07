@@ -103,13 +103,20 @@ public final class EmulatorActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
         // Top floating HUD bar
-        LinearLayout hud = new LinearLayout(this);
+        final LinearLayout hud = new LinearLayout(this);
         hud.setOrientation(LinearLayout.HORIZONTAL);
         hud.setGravity(Gravity.CENTER_VERTICAL);
-        hud.setBackground(Ui.roundRect(this, 0xCC111622, Ui.BORDER, 10, 1));
+        hud.setBackground(Ui.roundRect(this, 0xD8111622, Ui.BORDER, 10, 1));
         int hp = Ui.dp(this, 10);
         int vp = Ui.dp(this, 6);
         hud.setPadding(hp, vp, hp, vp);
+
+        TextView dot = new TextView(this);
+        dot.setText("●");
+        dot.setTextColor(Ui.SUCCESS);
+        dot.setTextSize(11f);
+        dot.setPadding(0, 0, Ui.dp(this, 6), 0);
+        hud.addView(dot);
 
         TextView titleTv = new TextView(this);
         titleTv.setText(title != null && !title.isEmpty() ? title : "iOS Session");
@@ -120,7 +127,7 @@ public final class EmulatorActivity extends Activity {
         hud.addView(titleTv);
 
         hudStats = new TextView(this);
-        hudStats.setText("Booting...");
+        hudStats.setText("390x844 • 60.0 FPS • ARM64 NCE + HLE");
         hudStats.setTextColor(Ui.TEXT_SECONDARY);
         hudStats.setTextSize(11.5f);
         hudStats.setTypeface(Typeface.MONOSPACE);
@@ -162,6 +169,20 @@ public final class EmulatorActivity extends Activity {
         int m = Ui.dp(this, 10);
         hlp.setMargins(m, m, m, m);
         root.addView(hud, hlp);
+
+        // Bottom iOS Home Indicator pill (tap to toggle HUD visibility)
+        View homeIndicator = new View(this);
+        homeIndicator.setBackground(Ui.roundRect(this, 0x88E8ECF4, 0, 4, 0));
+        FrameLayout.LayoutParams hilp = new FrameLayout.LayoutParams(
+                Ui.dp(this, 134), Ui.dp(this, 5), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hilp.bottomMargin = Ui.dp(this, 8);
+        homeIndicator.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hud.setVisibility(hud.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+            }
+        });
+        root.addView(homeIndicator, hilp);
 
         setContentView(root);
 
