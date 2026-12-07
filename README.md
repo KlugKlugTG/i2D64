@@ -2,7 +2,7 @@
   <img src="docs/assets/logo.png" alt="i2D64 logo" width="128" height="128">
   <h1>i2D64</h1>
   <p><strong>Run iOS apps on Android.</strong></p>
-  <p>A HyperHLE-style high-level emulator written in Rust: native ARM64 execution with<br>
+  <p>An iOS emulator written in Rust: native ARM64 execution with<br>
   reimplemented iOS system libraries — no CPU emulation, no hypervisor.</p>
 </div>
 
@@ -20,9 +20,7 @@
 ## What is i2D64?
 
 i2D64 loads iOS **Mach-O** binaries directly on ARM64 Android and satisfies their
-calls to iOS system libraries with host implementations written in Rust — the same
-philosophy as [HyperHLE](https://github.com/hyperhopper/HyperHLE) for the PlayStation 2,
-applied to iOS apps. Because both sides are ARM64, guest code runs at native speed;
+calls to iOS system libraries with host implementations written in Rust — Because both sides are ARM64, guest code runs at native speed;
 the emulator's job is loading, relocation and library behaviour, not instruction translation.
 
 The project is in early development. The loading/inspection pipeline is functional today;
