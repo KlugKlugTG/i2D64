@@ -341,6 +341,8 @@ pub struct GraphicsState {
     pub bound_mtl_tex: GuestUSize,
     pub bound_mtl_vbuf: GuestUSize,
     pub bound_mtl_vcount: usize,
+    pub splash_screens: Vec<GuestTexture>,
+    pub splash_frames_elapsed: u32,
 }
 
 impl GraphicsState {
@@ -363,7 +365,7 @@ impl GraphicsState {
             shared_app: 0,
             key_window: 0,
             app_delegate: 0,
-            clear_color: [18, 22, 34, 255],
+            clear_color: [0, 0, 0, 255],
             has_custom_clear: false,
             draw_calls: 0,
             textures: HashMap::new(),
@@ -377,8 +379,129 @@ impl GraphicsState {
             bound_mtl_tex: 0,
             bound_mtl_vbuf: 0,
             bound_mtl_vcount: 0,
+            splash_screens: Vec::new(),
+            splash_frames_elapsed: 0,
         }
     }
+}
+
+/// Discover up to 2 splash screens from the `.app` bundle (`Default*.png`,
+/// `LaunchImage*.png`, `Splash*.png`, or centered app icon fallback) and
+/// immediately blit the first splash screen to `display_buffer()`.
+pub fn preload_bundle_splash_screens(app_dir: &std::path::Path) -> Vec<GuestTexture> {
+    let mut splash_candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut icon_candidates: Vec<std::path::PathBuf> = Vec::new();
+
+    if let Ok(rd) = std::fs::read_dir(app_dir) {
+        let mut entries: Vec<std::path::PathBuf> =
+            rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        entries.sort_by(|a, b| {
+            let an = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let bn = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let a_hi = an.contains("@3x") || an.contains("@2x") || an.contains("568h");
+            let b_hi = bn.contains("@3x") || bn.contains("@2x") || bn.contains("568h");
+            b_hi.cmp(&a_hi).then_with(|| an.cmp(bn))
+        });
+
+        for path in entries {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_img = lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg");
+            if !is_img {
+                continue;
+            }
+            if lower.starts_with("default")
+                || lower.starts_with("launchimage")
+                || lower.starts_with("launchscreen")
+                || lower.starts_with("splash")
+                || lower.contains("launch")
+                || lower.contains("splash")
+            {
+                splash_candidates.push(path);
+            } else if lower.contains("icon") {
+                icon_candidates.push(path);
+            }
+        }
+    }
+
+    let mut splashes: Vec<GuestTexture> = Vec::new();
+    let mut seen_signatures: Vec<(u32, u32, u8, u8)> = Vec::new();
+
+    for path in splash_candidates {
+        if splashes.len() >= 2 {
+            break;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let decoded = i2d64_ipa::png::decode(&bytes).or_else(|_| {
+            i2d64_ipa::jpeg::decode(&bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng)
+        });
+        if let Ok(img) = decoded {
+            if img.width < 64 || img.height < 64 || img.rgba.len() < 16 {
+                continue;
+            }
+            let mid = (img.rgba.len() / 2) & !3;
+            let sig = (
+                img.width,
+                img.height,
+                img.rgba[0],
+                img.rgba.get(mid).copied().unwrap_or(0),
+            );
+            if seen_signatures.contains(&sig) {
+                continue;
+            }
+            seen_signatures.push(sig);
+            splashes.push(GuestTexture {
+                width: img.width,
+                height: img.height,
+                pixel_format: 70,
+                rgba: img.rgba,
+            });
+        }
+    }
+
+    // If the bundle had no explicit Default/LaunchImage/Splash files, compose a
+    // clean iOS launch screen with the app's icon centered on a black canvas.
+    if splashes.is_empty() {
+        for path in icon_candidates {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let decoded = i2d64_ipa::png::decode(&bytes).or_else(|_| {
+                i2d64_ipa::jpeg::decode(&bytes).map_err(|_| i2d64_ipa::png::PngError::NotPng)
+            });
+            if let Ok(icon) = decoded {
+                let mut canvas = DisplayBuffer::new(393, 852);
+                canvas.clear(0, 0, 0, 255);
+                let icon_size = 128i32;
+                let dx = (393 - icon_size) / 2;
+                let dy = (852 - icon_size) / 2;
+                canvas.blit_rgba(&icon.rgba, icon.width, icon.height, dx, dy, icon_size, icon_size);
+                splashes.push(GuestTexture {
+                    width: canvas.width,
+                    height: canvas.height,
+                    pixel_format: 70,
+                    rgba: canvas.rgba,
+                });
+                break;
+            }
+        }
+    }
+
+    if let Some(first) = splashes.first() {
+        if let Ok(mut fb) = display_buffer().lock() {
+            let fw = fb.width as i32;
+            let fh = fb.height as i32;
+            fb.clear(0, 0, 0, 255);
+            fb.blit_rgba(&first.rgba, first.width, first.height, 0, 0, fw, fh);
+            fb.frame_number = 1;
+        }
+    }
+
+    splashes
 }
 
 // ---------------------------------------------------------------------------
@@ -862,18 +985,122 @@ pub fn s_glBindTexture(env: &mut Environment, regs: &mut Regs) {
     crate::state(env).graphics.bound_gl_tex = tex;
 }
 
+fn decode_gl_pixels(
+    env: &Environment,
+    pixels_ptr: GuestUSize,
+    w: u32,
+    h: u32,
+    format: u32,
+    ty: u32,
+) -> Option<Vec<u8>> {
+    if pixels_ptr < 0x10000 {
+        return None;
+    }
+    let count = (w as usize).saturating_mul(h as usize);
+    let bpp = match (format, ty) {
+        (_, 0x8363 | 0x8033 | 0x8034) => 2usize, // RGB565 / RGBA4444 / RGBA5551
+        (0x1907, 0x1401) => 3,                   // GL_RGB + GL_UNSIGNED_BYTE
+        (0x1906 | 0x1909, 0x1401) => 1,          // GL_ALPHA / GL_LUMINANCE
+        (0x190a, 0x1401) => 2,                   // GL_LUMINANCE_ALPHA
+        _ => 4,                                  // GL_RGBA / GL_BGRA
+    };
+    let byte_len = count.saturating_mul(bpp);
+    if !env.memory.is_mapped(pixels_ptr, byte_len as GuestUSize) {
+        return None;
+    }
+    let raw = unsafe { crate::guest_read(pixels_ptr, byte_len) };
+    let mut out = vec![0u8; count * 4];
+    match (format, ty) {
+        (_, 0x8363) => {
+            // GL_UNSIGNED_SHORT_5_6_5
+            for i in 0..count {
+                let p = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let r = (((p >> 11) & 0x1f) * 255 / 31) as u8;
+                let g = (((p >> 5) & 0x3f) * 255 / 63) as u8;
+                let b = ((p & 0x1f) * 255 / 31) as u8;
+                out[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        (_, 0x8033) => {
+            // GL_UNSIGNED_SHORT_4_4_4_4
+            for i in 0..count {
+                let p = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let r = (((p >> 12) & 0xf) * 17) as u8;
+                let g = (((p >> 8) & 0xf) * 17) as u8;
+                let b = (((p >> 4) & 0xf) * 17) as u8;
+                let a = ((p & 0xf) * 17) as u8;
+                out[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        }
+        (_, 0x8034) => {
+            // GL_UNSIGNED_SHORT_5_5_5_1
+            for i in 0..count {
+                let p = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                let r = (((p >> 11) & 0x1f) * 255 / 31) as u8;
+                let g = (((p >> 6) & 0x1f) * 255 / 31) as u8;
+                let b = (((p >> 1) & 0x1f) * 255 / 31) as u8;
+                let a = if (p & 1) != 0 { 255 } else { 0 };
+                out[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+            }
+        }
+        (0x1907, _) => {
+            // GL_RGB
+            for i in 0..count {
+                out[i * 4] = raw[i * 3];
+                out[i * 4 + 1] = raw[i * 3 + 1];
+                out[i * 4 + 2] = raw[i * 3 + 2];
+                out[i * 4 + 3] = 255;
+            }
+        }
+        (0x80e1, _) => {
+            // GL_BGRA_EXT
+            for i in 0..count {
+                out[i * 4] = raw[i * 4 + 2];
+                out[i * 4 + 1] = raw[i * 4 + 1];
+                out[i * 4 + 2] = raw[i * 4];
+                out[i * 4 + 3] = raw[i * 4 + 3];
+            }
+        }
+        (0x1909, _) => {
+            // GL_LUMINANCE
+            for i in 0..count {
+                let l = raw[i];
+                out[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, 255]);
+            }
+        }
+        (0x1906, _) => {
+            // GL_ALPHA
+            for i in 0..count {
+                let a = raw[i];
+                out[i * 4..i * 4 + 4].copy_from_slice(&[255, 255, 255, a]);
+            }
+        }
+        (0x190a, _) => {
+            // GL_LUMINANCE_ALPHA
+            for i in 0..count {
+                let l = raw[i * 2];
+                let a = raw[i * 2 + 1];
+                out[i * 4..i * 4 + 4].copy_from_slice(&[l, l, l, a]);
+            }
+        }
+        _ => {
+            out.copy_from_slice(&raw);
+        }
+    }
+    Some(out)
+}
+
 pub fn s_glTexImage2D(env: &mut Environment, regs: &mut Regs) {
     let w = (regs.arg_int(3) as u32).clamp(1, 2048);
     let h = (regs.arg_int(4) as u32).clamp(1, 2048);
+    let format = regs.arg_int(6) as u32;
+    let ty = regs.arg_int(7) as u32;
     let pixels_ptr = regs.arg_int(8);
     let bound = crate::state(env).graphics.bound_gl_tex;
     if bound != 0 {
         let len = (w * h * 4) as usize;
-        let rgba = if pixels_ptr >= 0x10000 && env.memory.is_mapped(pixels_ptr, len as GuestUSize) {
-            unsafe { crate::guest_read(pixels_ptr, len) }
-        } else {
-            vec![0u8; len]
-        };
+        let rgba = decode_gl_pixels(env, pixels_ptr, w, h, format, ty)
+            .unwrap_or_else(|| vec![0u8; len]);
         crate::state(env).graphics.gl_textures.insert(
             bound,
             GuestTexture {
@@ -891,16 +1118,16 @@ pub fn s_glTexSubImage2D(env: &mut Environment, regs: &mut Regs) {
     let yoff = regs.arg_int(3) as u32;
     let w = (regs.arg_int(4) as u32).clamp(1, 2048);
     let h = (regs.arg_int(5) as u32).clamp(1, 2048);
+    let format = regs.arg_int(6) as u32;
+    let ty = regs.arg_int(7) as u32;
     let pixels_ptr = regs.arg_int(8);
     let bound = crate::state(env).graphics.bound_gl_tex;
     if bound == 0 || pixels_ptr < 0x10000 {
         return;
     }
-    let len = (w * h * 4) as usize;
-    if !env.memory.is_mapped(pixels_ptr, len as GuestUSize) {
+    let Some(sub_rgba) = decode_gl_pixels(env, pixels_ptr, w, h, format, ty) else {
         return;
-    }
-    let sub_rgba = unsafe { crate::guest_read(pixels_ptr, len) };
+    };
     let gfx = &mut crate::state(env).graphics;
     if let Some(tex) = gfx.gl_textures.get_mut(&bound) {
         for sy in 0..h {
@@ -983,13 +1210,40 @@ pub fn s_glGetIntegerv(_env: &mut Environment, regs: &mut Regs) {
     let pname = regs.arg_int(0) as u32;
     let out = regs.arg_int(1);
     if out != 0 {
-        let val: u32 = match pname {
-            0x0d33 => 4096, // GL_MAX_TEXTURE_SIZE
-            0x8869 => 16,   // GL_MAX_VERTEX_ATTRIBS
-            0x8dfa => 1,    // GL_SHADER_COMPILER
-            _ => 4,
-        };
-        unsafe { guest_write_u32(out, val) };
+        match pname {
+            0x0ba2 | 0x0c10 => {
+                // GL_VIEWPORT / GL_SCISSOR_BOX -> 4 ints: [x, y, width, height]
+                let (w, h) = display_buffer()
+                    .lock()
+                    .map(|fb| (fb.width, fb.height))
+                    .unwrap_or((393, 852));
+                unsafe {
+                    guest_write_u32(out, 0);
+                    guest_write_u32(out + 4, 0);
+                    guest_write_u32(out + 8, w);
+                    guest_write_u32(out + 12, h);
+                }
+            }
+            0x0d33 | 0x851c | 0x84e8 => {
+                // GL_MAX_TEXTURE_SIZE / GL_MAX_CUBE_MAP_TEXTURE_SIZE / GL_MAX_RENDERBUFFER_SIZE
+                unsafe { guest_write_u32(out, 4096) };
+            }
+            0x8869 | 0x8872 | 0x8b4d => {
+                // GL_MAX_VERTEX_ATTRIBS / GL_MAX_TEXTURE_IMAGE_UNITS / GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS
+                unsafe { guest_write_u32(out, 16) };
+            }
+            0x8dfa => {
+                // GL_SHADER_COMPILER
+                unsafe { guest_write_u32(out, 1) };
+            }
+            0x8ca6 | 0x8ca7 => {
+                // GL_FRAMEBUFFER_BINDING / GL_RENDERBUFFER_BINDING
+                unsafe { guest_write_u32(out, 1) };
+            }
+            _ => {
+                unsafe { guest_write_u32(out, 4) };
+            }
+        }
     }
 }
 
@@ -1216,9 +1470,21 @@ fn hm_uiwindow_make_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize
         .and_then(|o| o.props.get("rootViewController").copied())
     {
         if vc != 0 {
-            let _ = msg_send_0(env, vc, "viewDidLoad");
-            let _ = msg_send_1(env, vc, "viewWillAppear:", 0);
-            let _ = msg_send_1(env, vc, "viewDidAppear:", 0);
+            let _ = msg_send_0(env, vc, "view");
+            let already_appeared = crate::state(env)
+                .objc
+                .objects
+                .get(&vc)
+                .and_then(|o| o.props.get("appeared").copied())
+                .unwrap_or(0)
+                != 0;
+            if !already_appeared {
+                if let Some(o) = crate::state(env).objc.objects.get_mut(&vc) {
+                    o.props.insert("appeared".to_string(), 1);
+                }
+                let _ = msg_send_1(env, vc, "viewWillAppear:", 0);
+                let _ = msg_send_1(env, vc, "viewDidAppear:", 0);
+            }
         }
     }
     regs.set_ret_int(0);
@@ -1236,12 +1502,46 @@ fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: 
             return;
         }
     }
-    let v = crate::state(env).objc.alloc_object("UIView");
+    let default_v = crate::state(env).objc.alloc_object("UIView");
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
-        o.props.insert("view".to_string(), v);
+        o.props.insert("view".to_string(), default_v);
     }
-    let _ = msg_send_0(env, recv, "viewDidLoad");
-    regs.set_ret_int(v);
+    let has_guest_load_view = {
+        let objc = &crate::state(env).objc;
+        objc.objects
+            .get(&recv)
+            .and_then(|o| objc.classes.get(&o.class_name))
+            .and_then(|cls| cls.instance_methods.get("loadView"))
+            .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
+            .unwrap_or(false)
+    };
+    if has_guest_load_view {
+        let _ = msg_send_0(env, recv, "loadView");
+    }
+    let final_v = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("view").copied())
+        .filter(|&v| v != 0)
+        .unwrap_or(default_v);
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.props.insert("view".to_string(), final_v);
+    }
+    let already_loaded = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("viewLoaded").copied())
+        .unwrap_or(0)
+        != 0;
+    if !already_loaded {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.props.insert("viewLoaded".to_string(), 1);
+        }
+        let _ = msg_send_0(env, recv, "viewDidLoad");
+    }
+    regs.set_ret_int(final_v);
 }
 
 fn hm_uicolor_rgba(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -1390,8 +1690,25 @@ fn hm_uiimage_scale(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
     let _argc = regs.arg_int(0);
     let _argv = regs.arg_int(1);
-    let _principal_ns = regs.arg_int(2);
+    let principal_ns = regs.arg_int(2);
     let delegate_ns = regs.arg_int(3);
+
+    if crate::state(env).graphics.splash_screens.is_empty() {
+        if let Some(bundle_dir) = env.app_bundle.clone() {
+            let splashes = preload_bundle_splash_screens(&bundle_dir);
+            crate::state(env).graphics.splash_screens = splashes;
+        }
+    }
+
+    let principal_cls_name = crate::state(env)
+        .objc
+        .read_nsstring(principal_ns)
+        .unwrap_or_default();
+    if !principal_cls_name.is_empty() && principal_cls_name != "UIApplication" {
+        let custom_app = crate::state(env).objc.alloc_object(&principal_cls_name);
+        crate::state(env).graphics.shared_app = custom_app;
+        let _ = msg_send_0(env, custom_app, "init");
+    }
 
     let mut delegate_cls_name = crate::state(env)
         .objc
@@ -1431,7 +1748,8 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
     crate::state(env).graphics.key_window = default_win;
     let _ = msg_send_1(env, delegate, "setWindow:", default_win);
 
-    // If there is a guest UIViewController subclass (from Storyboard/NIB), instantiate it.
+    // If there is a guest UIViewController subclass (from Storyboard/NIB), remember it
+    // as a fallback ONLY if `didFinishLaunching` does not set up its own rootViewController/views.
     let guest_vc_cls = crate::state(env)
         .objc
         .classes
@@ -1453,21 +1771,67 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         app,
         opts_dict,
     );
-    let _ = msg_send_2(
-        env,
-        delegate,
-        "application:didFinishLaunchingWithOptions:",
-        app,
-        opts_dict,
-    );
-    let _ = msg_send_1(env, delegate, "applicationDidFinishLaunching:", app);
 
-    if let Some(vc_name) = guest_vc_cls {
-        let vc = crate::state(env).objc.alloc_object(&vc_name);
-        let _ = msg_send_0(env, vc, "init");
-        let _ = msg_send_0(env, vc, "view");
-        let _ = msg_send_1(env, vc, "viewWillAppear:", 0);
-        let _ = msg_send_1(env, vc, "viewDidAppear:", 0);
+    let has_launch_with_opts = crate::state(env)
+        .objc
+        .classes
+        .get(&delegate_cls_name)
+        .and_then(|c| c.instance_methods.get("application:didFinishLaunchingWithOptions:"))
+        .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
+        .unwrap_or(false);
+    if has_launch_with_opts {
+        let _ = msg_send_2(
+            env,
+            delegate,
+            "application:didFinishLaunchingWithOptions:",
+            app,
+            opts_dict,
+        );
+    } else {
+        let _ = msg_send_2(
+            env,
+            delegate,
+            "application:didFinishLaunchingWithOptions:",
+            app,
+            opts_dict,
+        );
+        let _ = msg_send_1(env, delegate, "applicationDidFinishLaunching:", app);
+    }
+
+    let key_win = crate::state(env).graphics.key_window;
+    let existing_root_vc = crate::state(env)
+        .objc
+        .objects
+        .get(&key_win)
+        .and_then(|o| o.props.get("rootViewController").copied())
+        .unwrap_or(0);
+    let has_display_links = !crate::state(env).graphics.display_links.is_empty();
+    let has_views = !crate::state(env).graphics.views.is_empty();
+
+    if existing_root_vc != 0 {
+        let _ = msg_send_0(env, existing_root_vc, "view");
+        let already_appeared = crate::state(env)
+            .objc
+            .objects
+            .get(&existing_root_vc)
+            .and_then(|o| o.props.get("appeared").copied())
+            .unwrap_or(0)
+            != 0;
+        if !already_appeared {
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&existing_root_vc) {
+                o.props.insert("appeared".to_string(), 1);
+            }
+            let _ = msg_send_1(env, existing_root_vc, "viewWillAppear:", 0);
+            let _ = msg_send_1(env, existing_root_vc, "viewDidAppear:", 0);
+        }
+    } else if !has_display_links && !has_views {
+        if let Some(vc_name) = guest_vc_cls {
+            let vc = crate::state(env).objc.alloc_object(&vc_name);
+            let _ = msg_send_0(env, vc, "init");
+            let _ = msg_send_0(env, vc, "view");
+            let _ = msg_send_1(env, vc, "viewWillAppear:", 0);
+            let _ = msg_send_1(env, vc, "viewDidAppear:", 0);
+        }
     }
 
     let _ = msg_send_1(env, delegate, "applicationDidBecomeActive:", app);
@@ -1581,64 +1945,45 @@ fn deliver_touch(env: &mut Environment, t: TouchInput) {
 }
 
 pub fn composite_frame(env: &mut Environment) {
-    let app_name = env.app_name.clone();
-    let bundle_id = crate::state(env).foundation.bundle_id.clone();
-    let img_count = env.images.len();
-    let objc_cls_count = crate::state(env).objc.classes.len();
+    let splash_frames = {
+        let gfx = &mut crate::state(env).graphics;
+        gfx.splash_frames_elapsed = gfx.splash_frames_elapsed.saturating_add(1);
+        gfx.splash_frames_elapsed
+    };
     let gfx = &crate::state(env).graphics;
     let has_clear = gfx.has_custom_clear;
     let clear_col = gfx.clear_color;
     let draw_calls = gfx.draw_calls;
-    let vk_gpu = gfx.vk_info.gpu_name.clone();
     let views: Vec<ViewNode> = gfx.views.values().cloned().collect();
     let textures_clone = gfx.textures.clone();
+    let splash_count = gfx.splash_screens.len().min(2);
+    let active_splash = if splash_count > 0 {
+        let frames_per_splash = 45u32;
+        let idx = ((splash_frames.saturating_sub(1)) / frames_per_splash) as usize;
+        if idx < splash_count {
+            gfx.splash_screens.get(idx).cloned()
+        } else if draw_calls == 0 && views.is_empty() && !has_clear {
+            gfx.splash_screens.get(splash_count - 1).cloned()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     if let Ok(mut fb) = display_buffer().lock() {
         fb.frame_number += 1;
-        if !has_clear && draw_calls == 0 {
-            // Render dark slate canvas + live guest runtime status and any UIViews
-            fb.clear(14, 18, 28, 255);
-            let w = fb.width as i32;
-            // Top accent header bar
-            fb.fill_rect(0, 0, w, 54, [24, 30, 46, 255]);
-            fb.fill_rect(0, 52, w, 2, [255, 85, 0, 255]);
-            fb.draw_text(16, 18, &app_name.to_ascii_uppercase(), 2, [255, 255, 255, 255]);
-
-            // Runtime status card
-            fb.fill_rect(16, 74, w - 32, 136, [22, 28, 42, 255]);
-            fb.draw_text(28, 88, "IOS 64-BIT HLE RUNTIME ACTIVE", 1, [56, 189, 248, 255]);
-            fb.draw_text(28, 106, &format!("RENDERER: {}", vk_gpu), 1, [200, 212, 230, 255]);
-            fb.draw_text(
-                28,
-                124,
-                &format!("BUNDLE: {}", bundle_id),
-                1,
-                [160, 174, 198, 255],
-            );
-            fb.draw_text(
-                28,
-                142,
-                &format!("IMAGES: {}  OBJC CLASSES: {}", img_count, objc_cls_count),
-                1,
-                [160, 174, 198, 255],
-            );
-            let fnum = fb.frame_number;
-            fb.draw_text(
-                28,
-                160,
-                &format!("FRAME: {}  DRAW CALLS: {}", fnum, draw_calls),
-                1,
-                [16, 185, 129, 255],
-            );
-            fb.draw_text(
-                28,
-                182,
-                "TOUCH INPUT & DISPLAYLINK 60HZ ACTIVE",
-                1,
-                [140, 155, 180, 255],
-            );
-        } else if has_clear && draw_calls == 0 {
+        if let Some(splash) = active_splash {
+            let fw = fb.width as i32;
+            let fh = fb.height as i32;
+            fb.clear(0, 0, 0, 255);
+            fb.blit_rgba(&splash.rgba, splash.width, splash.height, 0, 0, fw, fh);
+            return;
+        }
+        if has_clear && draw_calls == 0 {
             fb.clear(clear_col[0], clear_col[1], clear_col[2], clear_col[3]);
+        } else if !has_clear && draw_calls == 0 && views.is_empty() {
+            fb.clear(0, 0, 0, 255);
         }
 
         // Composite any UIKit views created by the guest

@@ -102,17 +102,15 @@ pub fn read_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, FixupError> {
     loop {
         let byte = *data.get(*pos).ok_or(FixupError::TruncatedStream)?;
         *pos += 1;
-        if shift >= 64 {
+        if shift < 64 {
+            result |= ((byte & 0x7f) as u64) << shift;
+        } else if shift > 70 {
             return Err(FixupError::Overflow);
         }
-        result |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 {
             return Ok(result);
         }
         shift += 7;
-        if shift >= 64 {
-            return Err(FixupError::Overflow);
-        }
     }
 }
 
@@ -122,16 +120,17 @@ pub fn read_sleb128(data: &[u8], pos: &mut usize) -> Result<i64, FixupError> {
     loop {
         let byte = *data.get(*pos).ok_or(FixupError::TruncatedStream)?;
         *pos += 1;
-        result |= (((byte & 0x7f) as i64) << shift) as i64;
+        if shift < 64 {
+            result |= ((byte & 0x7f) as i64) << shift;
+        } else if shift > 70 {
+            return Err(FixupError::Overflow);
+        }
         shift += 7;
         if byte & 0x80 == 0 {
             if shift < 64 && (byte & 0x40) != 0 {
                 result |= -1i64 << shift;
             }
             return Ok(result);
-        }
-        if shift >= 64 {
-            return Err(FixupError::Overflow);
         }
     }
 }
@@ -150,6 +149,8 @@ const REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB: u8 = 0x70;
 const REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB: u8 = 0x80;
 
 const REBASE_TYPE_POINTER: u8 = 1;
+const REBASE_TYPE_TEXT_ABSOLUTE32: u8 = 2;
+const REBASE_TYPE_TEXT_PCREL32: u8 = 3;
 
 /// Apply a classic rebase stream. `segment_bases` are the *runtime*
 /// addresses of each segment; the slide is added to stored values.
@@ -176,10 +177,10 @@ pub fn apply_rebase(
                 seg_offset = read_uleb128(stream, &mut pos)?;
             }
             REBASE_OPCODE_ADD_ADDR_ULEB => {
-                seg_offset += read_uleb128(stream, &mut pos)?;
+                seg_offset = seg_offset.wrapping_add(read_uleb128(stream, &mut pos)?);
             }
             REBASE_OPCODE_ADD_ADDR_IMM_SCALED => {
-                seg_offset += imm as u64 * 8;
+                seg_offset = seg_offset.wrapping_add(imm as u64 * 8);
             }
             REBASE_OPCODE_DO_REBASE_IMM_TIMES
             | REBASE_OPCODE_DO_REBASE_ULEB_TIMES
@@ -190,9 +191,8 @@ pub fn apply_rebase(
                     REBASE_OPCODE_DO_REBASE_IMM_TIMES => (imm as u64, 0u64, 0u64),
                     REBASE_OPCODE_DO_REBASE_ULEB_TIMES => (read_uleb128(stream, &mut pos)?, 0, 0),
                     REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB => {
-                        let c = read_uleb128(stream, &mut pos)?;
-                        let a = read_uleb128(stream, &mut pos)?;
-                        (c, 0, a)
+                        // Rebase 1 pointer at current offset, then advance by 8 + ULEB.
+                        (1, 0, read_uleb128(stream, &mut pos)?)
                     }
                     _ => {
                         let c = read_uleb128(stream, &mut pos)?;
@@ -207,11 +207,15 @@ pub fn apply_rebase(
                             let old = mem.read_u64(addr)?;
                             mem.write_u64(addr, old.wrapping_add(slide as u64))?;
                         }
+                        REBASE_TYPE_TEXT_ABSOLUTE32 | REBASE_TYPE_TEXT_PCREL32 => {
+                            let old = mem.read_u32(addr)?;
+                            mem.write_u32(addr, old.wrapping_add(slide as u32))?;
+                        }
                         _ => return Err(FixupError::BadOpcode { opcode, offset: pos }),
                     }
-                    seg_offset += 8 + skip;
+                    seg_offset = seg_offset.wrapping_add(8 + skip);
                 }
-                seg_offset += extra_add;
+                seg_offset = seg_offset.wrapping_add(extra_add);
             }
             _ => return Err(FixupError::BadOpcode { opcode, offset: pos - 1 }),
         }
@@ -1159,5 +1163,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(arena.get_u64(runtime_base + 0x20), target + 0x9000);
+    }
+
+    #[test]
+    fn rebase_do_rebase_add_addr_uleb_single_operand() {
+        let base = 0x2000_0000u64;
+        let slide = 0x5000i64;
+        let mut arena = Arena::new(base, 0x1000);
+        arena.put_u64(base + 0x10, 0x1000_0100);
+        arena.put_u64(base + 0x38, 0x1000_0200);
+        let stream = [
+            REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER,
+            REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | 0,
+            0x10,
+            REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB,
+            0x20, // extra = 0x20 -> next offset = 0x10 + 8 + 0x20 = 0x38
+            REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1,
+            REBASE_OPCODE_DONE,
+        ];
+        apply_rebase(&mut arena, &[base], &stream, slide).unwrap();
+        assert_eq!(arena.get_u64(base + 0x10), 0x1000_5100);
+        assert_eq!(arena.get_u64(base + 0x38), 0x1000_5200);
     }
 }

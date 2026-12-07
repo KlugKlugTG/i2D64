@@ -162,6 +162,15 @@ public final class NativeBridge {
         }
     }
 
+    public static String pollCrashReport() {
+        if (!LOADED) return "";
+        try {
+            return nativePollCrashReport();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     public static void glSurfaceCreated() {
         if (!LOADED) return;
         try {
@@ -213,6 +222,8 @@ public final class NativeBridge {
     public static native void nativeSendTouch(int phase, float x, float y, int pointerId);
 
     public static native String nativeGetSessionStats();
+
+    public static native String nativePollCrashReport();
 
     public static native void nativeGlSurfaceCreated();
 

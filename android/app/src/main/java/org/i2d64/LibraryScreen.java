@@ -526,26 +526,19 @@ public final class LibraryScreen {
 
     private static String buildGameLogReport(AppEntry e) {
         StringBuilder sb = new StringBuilder();
-        sb.append("== GAME BUNDLE INFO ==\n");
-        sb.append("Title: ").append(e.title).append("\n");
-        sb.append("Bundle ID: ").append(e.bundleId.isEmpty() ? "(none)" : e.bundleId).append("\n");
-        sb.append("Executable: ").append(e.executable).append("\n");
-        sb.append("Architecture: ").append(e.displayArch()).append(" (").append(e.archBadge).append(")\n");
-        sb.append("Source Path: ").append(e.sourcePath).append("\n\n");
-
-        String checks = NativeBridge.launchCheck(e.sourcePath);
-        if (checks != null && !checks.trim().isEmpty()) {
-            sb.append("== PRE-FLIGHT CHECK ==\n").append(checks.trim()).append("\n\n");
+        sb.append("Game: ").append(e.title);
+        if (!e.bundleId.isEmpty()) {
+            sb.append(" (").append(e.bundleId).append(")");
         }
-
-        String inspect = NativeBridge.inspectApp(e.sourcePath);
-        if (inspect != null && !inspect.trim().isEmpty()) {
-            sb.append("== MACH-O & DYLIB INSPECTOR ==\n").append(inspect.trim()).append("\n\n");
-        }
+        sb.append("\nArchitecture: ").append(e.displayArch()).append("\n\n");
 
         String runtimeLogs = NativeBridge.getLogs();
         if (runtimeLogs != null && !runtimeLogs.trim().isEmpty()) {
             sb.append(runtimeLogs.trim()).append("\n");
+        }
+        if (!e.hasArm64) {
+            sb.append("\n=== CRASH HANDLER ===\n");
+            sb.append("WHY IT CRASHED: The game is 32bit not 64bit.\n");
         }
         return sb.toString();
     }

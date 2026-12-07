@@ -15,7 +15,6 @@
 //! [is_hle_library].
 
 use crate::abi::HostFn;
-use i2d64_log::log_warn;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -55,11 +54,9 @@ impl DyldRegistry {
     }
 
     /// Register one host function. Returns its dispatcher index.
-    /// Re-registering the same name keeps the first implementation
-    /// and warns (duplicate registration is a bug in our tables).
+    /// Re-registering the same name keeps the first implementation.
     pub fn register(&mut self, name: &str, func: HostFn) -> u32 {
         if let Some(&existing) = self.by_name.get(name) {
-            log_warn!("duplicate HLE registration for {name}; keeping first");
             return existing;
         }
         let index = self.by_index.len() as u32;

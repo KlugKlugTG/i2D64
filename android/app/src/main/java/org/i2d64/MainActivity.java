@@ -1,6 +1,10 @@
 package org.i2d64;
 
 import android.app.Activity;
+import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -12,7 +16,9 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * Main host activity for the i2D64 Android frontend.
@@ -22,11 +28,16 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     private static final int REQ_PICK_IPA = 1001;
     private static final int REQ_PICK_FOLDER = 1002;
+    private static volatile String pendingCrashReport = null;
 
     private FrameLayout contentFrame;
     private final TextView[] tabLabels = new TextView[4];
     private final View[] tabIndicators = new View[4];
     private int activeTab = 0;
+
+    public static void setPendingCrashReport(String report) {
+        pendingCrashReport = report;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -58,6 +69,140 @@ public final class MainActivity extends Activity {
         if (activeTab == 0) {
             LibraryScreen.refresh(this);
         }
+        String crash = pendingCrashReport;
+        if (crash == null || crash.isEmpty()) {
+            crash = NativeBridge.pollCrashReport();
+        }
+        if (crash != null && !crash.isEmpty()) {
+            pendingCrashReport = null;
+            showCrashHandlerDialog(this, crash);
+        }
+    }
+
+    public static void showCrashHandlerDialog(final Activity a, String rawReport) {
+        if (a == null || rawReport == null || rawReport.isEmpty()) return;
+
+        String appTitle = "Game";
+        String reason = rawReport;
+        String details = rawReport;
+        int firstTab = rawReport.indexOf('\t');
+        if (firstTab >= 0) {
+            appTitle = rawReport.substring(0, firstTab);
+            int secondTab = rawReport.indexOf('\t', firstTab + 1);
+            if (secondTab >= 0) {
+                reason = rawReport.substring(firstTab + 1, secondTab);
+                details = rawReport.substring(secondTab + 1);
+            } else {
+                reason = rawReport.substring(firstTab + 1);
+            }
+        }
+
+        final Dialog d = new Dialog(a, android.R.style.Theme_Black_NoTitleBar);
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        if (d.getWindow() != null) {
+            d.getWindow().setLayout(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT);
+        }
+
+        LinearLayout box = new LinearLayout(a);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(Ui.BG_PRIMARY);
+        int p = Ui.dp(a, 16);
+        box.setPadding(p, p, p, p);
+
+        // Top Header Bar
+        LinearLayout topBar = new LinearLayout(a);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView badge = Ui.badge(a, "CRASH HANDLER", 0xFF3B1D1D, Ui.DANGER);
+        topBar.addView(badge);
+
+        TextView hdrTitle = Ui.title(a, appTitle, 16f);
+        hdrTitle.setPadding(Ui.dp(a, 10), 0, Ui.dp(a, 10), 0);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        topBar.addView(hdrTitle, hlp);
+
+        TextView closeBtn = Ui.button(a, "Close", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                d.dismiss();
+            }
+        });
+        topBar.addView(closeBtn);
+        box.addView(topBar);
+
+        // Prominent "Why It Crashed" Summary Card
+        LinearLayout reasonCard = Ui.card(a);
+        reasonCard.setBackground(Ui.roundRect(a, 0xFF221419, Ui.DANGER, 10, 1));
+        TextView whyHdr = Ui.sectionHeader(a, "WHY THE GAME CRASHED");
+        whyHdr.setPadding(0, 0, 0, Ui.dp(a, 6));
+        whyHdr.setTextColor(0xFFFCA5A5);
+        reasonCard.addView(whyHdr);
+
+        TextView reasonTv = new TextView(a);
+        reasonTv.setText(reason);
+        reasonTv.setTextColor(0xFFFFFFFF);
+        reasonTv.setTextSize(15f);
+        reasonTv.setTypeface(Typeface.DEFAULT_BOLD);
+        reasonTv.setTextIsSelectable(true);
+        reasonCard.addView(reasonTv);
+        box.addView(reasonCard);
+
+        // Diagnostic Crash Report & End-of-Log View
+        final String fullCopyText = "Game: " + appTitle + "\nWhy it crashed: " + reason + "\n\n" + details;
+        final TextView detailsTv = Ui.mono(a, details);
+        detailsTv.setTextIsSelectable(true);
+
+        ScrollView sv = new ScrollView(a);
+        sv.setFillViewport(true);
+        sv.setBackground(Ui.roundRect(a, Ui.BG_SURFACE, Ui.BORDER, 10, 1));
+        int sp = Ui.dp(a, 12);
+        sv.setPadding(sp, sp, sp, sp);
+        sv.addView(detailsTv);
+
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        slp.topMargin = Ui.dp(a, 8);
+        slp.bottomMargin = Ui.dp(a, 12);
+        box.addView(sv, slp);
+
+        // Bottom Action Buttons
+        LinearLayout actions = new LinearLayout(a);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView copyBtn = Ui.button(a, "Copy Crash Report", true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                ClipboardManager cm = (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("i2d64-crash-report", fullCopyText));
+                    Toast.makeText(a, "Crash report copied", Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        LinearLayout.LayoutParams cbp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        cbp.rightMargin = Ui.dp(a, 8);
+        actions.addView(copyBtn, cbp);
+
+        if (a instanceof MainActivity) {
+            TextView logsBtn = Ui.button(a, "Open Logs Tab", false, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    d.dismiss();
+                    ((MainActivity) a).openLogsTab();
+                }
+            });
+            actions.addView(logsBtn);
+        }
+
+        box.addView(actions);
+        d.setContentView(box);
+        d.show();
     }
 
     private void configureStatusBar() {
