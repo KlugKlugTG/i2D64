@@ -7,6 +7,8 @@ public final class NativeBridge {
 
     private static final boolean LOADED;
     private static final String LOAD_ERROR;
+    private static volatile int glWidth = 390;
+    private static volatile int glHeight = 844;
 
     static {
         boolean ok = false;
@@ -30,6 +32,153 @@ public final class NativeBridge {
 
     public static String getLoadError() {
         return LOAD_ERROR;
+    }
+
+    public static String version() {
+        if (!LOADED) return "0.1.0";
+        try {
+            String info = nativeCoreInfo();
+            return (info != null && !info.isEmpty()) ? info : "0.1.0";
+        } catch (Throwable t) {
+            return "0.1.0";
+        }
+    }
+
+    public static String deviceModels() {
+        if (!LOADED) return "";
+        try {
+            return nativeDeviceModels();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String scanLibrary(String root) {
+        if (!LOADED) return "";
+        try {
+            return nativeScanLibrary(root);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String loadIcon(String path) {
+        if (!LOADED) return "";
+        try {
+            return nativeLoadIcon(path);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String inspectApp(String path) {
+        if (!LOADED) return "";
+        try {
+            return nativeInspectApp(path);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String launchCheck(String path) {
+        if (!LOADED) return "";
+        try {
+            return nativeLaunchCheck(path);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String getLogs() {
+        if (!LOADED) return LOAD_ERROR != null ? LOAD_ERROR : "(native library not loaded)";
+        try {
+            return nativeGetLogs();
+        } catch (Throwable t) {
+            return t.toString();
+        }
+    }
+
+    public static void clearLogs() {
+        if (!LOADED) return;
+        try {
+            nativeClearLogs();
+        } catch (Throwable ignored) {}
+    }
+
+    public static String currentSettings() {
+        if (!LOADED) return "";
+        try {
+            return nativeCurrentSettings();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String applySettings(String deviceId, boolean autoStub, boolean traceHle, String logLevel) {
+        if (!LOADED) return "";
+        try {
+            return nativeApplySettings(deviceId, autoStub, traceHle, logLevel);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static String startGame(String path, String extractRoot) {
+        if (!LOADED) return "";
+        try {
+            return nativeStartGame(path, extractRoot);
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static void stopGame() {
+        if (!LOADED) return;
+        try {
+            nativeStopGame();
+        } catch (Throwable ignored) {}
+    }
+
+    public static void setPaused(boolean paused) {
+        if (!LOADED) return;
+        try {
+            nativeSetPaused(paused);
+        } catch (Throwable ignored) {}
+    }
+
+    public static void sendTouch(int phase, float x, float y, int pointerId) {
+        if (!LOADED) return;
+        try {
+            nativeSendTouch(phase, x, y, pointerId);
+        } catch (Throwable ignored) {}
+    }
+
+    public static String getSessionStats() {
+        if (!LOADED) return "";
+        try {
+            return nativeGetSessionStats();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    public static void glSurfaceCreated() {
+        if (!LOADED) return;
+        try {
+            nativeGlSurfaceCreated();
+        } catch (Throwable ignored) {}
+    }
+
+    public static void glSurfaceChanged(int width, int height) {
+        if (width > 0) glWidth = width;
+        if (height > 0) glHeight = height;
+    }
+
+    public static void glDrawFrame() {
+        if (!LOADED) return;
+        try {
+            nativeGlRenderFrame(glWidth, glHeight);
+        } catch (Throwable ignored) {}
     }
 
     public static native int nativePing();

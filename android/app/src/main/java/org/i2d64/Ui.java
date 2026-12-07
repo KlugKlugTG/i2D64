@@ -39,6 +39,15 @@ final class Ui {
     static final int WARN = 0xFFF59E0B;
     static final int FAIL = 0xFFEF4444;
 
+    static final int BG_PRIMARY = BG;
+    static final int BG_SURFACE = SURFACE;
+    static final int BG_ELEVATED = CARD_ALT;
+    static final int TEXT_PRIMARY = TEXT;
+    static final int TEXT_SECONDARY = TEXT_SUB;
+    static final int TEXT_MUTED = TEXT_DIM;
+    static final int SUCCESS = OK;
+    static final int DANGER = FAIL;
+
     private Ui() {
     }
 
@@ -48,12 +57,16 @@ final class Ui {
     }
 
     static GradientDrawable roundedBox(Context ctx, int fillColor, int strokeColor, float radiusDp) {
+        return roundRect(ctx, fillColor, strokeColor, radiusDp, strokeColor != 0 ? 1 : 0);
+    }
+
+    static GradientDrawable roundRect(Context ctx, int fillColor, int strokeColor, float radiusDp, int strokeDp) {
         GradientDrawable d = new GradientDrawable();
         d.setShape(GradientDrawable.RECTANGLE);
         d.setColor(fillColor);
         d.setCornerRadius(dp(ctx, radiusDp));
-        if (strokeColor != 0) {
-            d.setStroke(Math.max(1, dp(ctx, 1)), strokeColor);
+        if (strokeColor != 0 && strokeDp > 0) {
+            d.setStroke(Math.max(1, dp(ctx, strokeDp)), strokeColor);
         }
         return d;
     }
@@ -64,6 +77,11 @@ final class Ui {
         box.setBackground(roundedBox(ctx, CARD, BORDER, 14));
         int p = dp(ctx, 14);
         box.setPadding(p, p, p, p);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(ctx, 10);
+        box.setLayoutParams(lp);
         return box;
     }
 
@@ -87,6 +105,14 @@ final class Ui {
         return tv;
     }
 
+    static TextView subtitle(Context ctx, String text) {
+        TextView tv = new TextView(ctx);
+        tv.setText(text);
+        tv.setTextColor(TEXT_SUB);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        return tv;
+    }
+
     static TextView body(Context ctx, String text) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
@@ -95,12 +121,36 @@ final class Ui {
         return tv;
     }
 
+    static TextView mono(Context ctx, String text) {
+        return mono(ctx, text, 11.5f);
+    }
+
     static TextView mono(Context ctx, String text, float sp) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextColor(TEXT);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         tv.setTypeface(Typeface.MONOSPACE);
+        return tv;
+    }
+
+    static TextView button(Context ctx, String label, boolean primary, View.OnClickListener onClick) {
+        TextView b = primary ? primaryButton(ctx, label) : secondaryButton(ctx, label);
+        if (onClick != null) {
+            b.setOnClickListener(onClick);
+        }
+        return b;
+    }
+
+    static TextView badge(Context ctx, String label, int bgColor, int fgColor) {
+        TextView tv = new TextView(ctx);
+        tv.setText(label);
+        tv.setTextColor(fgColor);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        int stroke = (fgColor & 0x00FFFFFF) | 0x44000000;
+        tv.setBackground(roundRect(ctx, bgColor, stroke, 6, 1));
+        tv.setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3));
         return tv;
     }
 
@@ -180,9 +230,6 @@ final class Ui {
         return row;
     }
 
-    /**
-     * Render a raw icon bitmap into an iOS-style rounded squircle with a crisp inner border.
-     */
     static Bitmap toSquircleBitmap(Bitmap src, int sizePx) {
         if (src == null || sizePx <= 0) {
             return null;
@@ -212,10 +259,6 @@ final class Ui {
         return out;
     }
 
-    /**
-     * Generate a sleek iOS squircle icon with a 2-letter monogram when an IPA
-     * has no embedded bitmap icon.
-     */
     static Bitmap generateMonogramSquircle(String title, int sizePx) {
         Bitmap out = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(out);
