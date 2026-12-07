@@ -1313,7 +1313,8 @@ fn load_image_into_obj(env: &mut Environment, img_obj: GuestUSize, name: &str) {
             }
         }
     }
-    let resolved = crate::state(env).libc.resolve_path(&env.sandbox_root, name);
+    let sandbox_root = env.sandbox_root.clone();
+    let resolved = crate::state(env).libc.resolve_path(&sandbox_root, name);
     if let Ok(bytes) = std::fs::read(&resolved) {
         if decode_and_store_texture(env, img_obj, &bytes) {
             return;
