@@ -222,7 +222,7 @@ impl ObjCState {
 
     /// Read the Rust `String` value of an `NSString` or `CFConstantString`.
     pub fn read_nsstring(&self, ptr: GuestUSize) -> Option<String> {
-        if ptr == 0 {
+        if ptr < 0x10000 {
             return None;
         }
         if let Some(obj) = self.objects.get(&ptr) {
@@ -233,12 +233,25 @@ impl ObjCState {
         if let Some(s) = self.cf_constant_strings.get(&ptr) {
             return Some(s.clone());
         }
+        // Validate that `ptr` is a canonical user-space address (with optional
+        // Android Scudo `0xb4` top-byte tag) before dereferencing it.
+        let top_byte = ptr >> 56;
+        let untagged = ptr & 0x00ff_ffff_ffff_ffff;
+        if (top_byte != 0 && top_byte != 0xb4) || untagged >= (1u64 << 48) || (untagged & 0x7) != 0 {
+            return None;
+        }
         // Check if `ptr` is an inline Darwin CFConstantString struct:
         // { isa: u64, flags: u32, _pad: u32, cstr_ptr: u64, length: u64 }
         unsafe {
             let cstr_ptr = guest_read_u64(ptr + 16);
             let len = guest_read_u64(ptr + 24) as usize;
-            if cstr_ptr > 0x10000 && len < 65536 {
+            let cstr_top = cstr_ptr >> 56;
+            let cstr_untagged = cstr_ptr & 0x00ff_ffff_ffff_ffff;
+            if cstr_untagged >= 0x10000
+                && cstr_untagged < (1u64 << 48)
+                && (cstr_top == 0 || cstr_top == 0xb4)
+                && len < 65536
+            {
                 if let Some(s) = guest_string(cstr_ptr) {
                     return Some(s);
                 }
@@ -418,7 +431,7 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         return Some(obj);
     }
     // Global NSString / CFStringRef constant symbols (e.g. _NSDefaultRunLoopMode,
-    // _UIApplicationDidBecomeActiveNotification, _AVAudioSessionCategoryPlayback, _kCF*).
+    // _NSLocaleCountryCode, _UIApplicationDidBecomeActiveNotification, _kCF*).
     let has_k_prefix = clean.starts_with("kCF")
         || clean.starts_with("kCA")
         || clean.starts_with("kCG")
@@ -431,13 +444,31 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         || clean.starts_with("kUT")
         || clean.starts_with("kAudio")
         || clean.starts_with("kEAGL")
-        || clean.starts_with("kMTL");
+        || clean.starts_with("kMTL")
+        || clean.starts_with("kAB")
+        || clean.starts_with("kSC")
+        || clean.starts_with("kAL");
     let has_framework_prefix = clean.starts_with("NS")
         || clean.starts_with("UI")
         || clean.starts_with("AV")
         || clean.starts_with("GC")
         || clean.starts_with("GK")
-        || clean.starts_with("SK");
+        || clean.starts_with("SK")
+        || clean.starts_with("MP")
+        || clean.starts_with("MF")
+        || clean.starts_with("SL")
+        || clean.starts_with("AD")
+        || clean.starts_with("CB")
+        || clean.starts_with("CL")
+        || clean.starts_with("CM")
+        || clean.starts_with("CT")
+        || clean.starts_with("EA")
+        || clean.starts_with("GLK")
+        || clean.starts_with("MK")
+        || clean.starts_with("SC")
+        || clean.starts_with("SS")
+        || clean.starts_with("UT")
+        || clean.starts_with("WK");
     let has_const_suffix = clean.ends_with("Notification")
         || clean.ends_with("Key")
         || clean.ends_with("Keys")
@@ -445,12 +476,52 @@ pub fn resolve_dynamic_hle_variable(env: &mut Environment, symbol: &str) -> Opti
         || clean.ends_with("Modes")
         || clean.ends_with("Exception")
         || clean.ends_with("ErrorDomain")
+        || clean.ends_with("Domain")
         || clean.ends_with("Category")
         || clean.ends_with("Attribute")
         || clean.ends_with("AttributeName")
         || clean.ends_with("Option")
+        || clean.ends_with("Options")
         || clean.ends_with("Preset")
-        || clean.ends_with("Identifier");
+        || clean.ends_with("Identifier")
+        || clean.ends_with("Code")
+        || clean.ends_with("Symbol")
+        || clean.ends_with("Separator")
+        || clean.ends_with("System")
+        || clean.ends_with("Calendar")
+        || clean.ends_with("CharacterSet")
+        || clean.ends_with("Direction")
+        || clean.ends_with("Type")
+        || clean.ends_with("Name")
+        || clean.ends_with("Value")
+        || clean.ends_with("Level")
+        || clean.ends_with("Format")
+        || clean.ends_with("Reason")
+        || clean.ends_with("Description")
+        || clean.ends_with("Scheme")
+        || clean.ends_with("Loop")
+        || clean.starts_with("NSLocale")
+        || clean.starts_with("NSCalendar")
+        || clean.starts_with("NSFile")
+        || clean.starts_with("NSURL")
+        || clean.starts_with("NSFont")
+        || clean.starts_with("NSForeground")
+        || clean.starts_with("NSBackground")
+        || clean.starts_with("NSParagraph")
+        || clean.starts_with("NSUnderline")
+        || clean.starts_with("NSStrikethrough")
+        || clean.starts_with("NSStroke")
+        || clean.starts_with("NSShadow")
+        || clean.starts_with("NSKern")
+        || clean.starts_with("NSLigature")
+        || clean.starts_with("NSBaseline")
+        || clean.starts_with("NSText")
+        || clean.starts_with("UIApplication")
+        || clean.starts_with("UIWindow")
+        || clean.starts_with("UIKeyboard")
+        || clean.starts_with("UIFont")
+        || clean.starts_with("UIContentSizeCategory")
+        || clean.starts_with("UIAccessibility");
     let is_const_key = has_k_prefix || (has_framework_prefix && has_const_suffix);
     if is_const_key && !clean.contains('(') {
         if env.host_stub_for_symbol(symbol).is_none() {
@@ -1425,7 +1496,13 @@ fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (Strin
         return ("NSString".to_string(), false);
     }
     // Inspect isa pointer at offset 0 of the guest object.
-    if receiver >= 0x10000 {
+    let top_byte = receiver >> 56;
+    let untagged = receiver & 0x00ff_ffff_ffff_ffff;
+    if untagged >= 0x10000
+        && untagged < (1u64 << 48)
+        && (top_byte == 0 || top_byte == 0xb4)
+        && (untagged & 0x7) == 0
+    {
         let isa = unsafe { guest_read_u64(receiver) & 0x0000_7fff_ffff_fff8 };
         if let Some((name, is_meta)) = objc.ptr_to_class.get(&isa) {
             return (name.clone(), *is_meta);

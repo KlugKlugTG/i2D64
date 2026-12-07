@@ -468,21 +468,37 @@ pub fn call_guest_function(
         } else {
             resolved_stack_top
         };
-        let sp = crate::mem::align_down(
-            effective_top.saturating_sub(stack_args.len() as GuestUSize),
-            16,
-        );
-        if !stack_args.is_empty() {
+        let saved_caller_sp = regs.sp;
+        let sp = if !stack_args.is_empty() {
+            let s = crate::mem::align_down(
+                effective_top.saturating_sub(stack_args.len() as GuestUSize),
+                16,
+            );
             // SAFETY: effective_top..effective_top-args_len is inside the
             // caller's guest stack mapping (the caller allocated it).
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     stack_args.as_ptr(),
-                    sp as *mut u8,
+                    s as *mut u8,
                     stack_args.len(),
                 );
             }
-        }
+            s
+        } else if saved_caller_sp >= 0x10000 && env.memory.is_mapped(saved_caller_sp, 64) {
+            // Forward up to 64 bytes of caller stack arguments (e.g. when
+            // objc_msgSend dispatches a guest method with >8 parameters).
+            let s = crate::mem::align_down(effective_top.saturating_sub(64), 16);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    saved_caller_sp as *const u8,
+                    s as *mut u8,
+                    64,
+                );
+            }
+            s
+        } else {
+            effective_top
+        };
         regs.sp = sp;
         if current_env_ptr().is_null() {
             set_current_env(env);
@@ -500,6 +516,7 @@ pub fn call_guest_function(
                 sp,
             )
         };
+        regs.sp = saved_caller_sp;
         if let Some(sig_crash) = take_pending_signal_crash() {
             env.force_unlock_current_thread();
             let mut crash_regs = Regs::new();
@@ -665,6 +682,7 @@ mod signal_guard {
             oldact: *mut KernelSigAction,
         ) -> i32;
         fn sigaltstack(ss: *const StackT, old_ss: *mut StackT) -> i32;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
     }
 
     pub fn ensure_installed() {
@@ -756,6 +774,45 @@ mod signal_guard {
             }
         }
 
+        // Fast recovery for `SEGV_ACCERR` (`si_code == 2`) when writing to a read-only
+        // mapped page or guard page (`fault_addr >= 0x10000`).
+        if sig == SIGSEGV && si_code == 2 && fault_addr >= 0x10000 && fault_addr != pc {
+            let page_base = (fault_addr & !0xfff) as *mut c_void;
+            let rc = unsafe {
+                mprotect(
+                    page_base,
+                    0x4000,
+                    crate::memory::PROT_READ | crate::memory::PROT_WRITE | crate::memory::PROT_EXEC,
+                )
+            };
+            let ok = if rc == 0 {
+                true
+            } else {
+                unsafe {
+                    mprotect(
+                        page_base,
+                        0x4000,
+                        crate::memory::PROT_READ | crate::memory::PROT_WRITE,
+                    ) == 0
+                }
+            };
+            if ok {
+                return;
+            }
+        }
+
+        // Fast recovery when guest jumps to a NULL function pointer (`pc < 0x1000`)
+        // with a valid return address in `x30` (`lr >= 0x10000`): treat as an
+        // auto-stubbed null callback returning 0.
+        let lr_reg = unsafe { *regs_ptr.add(30) };
+        if sig == SIGSEGV && pc < 0x1000 && lr_reg >= 0x10000 && lr_reg != pc {
+            unsafe {
+                *regs_ptr.add(0) = 0;
+                *pc_ptr = lr_reg;
+            }
+            return;
+        }
+
         let saved_host_sp = super::i2d64_pop_host_sp();
         if saved_host_sp == 0 {
             return;
@@ -780,6 +837,7 @@ mod signal_guard {
 
         unsafe {
             *regs_ptr.add(0) = saved_host_sp;
+            *regs_ptr.add(18) = *(saved_host_sp as *const u64);
             *pc_ptr = super::i2d64_guest_abort as usize as u64;
         }
     }
@@ -1012,6 +1070,12 @@ i2d64_guest_abort:
     "#
 );
 
+/// Saved host `x18` (Android's Shadow Call Stack register) so guest code
+/// that clobbers `x18` never corrupts host Rust function prologues.
+#[no_mangle]
+pub static I2D64_HOST_X18: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 // ELF variant (Linux/Android): identical except for the
 // page-relocation syntax used to address I2D64_CURRENT_ENV.
 #[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
@@ -1026,6 +1090,7 @@ core::arch::global_asm!(
     .hidden i2d64_host_entry_patch
     .hidden i2d64_call_guest_asm
     .hidden i2d64_guest_abort
+    .hidden I2D64_HOST_X18
 
     .globl i2d64_host_entry_call
     .type i2d64_host_entry_call, %function
@@ -1056,6 +1121,8 @@ i2d64_host_entry_call:
     str x9, [sp, #384]
     str x30, [sp, #392]
     str x30, [sp, #400]
+    adrp x9, I2D64_HOST_X18
+    ldr x18, [x9, :lo12:I2D64_HOST_X18]
     mov x0, xzr
     mov x1, x16
     mov x2, sp
@@ -1066,6 +1133,9 @@ i2d64_host_entry_call:
     ldp q2, q3, [sp, #272]
     ldp q0, q1, [sp, #256]
     ldr x30, [sp, #240]
+    cbnz x30, 1f
+    ldr x30, [sp, #392]
+1:
     ldr x29, [sp, #232]
     ldp x27, x28, [sp, #216]
     ldp x25, x26, [sp, #200]
@@ -1119,6 +1189,8 @@ i2d64_host_entry_patch:
     str x30, [sp, #392]
     ldr x9, [sp, #432]
     str x9, [sp, #400]
+    adrp x9, I2D64_HOST_X18
+    ldr x18, [x9, :lo12:I2D64_HOST_X18]
     mov x0, xzr
     mov x1, x16
     mov x2, sp
@@ -1162,6 +1234,10 @@ i2d64_call_guest_asm:
     stp x23, x24, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x19, x20, [sp, #-16]!
+    adrp x9, I2D64_HOST_X18
+    ldr x10, [x9, :lo12:I2D64_HOST_X18]
+    stp x18, x10, [sp, #-16]!
+    str x18, [x9, :lo12:I2D64_HOST_X18]
     mov x19, x2
     mov x20, x1
     mov x21, x3
@@ -1184,8 +1260,12 @@ i2d64_guest_return:
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
     mov sp, x22
+    ldr x18, [sp]
     bl i2d64_pop_host_sp
 i2d64_guest_abort_restore:
+    ldp x18, x10, [sp], #16
+    adrp x9, I2D64_HOST_X18
+    str x10, [x9, :lo12:I2D64_HOST_X18]
     ldp x19, x20, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x23, x24, [sp], #16

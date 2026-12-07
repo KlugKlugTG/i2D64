@@ -998,19 +998,27 @@ fn patch_image(
     if all_sites.is_empty() {
         return Ok(());
     }
-    // Allocate a per-image trampoline pool right after the image so
-    // every `b` patch is in range (pool is within 128MB of the image).
-    let image_end = env.images[image_index].runtime_base + env.images[image_index].size;
+    // Allocate a per-image trampoline pool close to `__TEXT` (preferring just
+    // before `runtime_base` when available, plus a fallback pool after `image_end`
+    // for >128MB frameworks like UnityFramework) so every `b` patch is in range.
+    let image_base = env.images[image_index].runtime_base;
+    let image_end = image_base + env.images[image_index].size;
     let pool_bytes = align_up(
         (all_sites.len() as GuestUSize) * crate::patcher::PATCH_STUB_SIZE as GuestUSize + 0x1000,
         0x1000,
     );
-    let pool_base = env.memory.reserve(
-        pool_bytes,
-        0x1000,
-        image_end + 0x10_0000,
-        "patch trampolines",
-    )?;
+    let low_hint = image_base.saturating_sub(pool_bytes + 0x10_0000).max(0x1000_0000);
+    let pool_base = env
+        .memory
+        .reserve(pool_bytes, 0x1000, low_hint, "patch trampolines")
+        .or_else(|_| {
+            env.memory.reserve(
+                pool_bytes,
+                0x1000,
+                image_end + 0x10_0000,
+                "patch trampolines",
+            )
+        })?;
     env.memory.map_fixed(
         pool_base,
         pool_bytes,
@@ -1024,11 +1032,50 @@ fn patch_image(
         abi::host_entry_patch_addr(),
     );
 
+    let mut high_pool: Option<(GuestUSize, TrampolinePool)> = None;
+
     for (addr, kind) in all_sites {
         let site_id = env.patch_sites.len() as u32;
         env.patch_sites.push(crate::patcher::PatchSite { addr, kind });
         let index = PATCH_INDEX_TAG | site_id;
-        let Some(stub) = pool.alloc_patch_stub(index, addr) else {
+        let stub = match pool.alloc_patch_stub(index, addr) {
+            Some(s) if encode_patch_branch(addr, s).is_some() => Some(s),
+            _ => {
+                if high_pool.is_none() {
+                    if let Ok(hb) = env.memory.reserve(
+                        pool_bytes,
+                        0x1000,
+                        image_end + 0x10_0000,
+                        "patch trampolines high",
+                    ) {
+                        if env
+                            .memory
+                            .map_fixed(
+                                hb,
+                                pool_bytes,
+                                PROT_READ | PROT_WRITE | PROT_EXEC,
+                                "patch trampolines high",
+                            )
+                            .is_ok()
+                        {
+                            high_pool = Some((
+                                hb,
+                                TrampolinePool::new(
+                                    hb,
+                                    pool_bytes as usize,
+                                    abi::host_entry_call_addr(),
+                                    abi::host_entry_patch_addr(),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                high_pool
+                    .as_mut()
+                    .and_then(|(_, hp)| hp.alloc_patch_stub(index, addr))
+            }
+        };
+        let Some(stub) = stub else {
             return Err(LoadError::MachO(
                 "trampoline pool too small for patch sites".to_string(),
             ));
@@ -1049,6 +1096,10 @@ fn patch_image(
     pool.flush();
     env.memory
         .protect(pool_base, pool_bytes, PROT_READ | PROT_EXEC)?;
+    if let Some((hb, hp)) = high_pool {
+        hp.flush();
+        let _ = env.memory.protect(hb, pool_bytes, PROT_READ | PROT_EXEC);
+    }
     Ok(())
 }
 
