@@ -410,9 +410,9 @@ mod tests {
 
     #[test]
     fn branch_range() {
-        assert!(encode_b(0x1000, 0x1000 + 0x7ff_ffff * 4).is_some());
-        assert!(encode_b(0x1000, 0x1000 + 0x800_0000 * 4).is_none());
-        assert!(encode_b(0x1000, 0x1000 - 0x800_0000 * 4).is_none());
+        assert!(encode_b(0x1000, 0x1000 + 0x1ff_ffff * 4).is_some());
+        assert!(encode_b(0x1000, 0x1000 + 0x200_0000 * 4).is_none());
+        assert!(encode_b(0x1000_0000, 0x1000_0000 - 0x200_0001 * 4).is_none());
     }
 
     #[test]

@@ -1279,7 +1279,7 @@ mod tests {
         thin.extend_from_slice(&magic.to_le_bytes());
         thin.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // arm64
         thin.extend_from_slice(&0u32.to_le_bytes());
-        thin.extend_from_slice(2u32.to_le_bytes()); // MH_EXECUTE
+        thin.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
         thin.extend_from_slice(&[0u8; 4]); // ncmds
         thin.extend_from_slice(&[0u8; 4]); // sizeofcmds
         thin.extend_from_slice(&[0u8; 4]); // flags
@@ -1311,7 +1311,9 @@ mod tests {
                 fat.extend_from_slice(&12u32.to_be_bytes()); // align 2^12
                 offset += thin.len();
             }
-            fat.extend_from_slice(&thin);
+            for _ in archs {
+                fat.extend_from_slice(&thin);
+            }
             fat
         }
     }
@@ -1321,7 +1323,7 @@ mod tests {
         let arm64 = synthetic_macho(&[(0x0100_000c, 0)], 0);
         let (report, encrypted, _) = analyze_executable(&arm64).unwrap();
         assert_eq!(report.badge(), "arm64");
-        assert!(report.has_arm64 && !encrypted);
+        assert!(report.has_arm64() && !encrypted);
 
         let fat = synthetic_macho(&[(0x0100_000c, 0), (12, 9)], 0);
         let (report, _, _) = analyze_executable(&fat).unwrap();
