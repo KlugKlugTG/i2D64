@@ -1911,7 +1911,7 @@ fn s_imp_block_trampoline(env: &mut Environment, regs: &mut Regs) {
     regs.x[6] = arg4;
     regs.x[7] = arg5;
     let stack_top = env.threads.current_stack_top();
-    abi::call_guest_function(invoke_fn, regs, &[], stack_top);
+    abi::call_guest_function(env, invoke_fn, regs, &[], stack_top);
 }
 
 pub fn s_imp_implementationWithBlock(env: &mut Environment, regs: &mut Regs) {

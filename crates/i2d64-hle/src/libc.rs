@@ -8262,12 +8262,16 @@ pub fn syscall_dispatch(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-fn s_asl_log(env: &mut Environment, regs: &mut Regs) {
+pub fn translate_guest_path(env: &mut Environment, path: &str) -> PathBuf {
+    resolve_guest(env, path)
+}
+
+fn s_asl_log(_env: &mut Environment, regs: &mut Regs) {
     // int asl_log(aslclient asl, aslmsg msg, int level, const char *format, ...)
-    let fmt_ptr = regs.arg_int(3);
-    if fmt_ptr >= 0x1000 {
+    if let Some(fmt) = read_cstr_arg(regs, 3) {
         let mut va = i2d64_core::abi::VariadicArgs::after_named(regs, 0);
-        let text = format_printf(env, fmt_ptr, &mut va);
+        let bytes = format_bytes(fmt.as_bytes(), &mut va);
+        let text = String::from_utf8_lossy(&bytes);
         if !text.trim().is_empty() {
             i2d64_log::log_info!("[guest asl_log] {}", text.trim_end());
         }
