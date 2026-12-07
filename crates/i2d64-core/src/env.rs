@@ -300,6 +300,8 @@ pub struct Environment {
     pub main_macho: Option<MachO>,
     /// When the run started.
     pub started_at: std::time::Instant,
+    /// Full crash report text captured on stop/crash for the Crash Handler UI.
+    pub last_crash_report: Mutex<Option<String>>,
 }
 
 impl Environment {
@@ -336,7 +338,19 @@ impl Environment {
             app_arch: String::new(),
             main_macho: None,
             started_at: std::time::Instant::now(),
+            last_crash_report: Mutex::new(None),
         }
+    }
+
+    pub fn force_unlock_current_thread(&self) {
+        let _ = self.lock.release_all();
+    }
+
+    pub fn take_last_crash_report(&self) -> Option<String> {
+        self.last_crash_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// Borrow the HLE layer state. Panics if not installed — the host
@@ -471,10 +485,9 @@ impl Environment {
             }
             PatchKind::TlsRead { rt } => {
                 let tls = self.threads.current_tls_base();
-                if (rt as usize) < regs.x.len() {
+                if (rt as usize) < 31 {
                     regs.x[rt as usize] = tls;
                 }
-                regs.x[0] = tls;
             }
         }
     }
@@ -661,17 +674,120 @@ impl Environment {
         }
     }
 
+    /// Build a HyperHLE-Reborn style human-readable crash explanation
+    /// for a native POSIX signal (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`, `SIGFPE`, `SIGABRT`).
+    pub fn describe_signal_crash(
+        &self,
+        sig: i32,
+        si_code: i32,
+        fault_addr: u64,
+        regs: &Regs,
+    ) -> String {
+        let (sig_name, sig_desc) = match sig {
+            4 => ("SIGILL", "Illegal Instruction"),
+            5 => ("SIGTRAP", "Breakpoint / Assertion Trap"),
+            6 => ("SIGABRT", "Process Aborted"),
+            7 => ("SIGBUS", "Bus Error / Alignment Fault"),
+            8 => ("SIGFPE", "Arithmetic Exception"),
+            11 => ("SIGSEGV", "Segmentation Fault"),
+            _ => ("SIGFAULT", "Fatal Signal"),
+        };
+        let pc_sym = self
+            .symbolicate(regs.pc)
+            .unwrap_or_else(|| format!("{:#x}", regs.pc));
+        let lr_sym = self
+            .symbolicate(regs.guest_lr)
+            .unwrap_or_else(|| format!("{:#x}", regs.guest_lr));
+        let why = match sig {
+            11 => {
+                if regs.pc == fault_addr && fault_addr < 0x10000 {
+                    format!(
+                        "Jumped to NULL / invalid function pointer ({:#x}), called from {lr_sym}",
+                        fault_addr
+                    )
+                } else if regs.pc == fault_addr {
+                    format!(
+                        "Jumped to unmapped or non-executable address {:#x}, called from {lr_sym}",
+                        fault_addr
+                    )
+                } else if fault_addr < 0x1000 {
+                    format!(
+                        "Null pointer dereference (attempted to access {:#x}) at {pc_sym} (caller: {lr_sym})",
+                        fault_addr
+                    )
+                } else {
+                    format!(
+                        "Invalid memory access at unmapped address {:#x} (si_code={si_code}) at {pc_sym} (caller: {lr_sym})",
+                        fault_addr
+                    )
+                }
+            }
+            7 => format!(
+                "Unaligned or invalid bus address {:#x} (si_code={si_code}) at {pc_sym} (caller: {lr_sym})",
+                fault_addr
+            ),
+            4 => {
+                let insn_hex = if regs.pc >= 0x10000 && self.memory.is_mapped(regs.pc, 4) {
+                    let insn = unsafe { *(regs.pc as *const u32) };
+                    format!(" (opcode {:#010x})", insn)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Guest executed illegal/unsupported ARM64 instruction{insn_hex} at {pc_sym} (caller: {lr_sym})"
+                )
+            }
+            5 => format!(
+                "Guest triggered assertion/trap instruction (brk) at {pc_sym} (caller: {lr_sym})"
+            ),
+            6 => format!("Guest called abort() at {pc_sym} (caller: {lr_sym})"),
+            _ => format!(
+                "{sig_name} ({sig_desc}) at address {:#x}, PC={pc_sym} (caller: {lr_sym})",
+                fault_addr
+            ),
+        };
+        format!("{sig_name} ({sig_desc}): {why}")
+    }
+
     /// Write a crash report for `reason`, then stop the run: panic
     /// with [GuestStop] when `panic_on_stop` (tests), otherwise exit
-    /// the (guest) process. On Android the guest runs in its own
-    /// process, so exiting here is exactly right and the main process
-    /// picks the report up from disk.
+    /// the (guest) process.
     pub fn stop_with_report(&mut self, reason: &str, regs: &Regs) -> ! {
         let mut report = self.make_crash_report(reason, regs);
         // Drain the faked-symbol list into the log before capturing
         // buffers, so the summary lines are part of the report too.
         self.log_auto_stub_summary();
+        let pc_sym = self
+            .symbolicate(regs.pc)
+            .unwrap_or_else(|| format!("{:#x}", regs.pc));
+        let lr_sym = self
+            .symbolicate(regs.guest_lr)
+            .unwrap_or_else(|| format!("{:#x}", regs.guest_lr));
+        log_error!("=== CRASH HANDLER ===");
+        log_error!("Crash Reason: {reason}");
+        log_error!(
+            "Fault Location: PC={:#x} ({pc_sym}) | LR={:#x} ({lr_sym}) | SP={:#x}",
+            regs.pc,
+            regs.guest_lr,
+            regs.sp
+        );
+        log_error!(
+            "Registers: x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} x6={:#x} x7={:#x}",
+            regs.x[0],
+            regs.x[1],
+            regs.x[2],
+            regs.x[3],
+            regs.x[4],
+            regs.x[5],
+            regs.x[6],
+            regs.x[7]
+        );
         report.capture_buffers();
+        let full_text = report.to_text();
+        *self
+            .last_crash_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(full_text);
         if self.settings.crash_reports_enabled {
             if let Some(path) = &self.crash_report_path {
                 if let Err(err) = report.write_to(path) {

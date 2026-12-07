@@ -50,10 +50,23 @@ public final class EmulatorActivity extends Activity {
     private final Runnable statsTicker = new Runnable() {
         @Override
         public void run() {
+            if (checkCrashAndReturnToMenu()) {
+                return;
+            }
             updateHud();
-            handler.postDelayed(this, 250);
+            handler.postDelayed(this, 150);
         }
     };
+
+    private boolean checkCrashAndReturnToMenu() {
+        String crash = NativeBridge.pollCrashReport();
+        if (crash != null && !crash.isEmpty()) {
+            MainActivity.setPendingCrashReport(crash);
+            finish();
+            return true;
+        }
+        return false;
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -102,46 +115,21 @@ public final class EmulatorActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Top floating HUD bar
+        // Compact floating mini-HUD pill in top-right corner
         final LinearLayout hud = new LinearLayout(this);
         hud.setOrientation(LinearLayout.HORIZONTAL);
         hud.setGravity(Gravity.CENTER_VERTICAL);
-        hud.setBackground(Ui.roundRect(this, 0xD8111622, Ui.BORDER, 10, 1));
-        int hp = Ui.dp(this, 10);
-        int vp = Ui.dp(this, 6);
+        hud.setBackground(Ui.roundRect(this, 0xA8111622, Ui.BORDER, 8, 1));
+        int hp = Ui.dp(this, 8);
+        int vp = Ui.dp(this, 4);
         hud.setPadding(hp, vp, hp, vp);
 
-        TextView dot = new TextView(this);
-        dot.setText("●");
-        dot.setTextColor(Ui.SUCCESS);
-        dot.setTextSize(11f);
-        dot.setPadding(0, 0, Ui.dp(this, 6), 0);
-        hud.addView(dot);
-
-        TextView titleTv = new TextView(this);
-        titleTv.setText(title != null && !title.isEmpty() ? title : "iOS Session");
-        titleTv.setTextColor(Ui.TEXT_PRIMARY);
-        titleTv.setTextSize(13f);
-        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
-        titleTv.setPadding(0, 0, Ui.dp(this, 10), 0);
-        hud.addView(titleTv);
-
         hudStats = new TextView(this);
-        hudStats.setText("390x844 • 60.0 FPS • ARM64 NCE + HLE");
+        hudStats.setText("60.0 FPS");
         hudStats.setTextColor(Ui.TEXT_SECONDARY);
-        hudStats.setTextSize(11.5f);
+        hudStats.setTextSize(11f);
         hudStats.setTypeface(Typeface.MONOSPACE);
-        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        hud.addView(hudStats, slp);
-
-        TextView logsBtn = hudButton("Logs", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showLogsDialog();
-            }
-        });
-        hud.addView(logsBtn);
+        hud.addView(hudStats);
 
         pauseBtn = hudButton("Pause", new View.OnClickListener() {
             @Override
@@ -153,7 +141,7 @@ public final class EmulatorActivity extends Activity {
         });
         hud.addView(pauseBtn);
 
-        TextView exitBtn = hudButton("Exit", new View.OnClickListener() {
+        TextView exitBtn = hudButton("Menu", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 NativeBridge.stopGame();
@@ -163,10 +151,10 @@ public final class EmulatorActivity extends Activity {
         hud.addView(exitBtn);
 
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP);
-        int m = Ui.dp(this, 10);
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        int m = Ui.dp(this, 8);
         hlp.setMargins(m, m, m, m);
         root.addView(hud, hlp);
 
@@ -317,9 +305,7 @@ public final class EmulatorActivity extends Activity {
                 guestHeight = Integer.parseInt(cols[3]);
             } catch (Throwable ignored) {}
             String fps = cols[5];
-            String status = cols[8];
-            hudStats.setText(String.format(Locale.US, "%sx%s • %s FPS • %s",
-                    cols[2], cols[3], fps, status));
+            hudStats.setText(String.format(Locale.US, "%s FPS", fps));
         }
     }
 

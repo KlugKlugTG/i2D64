@@ -917,6 +917,25 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLaunchCheck(
 /// `NativeBridge.nativeStartGame(path, extractRoot)` — extracts the `.ipa`
 /// (if needed), initializes the Metal-to-Vulkan / UIKit framebuffer, and
 /// launches the 64-bit iOS executable on a dedicated guest thread.
+static LAST_CRASH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn last_crash_lock() -> &'static Mutex<Option<String>> {
+    LAST_CRASH.get_or_init(|| Mutex::new(None))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativePollCrashReport(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let report = last_crash_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    to_jstring(&mut env, &report)
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     mut env: JNIEnv,
@@ -930,7 +949,8 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     let settings = current_settings();
     let model = settings.device_model();
 
-    // Stop any previous session first.
+    // Clear any previous crash report and stop any previous session first.
+    *last_crash_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
     SESSION_RUNNING.store(false, Ordering::SeqCst);
     SESSION_PAUSED.store(false, Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -941,12 +961,8 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
         fb.resize(fb_w, fb_h);
         fb.frame_number = 1;
         fb.draw_calls = 0;
-        fb.clear(14, 18, 28, 255);
-        fb.fill_rect(0, 0, fb_w as i32, 54, [24, 30, 46, 255]);
-        fb.fill_rect(0, 52, fb_w as i32, 2, [255, 85, 0, 255]);
-        fb.draw_text(16, 18, "BOOTING IOS GAME...", 2, [255, 255, 255, 255]);
-        fb.draw_text(16, 80, "EXTRACTING BUNDLE & MAPPING MACH-O", 1, [200, 212, 230, 255]);
-        fb.status_line = "Booting...".to_string();
+        fb.clear(0, 0, 0, 255);
+        fb.status_line = "Starting...".to_string();
     }
 
     SESSION_RUNNING.store(true, Ordering::SeqCst);
@@ -970,7 +986,7 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
     let info = match load_app_info(&source_path) {
         Ok(i) => i,
         Err(e) => {
-            report_boot_error(&format!("BUNDLE ERROR: {}", e));
+            report_crash("Game", &format!("Failed to read bundle: {}", e), None);
             return;
         }
     };
@@ -982,26 +998,34 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
         info.arch_badge,
         info.encrypted
     );
-    if info.encrypted {
-        report_boot_error("ENCRYPTED IPA (FAIRPLAY CRYPTID != 0) - USE DECRYPTED IPA");
+    if !info.has_arm64 {
+        report_crash(&info.title, "The game is 32bit not 64bit.", None);
         return;
     }
-    if !info.has_arm64 {
-        report_boot_error(&format!(
-            "UNSUPPORTED ARCH ({}) - REQUIRES 64-BIT ARM64 IPA",
-            info.arch_badge
-        ));
+    if info.encrypted {
+        report_crash(
+            &info.title,
+            "Encrypted IPA (FairPlay cryptid != 0). Please use a decrypted 64-bit IPA.",
+            None,
+        );
         return;
     }
 
     let app_dir = match i2d64_ipa::ensure_ipa_extracted(&source_path, &extract_root) {
         Ok(dir) => dir,
         Err(e) => {
-            report_boot_error(&format!("EXTRACT ERROR: {}", e));
+            report_crash(
+                &info.title,
+                &format!("Failed to extract IPA bundle: {}", e),
+                None,
+            );
             return;
         }
     };
     i2d64_log::log_info!("bundle ready at {}", app_dir.display());
+
+    // Immediately preload and display the game's splash screen(s) (max 2).
+    let splashes = i2d64_hle::metal_vk::preload_bundle_splash_screens(&app_dir);
 
     let sandbox_home = app_dir
         .parent()
@@ -1016,19 +1040,31 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
     let exec_bytes = match std::fs::read(&exec_path) {
         Ok(b) => b,
         Err(e) => {
-            report_boot_error(&format!("EXEC READ ERROR ({}): {}", exec_path.display(), e));
+            report_crash(
+                &info.title,
+                &format!(
+                    "Failed to read Mach-O executable ({}): {}",
+                    exec_path.display(),
+                    e
+                ),
+                None,
+            );
             return;
         }
     };
 
     let _ = std::env::set_current_dir(&app_dir);
+    let app_title = info.title.clone();
 
     let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut env = Environment::new(settings);
         env.panic_on_stop = true;
+        env.app_name = info.title.clone();
+        env.app_arch = info.arch_badge.clone();
         env.sandbox_root = sandbox_home.clone();
         env.app_bundle = Some(app_dir.clone());
         i2d64_hle::register_all(&mut env);
+        i2d64_hle::state(&mut env).graphics.splash_screens = splashes;
         i2d64_hle::foundation::configure_bundle(
             &mut env,
             &app_dir.to_string_lossy(),
@@ -1067,67 +1103,87 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
                         }
                     }
                     Ok(RunOutcome::Stopped(reason)) => {
-                        i2d64_log::log_error!("guest execution stopped: {}", reason);
-                        report_boot_error(&format!("STOPPED: {}", reason));
+                        let full = env.take_last_crash_report();
+                        report_crash(&info.title, &reason, full);
                     }
                     Err(e) => {
-                        i2d64_log::log_error!("run_main error: {}", e);
-                        report_boot_error(&format!("RUNTIME ERROR: {}", e));
+                        let full = env.take_last_crash_report();
+                        report_crash(&info.title, &format!("Runtime error: {}", e), full);
                     }
                 }
             }
             Err(e) => {
-                i2d64_log::log_error!("load_main failed: {}", e);
-                report_boot_error(&format!("LOADER: {}", e));
+                report_crash(&info.title, &format!("Mach-O loader error: {}", e), None);
             }
         }
     }));
 
     if let Err(payload) = run_res {
-        let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+        let msg = if let Some(stop) = payload.downcast_ref::<i2d64_core::env::GuestStop>() {
+            stop.reason.clone()
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
             (*s).to_string()
         } else if let Some(s) = payload.downcast_ref::<String>() {
             s.clone()
         } else {
-            "GUEST EXCEPTION CAUGHT BY RUNTIME GUARD".to_string()
+            "Unexpected guest exception caught by Crash Handler".to_string()
         };
-        report_boot_error(&format!("PANIC: {}", msg));
+        report_crash(&app_title, &msg, None);
     }
 }
 
-fn report_boot_error(msg: &str) {
-    i2d64_log::log_error!("{}", msg);
-    if let Ok(mut fb) = display_buffer().lock() {
-        fb.status_line = msg.to_string();
-        let w = fb.width as i32;
-        fb.clear(20, 14, 22, 255);
-        fb.fill_rect(0, 0, w, 54, [48, 20, 28, 255]);
-        fb.fill_rect(0, 52, w, 2, [239, 68, 68, 255]);
-        fb.draw_text(16, 18, "EXECUTION HALTED", 2, [255, 255, 255, 255]);
+fn report_crash(app_title: &str, reason: &str, full_report: Option<String>) {
+    let calls = i2d64_log::recent_calls();
+    let last_calls_summary = if calls.is_empty() {
+        "(none)".to_string()
+    } else {
+        calls
+            .iter()
+            .rev()
+            .take(10)
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    };
 
-        let max_chars = ((w - 32) / 6).max(24) as usize;
-        let mut y = 72;
-        for raw_line in msg.lines() {
-            let chars: Vec<char> = raw_line.chars().collect();
-            for chunk in chars.chunks(max_chars) {
-                let s: String = chunk.iter().collect();
-                fb.draw_text(16, y, &s, 1, [252, 165, 165, 255]);
-                y += 14;
+    // Always write the exact crash reason at the very end of the log.
+    i2d64_log::log_error!("==================================================");
+    i2d64_log::log_error!("CRASH HANDLER: {} crashed", app_title);
+    i2d64_log::log_error!("WHY IT CRASHED: {}", reason);
+    i2d64_log::log_error!("LAST HLE CALLS: {}", last_calls_summary);
+    i2d64_log::log_error!("==================================================");
+
+    let details = full_report.unwrap_or_else(|| {
+        let mut out = String::new();
+        out.push_str(&format!("Game: {}\n", app_title));
+        out.push_str(&format!("Why it crashed:\n{}\n\n", reason));
+        if !calls.is_empty() {
+            out.push_str("Recent HLE Calls before crash:\n");
+            for c in calls.iter().rev().take(16).rev() {
+                out.push_str(&format!("  • {}\n", c));
+            }
+            out.push('\n');
+        }
+        let log_tail = i2d64_log::recent_lines(30);
+        if !log_tail.is_empty() {
+            out.push_str("End of Log:\n");
+            for l in log_tail {
+                out.push_str(&format!("  {}\n", l));
             }
         }
-        y += 10;
-        fb.draw_text(16, y, "RECENT HLE CALLS (SEE LOGS TAB FOR FULL TRACE):", 1, [148, 163, 184, 255]);
-        y += 16;
-        let calls = i2d64_log::recent_calls();
-        for call in calls.iter().rev().take(12).rev() {
-            let short: String = call.chars().take(max_chars).collect();
-            fb.draw_text(16, y, &short, 1, [203, 213, 225, 255]);
-            y += 12;
-        }
-    }
-    while SESSION_RUNNING.load(Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(32));
-    }
+        out
+    });
+
+    let payload = format!(
+        "{}\t{}\t{}",
+        sanitize(app_title),
+        sanitize(reason),
+        details
+    );
+    *last_crash_lock().lock().unwrap_or_else(|e| e.into_inner()) = Some(payload);
+    SESSION_RUNNING.store(false, Ordering::SeqCst);
+    SESSION_PAUSED.store(false, Ordering::SeqCst);
 }
 
 #[no_mangle]

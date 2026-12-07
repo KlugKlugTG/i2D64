@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 thread_local! {
     static CURRENT_GUEST_THREAD: Cell<u64> = Cell::new(0);
+    static CURRENT_GUEST_TLS_BASE: Cell<GuestUSize> = Cell::new(0);
 }
 
 /// The guest thread id running on this host thread (0 = none).
@@ -29,8 +30,15 @@ pub fn current_guest_thread_id() -> u64 {
     CURRENT_GUEST_THREAD.with(|c| c.get())
 }
 
-fn set_current_guest_thread_id(id: u64) {
+/// The guest TLS base of this host thread (0 = none), readable lock-free
+/// from signal handlers.
+pub fn current_guest_tls_base() -> GuestUSize {
+    CURRENT_GUEST_TLS_BASE.with(|c| c.get())
+}
+
+fn set_current_guest_thread_id(id: u64, tls_base: GuestUSize) {
     CURRENT_GUEST_THREAD.with(|c| c.set(id));
+    CURRENT_GUEST_TLS_BASE.with(|c| c.set(tls_base));
 }
 
 /// Default guest stack size. Generous because host (Rust) frames also
@@ -159,6 +167,8 @@ impl ThreadManager {
         start_arg: GuestUSize,
     ) -> Result<u64, crate::memory::MemError> {
         if let Some(&existing) = self.by_host_thread.get(&std::thread::current().id()) {
+            let tls_base = self.threads.get(&existing).map(|t| t.tls_base).unwrap_or(0);
+            set_current_guest_thread_id(existing, tls_base);
             return Ok(existing);
         }
         let guest_id = self.next_id;
@@ -184,7 +194,7 @@ impl ThreadManager {
         );
         self.by_host_thread
             .insert(std::thread::current().id(), guest_id);
-        set_current_guest_thread_id(guest_id);
+        set_current_guest_thread_id(guest_id, tls_base);
         Ok(guest_id)
     }
 

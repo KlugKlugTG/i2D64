@@ -473,6 +473,8 @@ pub fn call_guest_function(
             }
         }
         regs.sp = sp;
+        ensure_signal_handlers_installed();
+        clear_pending_signal_crash();
         // SAFETY: i2d64_call_guest_asm preserves host callee-saved
         // registers, switches stacks, and returns with results stored
         // back into `regs`. `env` outlives the call.
@@ -484,6 +486,23 @@ pub fn call_guest_function(
                 sp,
             )
         };
+        if let Some(sig_crash) = take_pending_signal_crash() {
+            env.force_unlock_current_thread();
+            let mut crash_regs = Regs::new();
+            for i in 0..31 {
+                crash_regs.x[i] = sig_crash.x[i];
+            }
+            crash_regs.sp = sig_crash.sp;
+            crash_regs.pc = sig_crash.pc;
+            crash_regs.guest_lr = sig_crash.lr;
+            let reason = env.describe_signal_crash(
+                sig_crash.sig,
+                sig_crash.si_code,
+                sig_crash.fault_addr,
+                &crash_regs,
+            );
+            env.stop_with_report(&reason, &crash_regs);
+        }
         if let Some(stop) = env.take_pending_stop() {
             std::panic::panic_any(stop);
         }
@@ -540,8 +559,21 @@ pub fn host_entry_patch_addr() -> GuestUSize {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SignalCrashRecord {
+    pub sig: i32,
+    pub si_code: i32,
+    pub fault_addr: u64,
+    pub pc: u64,
+    pub sp: u64,
+    pub lr: u64,
+    pub x: [u64; 31],
+}
+
 std::thread_local! {
     static HOST_SP_STACK: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_SIGNAL_CRASH: std::cell::Cell<Option<SignalCrashRecord>> = const { std::cell::Cell::new(None) };
+    static ALT_SIGNAL_STACK_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[no_mangle]
@@ -557,6 +589,195 @@ pub extern "C" fn i2d64_pop_host_sp() -> u64 {
 pub fn has_active_guest_frame() -> bool {
     HOST_SP_STACK.with(|s| !s.borrow().is_empty())
 }
+
+pub fn clear_pending_signal_crash() {
+    PENDING_SIGNAL_CRASH.with(|c| c.set(None));
+}
+
+pub fn take_pending_signal_crash() -> Option<SignalCrashRecord> {
+    PENDING_SIGNAL_CRASH.with(|c| c.take())
+}
+
+#[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
+mod signal_guard {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::Once;
+
+    static INSTALL_ONCE: Once = Once::new();
+
+    const SIGILL: i32 = 4;
+    const SIGTRAP: i32 = 5;
+    const SIGABRT: i32 = 6;
+    const SIGBUS: i32 = 7;
+    const SIGFPE: i32 = 8;
+    const SIGSEGV: i32 = 11;
+
+    const SA_SIGINFO: u32 = 0x0000_0004;
+    const SA_ONSTACK: u32 = 0x0800_0000;
+    const SA_NODEFER: u32 = 0x4000_0000;
+
+    #[repr(C)]
+    struct StackT {
+        ss_sp: *mut c_void,
+        ss_flags: i32,
+        ss_size: usize,
+    }
+
+    #[cfg(target_os = "android")]
+    #[repr(C)]
+    struct KernelSigAction {
+        sa_flags: u32,
+        _pad: u32,
+        sa_sigaction: usize,
+        sa_mask: u64,
+        sa_restorer: usize,
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[repr(C)]
+    struct KernelSigAction {
+        sa_sigaction: usize,
+        sa_mask: [u64; 16],
+        sa_flags: i32,
+        _pad: i32,
+        sa_restorer: usize,
+    }
+
+    unsafe extern "C" {
+        fn sigaction(
+            signum: i32,
+            act: *const KernelSigAction,
+            oldact: *mut KernelSigAction,
+        ) -> i32;
+        fn sigaltstack(ss: *const StackT, old_ss: *mut StackT) -> i32;
+    }
+
+    pub fn ensure_installed() {
+        ALT_SIGNAL_STACK_INSTALLED.with(|installed| {
+            if !installed.get() {
+                installed.set(true);
+                let size = 64 * 1024usize;
+                let buf = Box::into_raw(vec![0u8; size].into_boxed_slice()) as *mut c_void;
+                let ss = StackT {
+                    ss_sp: buf,
+                    ss_flags: 0,
+                    ss_size: size,
+                };
+                unsafe {
+                    let _ = sigaltstack(&ss, std::ptr::null_mut());
+                }
+            }
+        });
+
+        INSTALL_ONCE.call_once(|| unsafe {
+            let flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+            #[cfg(target_os = "android")]
+            let act = KernelSigAction {
+                sa_flags: flags,
+                _pad: 0,
+                sa_sigaction: guest_signal_handler as usize,
+                sa_mask: 0,
+                sa_restorer: 0,
+            };
+            #[cfg(not(target_os = "android"))]
+            let act = KernelSigAction {
+                sa_sigaction: guest_signal_handler as usize,
+                sa_mask: [0; 16],
+                sa_flags: flags as i32,
+                _pad: 0,
+                sa_restorer: 0,
+            };
+            for &sig in &[SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE, SIGABRT] {
+                let _ = sigaction(sig, &act, std::ptr::null_mut());
+            }
+        });
+    }
+
+    /// POSIX `SA_SIGINFO` signal handler for guest ARM64 faults (HyperHLE-Reborn style).
+    ///
+    /// On Linux/Android `aarch64`, `ucontext_t.uc_mcontext` (`struct sigcontext`)
+    /// begins at byte offset 176 (`0xb0`):
+    /// - `+0`:   `fault_address: u64`
+    /// - `+8`:   `regs: [u64; 31]` (`x0..x30`)
+    /// - `+256`: `sp: u64`
+    /// - `+264`: `pc: u64`
+    /// - `+272`: `pstate: u64`
+    unsafe extern "C" fn guest_signal_handler(sig: i32, info: *const u8, uctx: *mut u8) {
+        if uctx.is_null() || !super::has_active_guest_frame() {
+            return;
+        }
+        let mctx = unsafe { uctx.add(176) };
+        let mctx_fault = unsafe { *(mctx.add(0) as *const u64) };
+        let si_code = if !info.is_null() {
+            unsafe { *(info.add(8) as *const i32) }
+        } else {
+            0
+        };
+        let si_addr = if !info.is_null() {
+            unsafe { *(info.add(16) as *const u64) }
+        } else {
+            0
+        };
+        let fault_addr = if mctx_fault != 0 { mctx_fault } else { si_addr };
+        let regs_ptr = unsafe { mctx.add(8) as *mut u64 };
+        let sp = unsafe { *(mctx.add(256) as *const u64) };
+        let pc_ptr = unsafe { mctx.add(264) as *mut u64 };
+        let pc = unsafe { *pc_ptr };
+
+        // Fast recovery for unpatched `mrs xRt, tpidrro_el0` / `tpidr_el0` on SIGILL.
+        if sig == SIGILL && pc >= 0x10000 && (pc & 3) == 0 {
+            let insn = unsafe { *(pc as *const u32) };
+            if let Some(rt) = crate::patcher::mrs_tls_dest(insn) {
+                let tls = crate::thread::current_guest_tls_base();
+                if (rt as usize) < 31 {
+                    unsafe {
+                        *regs_ptr.add(rt as usize) = tls;
+                    }
+                }
+                unsafe {
+                    *pc_ptr = pc.wrapping_add(4);
+                }
+                return;
+            }
+        }
+
+        let saved_host_sp = super::i2d64_pop_host_sp();
+        if saved_host_sp == 0 {
+            return;
+        }
+
+        let mut x = [0u64; 31];
+        for i in 0..31 {
+            x[i] = unsafe { *regs_ptr.add(i) };
+        }
+        let lr = x[30];
+        super::PENDING_SIGNAL_CRASH.with(|c| {
+            c.set(Some(super::SignalCrashRecord {
+                sig,
+                si_code,
+                fault_addr,
+                pc,
+                sp,
+                lr,
+                x,
+            }));
+        });
+
+        unsafe {
+            *regs_ptr.add(0) = saved_host_sp;
+            *pc_ptr = super::i2d64_guest_abort as usize as u64;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", unix, not(target_os = "macos")))]
+fn ensure_signal_handlers_installed() {
+    signal_guard::ensure_installed();
+}
+
+#[cfg(not(all(target_arch = "aarch64", unix, not(target_os = "macos"))))]
+fn ensure_signal_handlers_installed() {}
 
 /// Dispatcher invoked from assembly. `index` is the raw `x16` value
 /// the stub loaded (host-function index, or PATCH_INDEX_TAG | site).
@@ -580,6 +801,7 @@ pub extern "C-unwind" fn i2d64_dispatch_asm(
 unsafe extern "C" {
     fn i2d64_host_entry_call();
     fn i2d64_host_entry_patch();
+    fn i2d64_guest_abort();
     fn i2d64_call_guest_asm(
         env: *mut c_void,
         addr: GuestUSize,
@@ -698,6 +920,12 @@ i2d64_host_entry_patch:
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
+    cbnz x0, i2d64_guest_abort
+    ldr x16, [sp, #408]
+    subs xzr, x16, #1
+    ldr x17, [sp, #392]
+    str x17, [sp, #432]
+    ldr x30, [sp, #400]
     ldp q6, q7, [sp, #304]
     ldp q4, q5, [sp, #288]
     ldp q2, q3, [sp, #272]
@@ -718,12 +946,8 @@ i2d64_host_entry_patch:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    ldr x17, [sp, #392]
-    ldr x30, [sp, #400]
-    ldr x15, [sp, #384]
-    ldr x16, [sp, #408]
-    subs x16, x16, #1
-    mov sp, x15
+    add sp, sp, #432
+    ldr x17, [sp], #16
     br x17
 
     .globl i2d64_call_guest_asm
@@ -766,6 +990,8 @@ i2d64_guest_abort_restore:
     ldp x27, x28, [sp], #16
     ldp x29, x30, [sp], #16
     ret
+    .globl i2d64_guest_abort
+    .type i2d64_guest_abort, %function
 i2d64_guest_abort:
     mov sp, x0
     b i2d64_guest_abort_restore
@@ -785,6 +1011,7 @@ core::arch::global_asm!(
     .hidden i2d64_host_entry_call
     .hidden i2d64_host_entry_patch
     .hidden i2d64_call_guest_asm
+    .hidden i2d64_guest_abort
 
     .globl i2d64_host_entry_call
     .type i2d64_host_entry_call, %function
@@ -883,6 +1110,11 @@ i2d64_host_entry_patch:
     mov x2, sp
     bl i2d64_dispatch_asm
     cbnz x0, i2d64_guest_abort
+    ldr x16, [sp, #408]
+    subs xzr, x16, #1
+    ldr x17, [sp, #392]
+    str x17, [sp, #432]
+    ldr x30, [sp, #400]
     ldp q6, q7, [sp, #304]
     ldp q4, q5, [sp, #288]
     ldp q2, q3, [sp, #272]
@@ -903,12 +1135,8 @@ i2d64_host_entry_patch:
     ldp x4, x5, [sp, #32]
     ldp x2, x3, [sp, #16]
     ldp x0, x1, [sp, #0]
-    ldr x17, [sp, #392]
-    ldr x30, [sp, #400]
-    ldr x15, [sp, #384]
-    ldr x16, [sp, #408]
-    subs x16, x16, #1
-    mov sp, x15
+    add sp, sp, #432
+    ldr x17, [sp], #16
     br x17
 
     .globl i2d64_call_guest_asm
@@ -951,6 +1179,8 @@ i2d64_guest_abort_restore:
     ldp x27, x28, [sp], #16
     ldp x29, x30, [sp], #16
     ret
+    .globl i2d64_guest_abort
+    .type i2d64_guest_abort, %function
 i2d64_guest_abort:
     mov sp, x0
     b i2d64_guest_abort_restore

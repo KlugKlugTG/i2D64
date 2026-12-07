@@ -8290,6 +8290,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("localtime", s_localtime));
     table.push(("localtime_r", s_localtime_r));
     table.push(("longjmp", s_longjmp));
+    table.push(("_longjmp", s_longjmp));
     table.push(("lseek", s_lseek));
     table.push(("lstat", s_lstat));
     table.push(("mach_absolute_time", s_mach_absolute_time));
@@ -8362,6 +8363,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("setgid", s_setgid));
     table.push(("setgroups", s_setgroups));
     table.push(("setjmp", s_setjmp));
+    table.push(("_setjmp", s_setjmp));
     table.push(("setpgid", s_setpgid));
     table.push(("setprogname", s_setprogname));
     table.push(("setrlimit", s_setrlimit));
@@ -8374,10 +8376,12 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("sigfillset", s_sigfillset));
     table.push(("sigismember", s_sigismember));
     table.push(("siglongjmp", s_siglongjmp));
+    table.push(("_siglongjmp", s_siglongjmp));
     table.push(("signal", s_signal));
     table.push(("sigpending", s_sigpending));
     table.push(("sigprocmask", s_sigprocmask));
     table.push(("sigsetjmp", s_sigsetjmp));
+    table.push(("_sigsetjmp", s_sigsetjmp));
     table.push(("sigsuspend", s_sigsuspend));
     table.push(("sleep", s_sleep));
     table.push(("snprintf", s_snprintf));
@@ -8450,23 +8454,6 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("vsscanf", s_vsscanf));
     table.push(("wait4stub", s_wait4stub));
     table.push(("write", s_write));
-    table.push(("__error", s___error)); // alias
-    table.push(("sigpending", s_sigpending)); // alias
-    table.push(("sigsuspend", s_sigsuspend)); // alias
-    table.push(("strtok", s_strtok)); // alias
-    table.push(("reallocf", s_reallocf)); // alias
-    table.push(("fgetln", s_fgetln)); // alias
-    table.push(("getline", s_getline)); // alias
-    table.push(("getdelim", s_getdelim)); // alias
-    table.push(("realpath", s_realpath)); // alias
-    table.push(("mkstemp", s_mkstemp)); // alias
-    table.push(("mktemp", s_mktemp)); // alias
-    table.push(("tmpnam", s_tmpnam)); // alias
-    table.push(("issetugid", s_issetugid)); // alias
-    table.push(("vm_page_size", s_vm_page_size)); // alias
-    table.push(("getpagesize", s_getpagesize)); // alias
-    table.push(("times", s_times)); // alias
-    table.push(("getrusage", s_getrusage)); // alias
     table.push(("waitpid", s_wait4stub)); // alias
     table.push(("wait4", s_wait4stub)); // alias
     table.push(("wait", s_wait4stub)); // alias
@@ -8475,7 +8462,6 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("execv", s_execve_fail)); // alias
     table.push(("execl", s_execve_fail)); // alias
     table.push(("execvp", s_execve_fail)); // alias
-    table.push(("mknod", s_mknod)); // alias
     table.push(("vm_allocate", s_mach_vm_allocate)); // alias
     table.push(("vm_deallocate", s_mach_vm_deallocate)); // alias
     table.push(("vm_protect", s_mach_vm_protect)); // alias

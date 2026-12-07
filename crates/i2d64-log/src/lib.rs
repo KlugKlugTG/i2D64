@@ -100,6 +100,10 @@ struct Logger {
     file: Option<File>,
     lines: VecDeque<String>,
     calls: VecDeque<String>,
+    last_line: String,
+    repeat_count: u32,
+    last_call: String,
+    call_repeat_count: u32,
 }
 
 impl Logger {
@@ -116,6 +120,10 @@ impl Logger {
             file,
             lines: VecDeque::with_capacity(LOG_RING_CAPACITY),
             calls: VecDeque::with_capacity(CALL_RING_CAPACITY),
+            last_line: String::new(),
+            repeat_count: 0,
+            last_call: String::new(),
+            call_repeat_count: 0,
         }
     }
 
@@ -141,6 +149,16 @@ impl Logger {
             return;
         }
         let line = format!("[{}] {}: {}", level.as_str(), module_path, message);
+        if !self.last_line.is_empty() && self.last_line == line {
+            self.repeat_count = self.repeat_count.saturating_add(1);
+            let coalesced = format!("{line} [repeated {}x]", self.repeat_count + 1);
+            if let Some(back) = self.lines.back_mut() {
+                *back = coalesced;
+            }
+            return;
+        }
+        self.last_line = line.clone();
+        self.repeat_count = 0;
         eprintln!("{line}");
         if let Some(file) = self.file.as_mut() {
             let _ = writeln!(file, "{line}");
@@ -207,6 +225,16 @@ pub fn debug_enabled(module_path: &str) -> bool {
 pub fn record_call(description: String) {
     let _ = with_logger(|logger| {
         if logger.config.trace_hle_calls || logger.config.trace_transitions {
+            if !logger.last_call.is_empty() && logger.last_call == description {
+                logger.call_repeat_count = logger.call_repeat_count.saturating_add(1);
+                let coalesced = format!("{description} [x{}]", logger.call_repeat_count + 1);
+                if let Some(back) = logger.calls.back_mut() {
+                    *back = coalesced;
+                }
+                return;
+            }
+            logger.last_call = description.clone();
+            logger.call_repeat_count = 0;
             push_ring(&mut logger.calls, CALL_RING_CAPACITY, description);
         }
     });
@@ -236,6 +264,10 @@ pub fn clear_buffers() {
     let _ = with_logger(|logger| {
         logger.lines.clear();
         logger.calls.clear();
+        logger.last_line.clear();
+        logger.repeat_count = 0;
+        logger.last_call.clear();
+        logger.call_repeat_count = 0;
     });
 }
 
