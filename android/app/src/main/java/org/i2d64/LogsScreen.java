@@ -16,6 +16,12 @@ import android.widget.Toast;
  * Refresh, Copy, and Clear actions.
  */
 public final class LogsScreen {
+    private static String lastSessionLogs;
+
+    static void setLastSessionLogs(String logs) {
+        lastSessionLogs = logs;
+    }
+
     private static int filterMode = 0; // 0 = All, 1 = Runtime Log, 2 = HLE Calls
 
     private LogsScreen() {}
@@ -38,7 +44,7 @@ public final class LogsScreen {
         final Runnable reload = new Runnable() {
             @Override
             public void run() {
-                String full = NativeBridge.getLogs();
+                String full = lastSessionLogs == null ? NativeBridge.getLogs() : lastSessionLogs;
                 if (full == null) full = "";
                 if (filterMode == 1) {
                     int split = full.indexOf("\n== TRACED HLE CALLS ==");
@@ -81,6 +87,7 @@ public final class LogsScreen {
         TextView clearBtn = Ui.button(a, "Clear", false, new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                lastSessionLogs = null;
                 NativeBridge.clearLogs();
                 reload.run();
             }

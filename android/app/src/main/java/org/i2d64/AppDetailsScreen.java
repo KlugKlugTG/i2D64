@@ -2,7 +2,6 @@ package org.i2d64;
 
 import android.app.Activity;
 import android.app.Dialog;
-import android.content.Intent;
 import android.graphics.Typeface;
 import android.view.Gravity;
 import android.view.View;
@@ -110,11 +109,7 @@ public final class AppDetailsScreen {
             @Override
             public void onClick(View v) {
                 dialog.dismiss();
-                Intent intent = new Intent(a, EmulatorActivity.class);
-                intent.putExtra(EmulatorActivity.EXTRA_SOURCE_PATH, entry.sourcePath);
-                intent.putExtra(EmulatorActivity.EXTRA_TITLE, entry.title);
-                intent.putExtra(EmulatorActivity.EXTRA_BUNDLE_ID, entry.bundleId);
-                a.startActivity(intent);
+                EmulatorActivity.launch(a, entry);
             }
         });
         LinearLayout.LayoutParams lbp = new LinearLayout.LayoutParams(

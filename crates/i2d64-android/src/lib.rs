@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use i2d64_core::env::{Environment, RunOutcome};
@@ -17,7 +17,7 @@ use i2d64_core::macho::{MachO, MH_BUNDLE, MH_DYLIB, MH_EXECUTE};
 use i2d64_core::settings::{Settings, DEVICE_MODELS};
 use i2d64_hle::metal_vk::{
     display_buffer, run_interactive_loop, TouchInput, VulkanBridgeInfo, SESSION_PAUSED,
-    SESSION_RUNNING,
+    SESSION_FRAME_PROGRESS, SESSION_GUEST_PRESENTED, SESSION_RUNNING,
 };
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jstring};
@@ -466,7 +466,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGlRenderFrame(
     if !b.loaded {
         return;
     }
-    let (fb_w, fb_h, rgba_clone) = match display_buffer().lock() {
+    let (fb_w, fb_h, rgba_clone) = match display_buffer().try_lock() {
         Ok(fb) => (fb.width as i32, fb.height as i32, fb.rgba.clone()),
         Err(_) => return,
     };
@@ -1116,6 +1116,20 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLaunchCheck(
 /// (if needed), initializes the Metal-to-Vulkan / UIKit framebuffer, and
 /// launches the 64-bit iOS executable on a dedicated guest thread.
 static LAST_CRASH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static SESSION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SESSION_STAGE: AtomicU8 = AtomicU8::new(0);
+const STAGE_EXTRACTING: u8 = 1;
+const STAGE_LOADING: u8 = 2;
+const STAGE_EXECUTING: u8 = 3;
+
+struct SessionWorker;
+impl Drop for SessionWorker {
+    fn drop(&mut self) {
+        i2d64_core::abi::set_current_env(std::ptr::null_mut());
+        SESSION_RUNNING.store(false, Ordering::Release);
+        SESSION_WORKER_ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 fn last_crash_lock() -> &'static Mutex<Option<String>> {
     LAST_CRASH.get_or_init(|| Mutex::new(None))
@@ -1147,12 +1161,15 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     let settings = current_settings();
     let model = settings.device_model();
 
-    // Clear any previous crash report, log buffers, and stop any previous session first.
+    if SESSION_WORKER_ACTIVE.swap(true, Ordering::AcqRel) {
+        return to_jstring(&mut env, "A guest is already running");
+    }
     *last_crash_lock().lock().unwrap_or_else(|e| e.into_inner()) = None;
     i2d64_log::clear_buffers();
-    SESSION_RUNNING.store(false, Ordering::SeqCst);
-    SESSION_PAUSED.store(false, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    SESSION_PAUSED.store(false, Ordering::Relaxed);
+    SESSION_GUEST_PRESENTED.store(false, Ordering::Relaxed);
+    SESSION_FRAME_PROGRESS.store(0, Ordering::Relaxed);
+    SESSION_STAGE.store(STAGE_EXTRACTING, Ordering::Relaxed);
 
     let fb_w = (model.screen_points.0 as u32).max(320);
     let fb_h = (model.screen_points.1 as u32).max(568);
@@ -1165,11 +1182,15 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
 
     SESSION_RUNNING.store(true, Ordering::SeqCst);
 
-    std::thread::spawn(move || {
+    let worker = SessionWorker;
+    let result = std::thread::Builder::new().name("ios-guest".to_string()).spawn(move || {
+        let _worker = worker;
         run_game_session(PathBuf::from(path_str), PathBuf::from(extract_str), settings);
     });
-
-    to_jstring(&mut env, "OK")
+    match result {
+        Ok(_) => to_jstring(&mut env, "OK"),
+        Err(err) => to_jstring(&mut env, &format!("Could not start the guest thread: {err}")),
+    }
 }
 
 fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Settings) {
@@ -1192,6 +1213,7 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
             return;
         }
     };
+    SESSION_STAGE.store(STAGE_LOADING, Ordering::Relaxed);
     let info = match load_app_info(&app_dir).or_else(|_| load_app_info(&source_path)) {
         Ok(i) => i,
         Err(e) => {
@@ -1288,6 +1310,7 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
         i2d64_log::log_info!("loading Mach-O executable {}", exec_path.display());
         match load_main(&mut env, &exec_path, &exec_bytes, &opts) {
             Ok(_main_idx) => {
+                SESSION_STAGE.store(STAGE_EXECUTING, Ordering::Relaxed);
                 i2d64_log::log_info!(
                     "loaded {} Mach-O image(s); invoking ObjC +load, initializers & LC_MAIN",
                     env.images.len()
@@ -1306,7 +1329,11 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
                     Ok(RunOutcome::Exited(code)) | Ok(RunOutcome::GuestExit(code)) => {
                         i2d64_log::log_info!("guest main exited with code {}", code);
                         if SESSION_RUNNING.load(Ordering::Relaxed) {
-                            run_interactive_loop(&mut env);
+                            if code == 0 {
+                                run_interactive_loop(&mut env);
+                            } else {
+                                report_crash(&info.title, &format!("Guest exited with code {code}"), None);
+                            }
                         }
                     }
                     Ok(RunOutcome::Stopped(reason)) => {
@@ -1437,7 +1464,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionStats(
 ) -> jstring {
     let running = SESSION_RUNNING.load(Ordering::Relaxed) as u8;
     let paused = SESSION_PAUSED.load(Ordering::Relaxed) as u8;
-    let line = if let Ok(fb) = display_buffer().lock() {
+    let line = if let Ok(fb) = display_buffer().try_lock() {
         format!(
             "{}\t{}\t{}\t{}\t{}\t{:.1}\t{}\t{}\t{}",
             running,
@@ -1451,9 +1478,38 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionStats(
             sanitize(&fb.status_line),
         )
     } else {
-        "0\t0\t393\t852\t0\t0.0\t0\tMetal -> Vulkan\tIdle".to_string()
+        String::new()
     };
     to_jstring(&mut env, &line)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionProgress(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    if !SESSION_RUNNING.load(Ordering::Acquire) {
+        return to_jstring(&mut env, "");
+    }
+    let stage = SESSION_STAGE.load(Ordering::Relaxed);
+    let completed = SESSION_FRAME_PROGRESS.load(Ordering::Relaxed);
+    let presented = SESSION_GUEST_PRESENTED.load(Ordering::Acquire) as u8;
+    to_jstring(&mut env, &format!("{stage} {completed} {presented}"))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeReportWatchdogTimeout(
+    mut env: JNIEnv,
+    _class: JClass,
+    title: JString,
+    reason: JString,
+) -> jstring {
+    let title = from_jstring(&mut env, &title);
+    let reason = from_jstring(&mut env, &reason);
+    if SESSION_RUNNING.load(Ordering::Acquire) {
+        report_crash(&title, &reason, None);
+    }
+    Java_org_i2d64_NativeBridge_nativePollCrashReport(env, _class)
 }
 
 #[no_mangle]
@@ -1576,8 +1632,8 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativePollAudioCommand(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let cmd = i2d64_hle::metal_vk::display_buffer()
-        .lock()
+    let cmd = display_buffer()
+        .try_lock()
         .ok()
         .and_then(|mut fb| fb.audio_commands.pop_front())
         .unwrap_or_default();

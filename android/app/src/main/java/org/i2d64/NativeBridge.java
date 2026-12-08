@@ -169,6 +169,15 @@ public final class NativeBridge {
         }
     }
 
+    static String getSessionProgress() {
+        return LOADED ? nativeGetSessionProgress() : "";
+    }
+
+    static String reportWatchdogTimeout(String title, String reason) {
+        String report = LOADED ? nativeReportWatchdogTimeout(title, reason) : null;
+        return report == null ? "" : report;
+    }
+
     public static String pollCrashReport() {
         if (!LOADED) return "";
         try {
@@ -240,6 +249,10 @@ public final class NativeBridge {
     public static native void nativeSendTouch(int phase, float x, float y, int pointerId);
 
     public static native String nativeGetSessionStats();
+
+    private static native String nativeGetSessionProgress();
+
+    private static native String nativeReportWatchdogTimeout(String title, String reason);
 
     public static native String nativePollCrashReport();
 

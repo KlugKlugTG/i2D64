@@ -63,12 +63,11 @@ pub const S_SYMBOL_STUBS: u32 = 0x8;
 pub const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
 pub const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6;
 pub const S_LAZY_SYMBOL_POINTERS: u32 = 0x7;
-pub const S_THREAD_LOCAL_VARIABLES: u32 = 0x11;
-pub const S_THREAD_LOCAL_VARIABLES_INIT: u32 = 0x12;
-pub const S_THREAD_LOCAL_STATIC_INIT: u32 = 0x13;
+pub const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
+pub const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
+pub const S_THREAD_LOCAL_VARIABLES: u32 = 0x13;
 pub const S_THREAD_LOCAL_INIT_FUNCTION_POINTERS: u32 = 0x15;
-pub const S_THREAD_LOCAL_INITIALIZED_VALUES: u32 = 0x16;
-pub const S_INIT_FUNC_OFFSETS: u32 = 0x18;
+pub const S_INIT_FUNC_OFFSETS: u32 = 0x16;
 pub const S_COALESCED: u32 = 0x16;
 
 /// Segment flags: the segment is a thread-local segment.
