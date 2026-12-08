@@ -39,7 +39,7 @@ pub struct Regs {
     /// x0..x30 (x29 = fp, x30 = lr as seen by the guest). Slot 31 is
     /// padding: it keeps `v` at a 16-byte-aligned offset so the
     /// assembly save/restore sequences can use `stp`/`ldp` on q
-    /// registers (which require 16-byte-aligned offsets).
+    /// registers. Each pair occupies 32 bytes.
     pub x: [u64; 32],
     /// v0..v7 as (low, high) 64-bit halves.
     pub v: [[u64; 2]; 8],
@@ -991,9 +991,9 @@ i2d64_host_entry_call:
     str x29, [sp, #232]
     str x30, [sp, #240]
     stp q0, q1, [sp, #256]
-    stp q2, q3, [sp, #272]
-    stp q4, q5, [sp, #288]
-    stp q6, q7, [sp, #304]
+    stp q2, q3, [sp, #288]
+    stp q4, q5, [sp, #320]
+    stp q6, q7, [sp, #352]
     add x9, sp, #416
     str x9, [sp, #384]
     str x30, [sp, #392]
@@ -1004,9 +1004,9 @@ i2d64_host_entry_call:
     mov x1, x16
     mov x2, sp
     bl i2d64_dispatch_asm
-    ldp q6, q7, [sp, #304]
-    ldp q4, q5, [sp, #288]
-    ldp q2, q3, [sp, #272]
+    ldp q6, q7, [sp, #352]
+    ldp q4, q5, [sp, #320]
+    ldp q2, q3, [sp, #288]
     ldp q0, q1, [sp, #256]
     ldr x30, [sp, #240]
     ldr x29, [sp, #232]
@@ -1052,9 +1052,9 @@ i2d64_host_entry_patch:
     str x29, [sp, #232]
     str x30, [sp, #240]
     stp q0, q1, [sp, #256]
-    stp q2, q3, [sp, #272]
-    stp q4, q5, [sp, #288]
-    stp q6, q7, [sp, #304]
+    stp q2, q3, [sp, #288]
+    stp q4, q5, [sp, #320]
+    stp q6, q7, [sp, #352]
     ldr x9, [sp, #416]
     str x9, [sp, #128]
     add x9, sp, #448
@@ -1074,9 +1074,9 @@ i2d64_host_entry_patch:
     ldr x17, [sp, #392]
     str x17, [sp, #432]
     ldr x30, [sp, #400]
-    ldp q6, q7, [sp, #304]
-    ldp q4, q5, [sp, #288]
-    ldp q2, q3, [sp, #272]
+    ldp q6, q7, [sp, #352]
+    ldp q4, q5, [sp, #320]
+    ldp q2, q3, [sp, #288]
     ldp q0, q1, [sp, #256]
     ldr x29, [sp, #232]
     ldp x27, x28, [sp, #216]
@@ -1119,15 +1119,16 @@ i2d64_call_guest_asm:
     ldp x6, x7, [x19, #48]
     ldr x8, [x19, #64]
     ldp q0, q1, [x19, #256]
-    ldp q2, q3, [x19, #272]
-    ldp q4, q5, [x19, #288]
-    ldp q6, q7, [x19, #304]
+    ldp q2, q3, [x19, #288]
+    ldp q4, q5, [x19, #320]
+    ldp q6, q7, [x19, #352]
     mov sp, x21
     adr x30, i2d64_guest_return
     br x20
 i2d64_guest_return:
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
+    stp q2, q3, [x19, #288]
     mov sp, x22
     bl i2d64_pop_host_sp
 i2d64_guest_abort_restore:
@@ -1196,9 +1197,9 @@ i2d64_host_entry_call:
     str x29, [sp, #232]
     str x30, [sp, #240]
     stp q0, q1, [sp, #256]
-    stp q2, q3, [sp, #272]
-    stp q4, q5, [sp, #288]
-    stp q6, q7, [sp, #304]
+    stp q2, q3, [sp, #288]
+    stp q4, q5, [sp, #320]
+    stp q6, q7, [sp, #352]
     add x9, sp, #416
     str x9, [sp, #384]
     str x30, [sp, #392]
@@ -1210,9 +1211,9 @@ i2d64_host_entry_call:
     mov x2, sp
     bl i2d64_dispatch_asm
     cbnz x0, i2d64_guest_abort
-    ldp q6, q7, [sp, #304]
-    ldp q4, q5, [sp, #288]
-    ldp q2, q3, [sp, #272]
+    ldp q6, q7, [sp, #352]
+    ldp q4, q5, [sp, #320]
+    ldp q2, q3, [sp, #288]
     ldp q0, q1, [sp, #256]
     ldr x30, [sp, #240]
     cbnz x30, 1f
@@ -1261,9 +1262,9 @@ i2d64_host_entry_patch:
     str x29, [sp, #232]
     str x30, [sp, #240]
     stp q0, q1, [sp, #256]
-    stp q2, q3, [sp, #272]
-    stp q4, q5, [sp, #288]
-    stp q6, q7, [sp, #304]
+    stp q2, q3, [sp, #288]
+    stp q4, q5, [sp, #320]
+    stp q6, q7, [sp, #352]
     ldr x9, [sp, #416]
     str x9, [sp, #128]
     add x9, sp, #448
@@ -1283,9 +1284,9 @@ i2d64_host_entry_patch:
     ldr x17, [sp, #392]
     str x17, [sp, #432]
     ldr x30, [sp, #400]
-    ldp q6, q7, [sp, #304]
-    ldp q4, q5, [sp, #288]
-    ldp q2, q3, [sp, #272]
+    ldp q6, q7, [sp, #352]
+    ldp q4, q5, [sp, #320]
+    ldp q2, q3, [sp, #288]
     ldp q0, q1, [sp, #256]
     ldr x29, [sp, #232]
     ldp x27, x28, [sp, #216]
@@ -1336,9 +1337,9 @@ i2d64_call_guest_asm:
     ldp x6, x7, [x19, #48]
     ldr x8, [x19, #64]
     ldp q0, q1, [x19, #256]
-    ldp q2, q3, [x19, #272]
-    ldp q4, q5, [x19, #288]
-    ldp q6, q7, [x19, #304]
+    ldp q2, q3, [x19, #288]
+    ldp q4, q5, [x19, #320]
+    ldp q6, q7, [x19, #352]
     mov sp, x21
     adr x30, i2d64_guest_return
     br x20
@@ -1349,6 +1350,7 @@ i2d64_guest_return:
     ldr x19, [sp, #16]
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
+    stp q2, q3, [x19, #288]
     ldr x18, [sp]
     bl i2d64_pop_host_sp
 i2d64_guest_abort_restore:

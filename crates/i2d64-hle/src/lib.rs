@@ -38,6 +38,8 @@ pub mod dispatch_pthread;
 pub mod foundation;
 pub mod libc;
 mod legacy_nib;
+#[cfg(target_os = "android")]
+mod android_gles;
 pub mod metal_vk;
 pub mod objc;
 
@@ -279,6 +281,8 @@ pub fn register_all(env: &mut Environment) {
     dispatch_pthread::register(&mut tables);
     foundation::register(&mut tables);
     metal_vk::register(&mut tables);
+    #[cfg(target_os = "android")]
+    android_gles::register(&mut tables);
     env.dyld.register_all(&tables);
     env.syscall_fn = Some(libc::syscall_dispatch);
     libc::init(env);
