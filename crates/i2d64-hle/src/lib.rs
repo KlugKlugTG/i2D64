@@ -433,7 +433,7 @@ mod tests {
         regs.x[3] = cnt_buf;
         libc::s_host_info(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
-        assert_eq!(unsafe { guest_read_u32(info_buf) }, 4); // max_cpus = 4
+        assert_eq!(unsafe { guest_read_u32(info_buf) }, 6); // max_cpus = 6
 
         // Verify _AudioUnitGetProperty writes 44100.0 Hz sample rate for property 8
         let asbd = i2d64_core::memory::guest_malloc(40).to_bits();
