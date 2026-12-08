@@ -1158,8 +1158,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     let fb_h = (model.screen_points.1 as u32).max(568);
     if let Ok(mut fb) = display_buffer().lock() {
         fb.resize(fb_w, fb_h);
-        fb.frame_number = 1;
-        fb.draw_calls = 0;
+        fb.reset_frame_stats();
         fb.clear(0, 0, 0, 255);
         fb.status_line = "Starting...".to_string();
     }

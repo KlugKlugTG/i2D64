@@ -47,6 +47,7 @@ pub struct DisplayBuffer {
     pub frame_number: u64,
     pub fps: f32,
     pub draw_calls: u64,
+    pending_draw_calls: u64,
     pub hle_calls: u64,
     pub backend_name: String,
     pub vk_device_name: String,
@@ -65,6 +66,7 @@ impl DisplayBuffer {
             frame_number: 0,
             fps: 0.0,
             draw_calls: 0,
+            pending_draw_calls: 0,
             hle_calls: 0,
             backend_name: "Metal -> Vulkan 1.1".to_string(),
             vk_device_name: "Vulkan Hardware Bridge".to_string(),
@@ -72,6 +74,22 @@ impl DisplayBuffer {
             touches: VecDeque::new(),
             audio_commands: VecDeque::new(),
         }
+    }
+
+    pub fn reset_frame_stats(&mut self) {
+        self.frame_number = 1;
+        self.fps = 0.0;
+        self.draw_calls = 0;
+        self.pending_draw_calls = 0;
+    }
+
+    fn record_draw(&mut self) {
+        self.pending_draw_calls += 1;
+    }
+
+    fn finish_frame(&mut self) {
+        self.frame_number += 1;
+        self.draw_calls = std::mem::take(&mut self.pending_draw_calls);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1137,15 +1155,13 @@ fn hm_mtlenc_draw(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
     gfx.draw_calls += 1;
     gfx.bound_mtl_vcount = vcount;
     let bound_tex = gfx.bound_mtl_tex;
-    if let Some(tex) = gfx.textures.get(&bound_tex).cloned() {
-        if let Ok(mut fb) = display_buffer().lock() {
+    if let Ok(mut fb) = display_buffer().lock() {
+        fb.record_draw();
+        if let Some(tex) = gfx.textures.get(&bound_tex) {
             let fw = fb.width as i32;
             let fh = fb.height as i32;
             fb.blit_rgba(&tex.rgba, tex.width, tex.height, 0, 0, fw, fh);
-            fb.draw_calls += 1;
         }
-    } else if let Ok(mut fb) = display_buffer().lock() {
-        fb.draw_calls += 1;
     }
     regs.set_ret_int(0);
 }
@@ -1998,22 +2014,17 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
     let gfx = &mut crate::state(env).graphics;
     gfx.draw_calls += 1;
 
-    if !tris.is_empty() {
-        if let Ok(mut fb) = display_buffer().lock() {
+    if let Ok(mut fb) = display_buffer().lock() {
+        fb.record_draw();
+        if !tris.is_empty() {
             for (v0, v1, v2) in &tris {
                 fb.draw_textured_triangle(*v0, *v1, *v2, tex_opt.as_ref());
             }
-            fb.draw_calls += 1;
-        }
-    } else if let Some(tex) = tex_opt {
-        if let Ok(mut fb) = display_buffer().lock() {
+        } else if let Some(tex) = tex_opt {
             let fw = fb.width as i32;
             let fh = fb.height as i32;
             fb.blit_rgba(&tex.rgba, tex.width, tex.height, 0, 0, fw, fh);
-            fb.draw_calls += 1;
         }
-    } else if let Ok(mut fb) = display_buffer().lock() {
-        fb.draw_calls += 1;
     }
 }
 
@@ -3557,8 +3568,8 @@ pub fn composite_frame(env: &mut Environment) {
     let has_clear = gfx.has_custom_clear;
     let clear_col = gfx.clear_color;
     let draw_calls = gfx.draw_calls;
-    let views: Vec<ViewNode> = gfx.views.values().cloned().collect();
-    let textures_clone = gfx.textures.clone();
+    let views = &gfx.views;
+    let textures = &gfx.textures;
     let splash_count = gfx.splash_screens.len().min(2);
     let guest_has_rendered = draw_calls > 0;
     let active_splash = if splash_count > 0 && !guest_has_rendered {
@@ -3574,7 +3585,7 @@ pub fn composite_frame(env: &mut Environment) {
     };
 
     if let Ok(mut fb) = display_buffer().lock() {
-        fb.frame_number += 1;
+        fb.finish_frame();
         if let Some(splash) = active_splash {
             if let Ok(mut guard) = last_splash_texture().lock() {
                 *guard = Some(splash.clone());
@@ -3595,7 +3606,7 @@ pub fn composite_frame(env: &mut Environment) {
         // IMPORTANT: When OpenGL ES / Metal draw calls are active (`draw_calls > 0`),
         // never paint opaque view `bg_color` (such as UIWindow's black background) over
         // the already-rendered 3D/2D framebuffer!
-        for v in &views {
+        for v in views.values() {
             if v.hidden {
                 continue;
             }
@@ -3609,7 +3620,7 @@ pub fn composite_frame(env: &mut Environment) {
                 );
             }
             if let Some(tex_id) = v.image_tex {
-                if let Some(t) = textures_clone.get(&tex_id) {
+                if let Some(t) = textures.get(&tex_id) {
                     fb.blit_rgba(
                         &t.rgba,
                         t.width,

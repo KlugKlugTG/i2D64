@@ -159,11 +159,38 @@ impl Logger {
         }
         self.last_line = line.clone();
         self.repeat_count = 0;
-        eprintln!("{line}");
+        emit_platform_log(level, &line);
         if let Some(file) = self.file.as_mut() {
             let _ = writeln!(file, "{line}");
         }
         push_ring(&mut self.lines, LOG_RING_CAPACITY, line);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn emit_platform_log(_level: Level, line: &str) {
+    eprintln!("{line}");
+}
+
+#[cfg(target_os = "android")]
+fn emit_platform_log(level: Level, line: &str) {
+    use std::ffi::{c_char, c_int, CString};
+
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    let priority = match level {
+        Level::Error => 6,
+        Level::Warn => 5,
+        Level::Info => 4,
+        Level::Debug => 3,
+        Level::Trace => 2,
+    };
+    if let Ok(text) = CString::new(line) {
+        // Both pointers remain valid for the duration of the call.
+        unsafe { __android_log_write(priority, c"i2D64".as_ptr(), text.as_ptr()) };
     }
 }
 

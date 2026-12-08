@@ -191,7 +191,7 @@ public final class EmulatorActivity extends Activity {
         hud.setPadding(hp, vp, hp, vp);
 
         hudStats = new TextView(this);
-        hudStats.setText("60.0 FPS");
+        hudStats.setText("0.0 FPS  ·  0 draws/frame");
         hudStats.setTextColor(Ui.TEXT_SECONDARY);
         hudStats.setTextSize(11f);
         hudStats.setTypeface(Typeface.MONOSPACE);
@@ -374,8 +374,7 @@ public final class EmulatorActivity extends Activity {
                     setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
                 }
             } catch (Throwable ignored) {}
-            String fps = cols[5];
-            hudStats.setText(String.format(Locale.US, "%s FPS", fps));
+            hudStats.setText(String.format(Locale.US, "%s FPS  ·  %s draws/frame", cols[5], cols[6]));
         }
     }
 

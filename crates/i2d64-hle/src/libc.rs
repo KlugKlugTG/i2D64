@@ -9687,6 +9687,22 @@ fn s_sqlite3_errmsg(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(guest_strdup("not an error"));
 }
 
+// Darwin's ARM64 stack probe takes the size in x9 and preserves the arguments.
+fn s_chkstk_darwin(env: &mut Environment, regs: &mut Regs) {
+    let requested = regs.x[9];
+    let within_stack = env.threads.current().is_some_and(|thread| {
+        regs.sp <= thread.stack_top
+            && regs.sp.checked_sub(requested).is_some_and(|bottom| bottom >= thread.stack_base)
+    });
+    // The thread manager maps the entire guest stack read/write at registration.
+    if !within_stack {
+        env.stop_with_report(
+            &format!("Guest stack probe exceeded the mapped stack ({requested} bytes requested)"),
+            regs,
+        );
+    }
+}
+
 // =====================================================================
 // Registration
 // =====================================================================
@@ -9703,6 +9719,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("_NSGetProgname", s_NSGetProgname));
     table.push(("NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
+    table.push(("__chkstk_darwin", s_chkstk_darwin));
     table.push(("__error", s___error));
     table.push(("_exit", s__exit));
     table.push(("abort", s_abort));
