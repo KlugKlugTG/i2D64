@@ -5658,6 +5658,11 @@ pub fn init(env: &mut Environment) {
         MethodImp::Host(hm_cadisplaylink_create),
     );
     objc.add_instance_method(
+        "UIScreen",
+        "displayLinkWithTarget:selector:",
+        MethodImp::Host(hm_cadisplaylink_create),
+    );
+    objc.add_instance_method(
         "CADisplayLink",
         "duration",
         MethodImp::Host(hm_cadisplaylink_duration),
