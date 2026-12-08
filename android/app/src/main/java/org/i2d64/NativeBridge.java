@@ -178,6 +178,15 @@ public final class NativeBridge {
         }
     }
 
+    public static String pollAudioCommand() {
+        if (!LOADED) return "";
+        try {
+            return nativePollAudioCommand();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     public static void glSurfaceCreated() {
         if (!LOADED) return;
         try {
@@ -233,6 +242,8 @@ public final class NativeBridge {
     public static native String nativeGetSessionStats();
 
     public static native String nativePollCrashReport();
+
+    public static native String nativePollAudioCommand();
 
     public static native void nativeGlSurfaceCreated();
 

@@ -582,9 +582,339 @@ fn hm_nsarray_add(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel
     regs.set_ret_int(0);
 }
 
-fn hm_nsdict_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let d = crate::state(env).objc.alloc_object("NSMutableDictionary");
+fn hm_nsarray_with_objects_varargs(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    sel: &str,
+) {
+    let first = regs.x[2];
+    let mut items = Vec::new();
+    if first != 0 {
+        items.push(first);
+        let sp = regs.sp;
+        if sp >= 0x10000 {
+            for idx in 0..64u64 {
+                let slot = sp + idx * 8;
+                if !env.memory.is_mapped(slot, 8) {
+                    break;
+                }
+                let val = unsafe { guest_read_u64(slot) };
+                if val == 0 {
+                    break;
+                }
+                items.push(val);
+            }
+        }
+    }
+    let obj = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else if sel.contains("set") || sel.contains("Set") {
+        crate::state(env).objc.alloc_object("NSMutableSet")
+    } else {
+        crate::state(env).objc.alloc_object("NSMutableArray")
+    };
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(obj);
+}
+
+fn hm_nsarray_first_last(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let val = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| {
+            if sel == "lastObject" {
+                o.array_val.last().copied()
+            } else {
+                o.array_val.first().copied()
+            }
+        })
+        .unwrap_or(0);
+    regs.set_ret_int(val);
+}
+
+fn hm_nsarray_all_objects(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let items = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.array_val.clone())
+        .unwrap_or_default();
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(arr);
+}
+
+fn hm_nsarray_contains(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let needle = regs.x[2];
+    let found = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.array_val.iter().find(|&&x| x == needle).copied())
+        .unwrap_or(0);
+    if sel == "member:" {
+        regs.set_ret_int(found);
+    } else {
+        regs.set_ret_int((found != 0) as u64);
+    }
+}
+
+fn hm_nsarray_index_of(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let needle = regs.x[2];
+    let idx = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.array_val.iter().position(|&x| x == needle))
+        .map(|i| i as u64)
+        .unwrap_or(0x7fff_ffff_ffff_ffff); // NSNotFound
+    regs.set_ret_int(idx);
+}
+
+fn hm_nsarray_remove(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let arg = regs.x[2];
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        if sel == "removeAllObjects" {
+            o.array_val.clear();
+        } else if sel == "removeLastObject" {
+            o.array_val.pop();
+        } else if sel == "removeObjectAtIndex:" {
+            let idx = arg as usize;
+            if idx < o.array_val.len() {
+                o.array_val.remove(idx);
+            }
+        } else {
+            o.array_val.retain(|&x| x != arg);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsarray_with_array(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let src = regs.x[2];
+    let items = crate::state(env)
+        .objc
+        .objects
+        .get(&src)
+        .map(|o| o.array_val.clone())
+        .unwrap_or_default();
+    if sel == "addObjectsFromArray:" || sel == "unionSet:" {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.array_val.extend(items);
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    let obj = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else if sel.contains("set") || sel.contains("Set") {
+        crate::state(env).objc.alloc_object("NSMutableSet")
+    } else {
+        crate::state(env).objc.alloc_object("NSMutableArray")
+    };
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(obj);
+}
+
+fn hm_nsfast_enum(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    // - (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id *)stackbuf count:(NSUInteger)len
+    let state_ptr = regs.x[2];
+    let stackbuf = regs.x[3];
+    let max_len = (regs.x[4] as usize).clamp(1, 64);
+    if state_ptr < 0x1000 || stackbuf < 0x1000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let cur_idx = unsafe { guest_read_u64(state_ptr) as usize };
+    let items: Vec<GuestUSize> = {
+        let mut v = Vec::new();
+        if let Some(o) = crate::state(env).objc.objects.get(&recv) {
+            if !o.array_val.is_empty() {
+                v = o.array_val.clone();
+            } else if !o.dict_val.is_empty() {
+                let keys: Vec<String> = o.dict_val.keys().cloned().collect();
+                for k in keys {
+                    v.push(crate::state(env).objc.alloc_nsstring(&k));
+                }
+            }
+        }
+        v
+    };
+    if cur_idx >= items.len() {
+        regs.set_ret_int(0);
+        return;
+    }
+    let batch = (items.len() - cur_idx).min(max_len);
+    unsafe {
+        for i in 0..batch {
+            guest_write_u64(stackbuf + (i as u64) * 8, items[cur_idx + i]);
+        }
+        guest_write_u64(state_ptr, (cur_idx + batch) as u64);
+        guest_write_u64(state_ptr + 8, stackbuf);
+        guest_write_u64(state_ptr + 16, state_ptr + 24);
+    }
+    regs.set_ret_int(batch as u64);
+}
+
+fn hm_object_enumerator(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let items: Vec<GuestUSize> = {
+        let mut v = Vec::new();
+        if let Some(o) = crate::state(env).objc.objects.get(&recv) {
+            if !o.array_val.is_empty() {
+                v = o.array_val.clone();
+            } else if !o.dict_val.is_empty() {
+                if sel == "keyEnumerator" {
+                    let keys: Vec<String> = o.dict_val.keys().cloned().collect();
+                    for k in keys {
+                        v.push(crate::state(env).objc.alloc_nsstring(&k));
+                    }
+                } else {
+                    v = o.dict_val.values().copied().collect();
+                }
+            }
+        }
+        v
+    };
+    let en = crate::state(env).objc.alloc_object("NSEnumerator");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&en) {
+        o.array_val = items;
+        o.props.insert("idx".to_string(), 0);
+    }
+    regs.set_ret_int(en);
+}
+
+fn hm_nsenumerator_next(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let next = crate::state(env)
+        .objc
+        .objects
+        .get_mut(&recv)
+        .and_then(|o| {
+            let idx = o.props.get("idx").copied().unwrap_or(0) as usize;
+            let val = o.array_val.get(idx).copied();
+            o.props.insert("idx".to_string(), (idx + 1) as u64);
+            val
+        })
+        .unwrap_or(0);
+    regs.set_ret_int(next);
+}
+
+fn hm_nsdict_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let d = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSMutableDictionary")
+    };
     regs.set_ret_int(d);
+}
+
+fn hm_nsdict_with_object_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let val = regs.x[2];
+    let key_ptr = regs.x[3];
+    let key = crate::state(env)
+        .objc
+        .read_nsstring(key_ptr)
+        .unwrap_or_else(|| format!("{:#x}", key_ptr));
+    let d = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSMutableDictionary")
+    };
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+        o.dict_val.insert(key, val);
+    }
+    regs.set_ret_int(d);
+}
+
+fn hm_nsdict_with_objects_keys_count(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    sel: &str,
+) {
+    let objs_ptr = regs.x[2];
+    let keys_ptr = regs.x[3];
+    let count = (regs.x[4] as usize).min(4096);
+    let d = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSMutableDictionary")
+    };
+    if objs_ptr >= 0x1000 && keys_ptr >= 0x1000 {
+        for i in 0..count {
+            let v = unsafe { guest_read_u64(objs_ptr + (i as u64) * 8) };
+            let k_ptr = unsafe { guest_read_u64(keys_ptr + (i as u64) * 8) };
+            let key = crate::state(env)
+                .objc
+                .read_nsstring(k_ptr)
+                .unwrap_or_else(|| format!("{:#x}", k_ptr));
+            if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+                o.dict_val.insert(key, v);
+            }
+        }
+    }
+    regs.set_ret_int(d);
+}
+
+fn hm_nsdict_count(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let c = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.dict_val.len() as u64)
+        .unwrap_or(0);
+    regs.set_ret_int(c);
+}
+
+fn hm_nsdict_remove(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    if sel == "removeAllObjects" {
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.dict_val.clear();
+        }
+    } else {
+        let key_ptr = regs.x[2];
+        let key = crate::state(env)
+            .objc
+            .read_nsstring(key_ptr)
+            .unwrap_or_else(|| format!("{:#x}", key_ptr));
+        if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+            o.dict_val.remove(&key);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nsdict_all_keys_values(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let items: Vec<GuestUSize> = if sel == "allKeys" {
+        let keys: Vec<String> = crate::state(env)
+            .objc
+            .objects
+            .get(&recv)
+            .map(|o| o.dict_val.keys().cloned().collect())
+            .unwrap_or_default();
+        keys.into_iter()
+            .map(|k| crate::state(env).objc.alloc_nsstring(&k))
+            .collect()
+    } else {
+        crate::state(env)
+            .objc
+            .objects
+            .get(&recv)
+            .map(|o| o.dict_val.values().copied().collect())
+            .unwrap_or_default()
+    };
+    let arr = crate::state(env).objc.alloc_object("NSMutableArray");
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&arr) {
+        o.array_val = items;
+    }
+    regs.set_ret_int(arr);
 }
 
 fn hm_nsdict_object_for_key(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
@@ -2805,9 +3135,30 @@ pub fn init(env: &mut Environment) {
         objc.add_instance_method(cls, "setLength:", MethodImp::Host(hm_nsdata_set_length));
     }
 
-    // NSArray
-    for cls in ["NSArray", "NSMutableArray"] {
+    // NSArray & NSSet
+    let _ = objc.ensure_class("NSEnumerator", Some("NSObject"));
+    objc.add_instance_method(
+        "NSEnumerator",
+        "nextObject",
+        MethodImp::Host(hm_nsenumerator_next),
+    );
+    objc.add_instance_method(
+        "NSEnumerator",
+        "allObjects",
+        MethodImp::Host(hm_nsarray_all_objects),
+    );
+    objc.add_instance_method(
+        "NSEnumerator",
+        "countByEnumeratingWithState:objects:count:",
+        MethodImp::Host(hm_nsfast_enum),
+    );
+    for cls in ["NSArray", "NSMutableArray", "NSSet", "NSMutableSet"] {
         objc.add_class_method(cls, "array", MethodImp::Host(hm_nsarray_new));
+        objc.add_class_method(cls, "set", MethodImp::Host(hm_nsarray_new));
+        objc.add_class_method(cls, "arrayWithCapacity:", MethodImp::Host(hm_nsarray_new));
+        objc.add_class_method(cls, "setWithCapacity:", MethodImp::Host(hm_nsarray_new));
+        objc.add_instance_method(cls, "init", MethodImp::Host(hm_nsdict_new));
+        objc.add_instance_method(cls, "initWithCapacity:", MethodImp::Host(hm_nsdict_new));
         objc.add_class_method(
             cls,
             "arrayWithObject:",
@@ -2815,9 +3166,36 @@ pub fn init(env: &mut Environment) {
         );
         objc.add_class_method(
             cls,
-            "arrayWithObjects:count:",
+            "setWithObject:",
+            MethodImp::Host(hm_nsarray_with_object),
+        );
+        for sel in ["arrayWithObjects:", "setWithObjects:"] {
+            objc.add_class_method(cls, sel, MethodImp::Host(hm_nsarray_with_objects_varargs));
+        }
+        objc.add_instance_method(
+            cls,
+            "initWithObjects:",
+            MethodImp::Host(hm_nsarray_with_objects_varargs),
+        );
+        for sel in ["arrayWithObjects:count:", "setWithObjects:count:"] {
+            objc.add_class_method(cls, sel, MethodImp::Host(hm_nsarray_with_objects_count));
+        }
+        objc.add_instance_method(
+            cls,
+            "initWithObjects:count:",
             MethodImp::Host(hm_nsarray_with_objects_count),
         );
+        for sel in ["arrayWithArray:", "setWithArray:", "setWithSet:"] {
+            objc.add_class_method(cls, sel, MethodImp::Host(hm_nsarray_with_array));
+        }
+        for sel in [
+            "initWithArray:",
+            "initWithSet:",
+            "addObjectsFromArray:",
+            "unionSet:",
+        ] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_with_array));
+        }
         objc.add_instance_method(cls, "count", MethodImp::Host(hm_nsarray_count));
         objc.add_instance_method(
             cls,
@@ -2829,12 +3207,69 @@ pub fn init(env: &mut Environment) {
             "objectAtIndexedSubscript:",
             MethodImp::Host(hm_nsarray_object_at),
         );
+        for sel in ["firstObject", "lastObject", "anyObject"] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_first_last));
+        }
+        objc.add_instance_method(
+            cls,
+            "allObjects",
+            MethodImp::Host(hm_nsarray_all_objects),
+        );
+        for sel in ["containsObject:", "member:"] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_contains));
+        }
+        objc.add_instance_method(
+            cls,
+            "indexOfObject:",
+            MethodImp::Host(hm_nsarray_index_of),
+        );
         objc.add_instance_method(cls, "addObject:", MethodImp::Host(hm_nsarray_add));
+        for sel in [
+            "removeObject:",
+            "removeObjectAtIndex:",
+            "removeLastObject",
+            "removeAllObjects",
+        ] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsarray_remove));
+        }
+        objc.add_instance_method(
+            cls,
+            "objectEnumerator",
+            MethodImp::Host(hm_object_enumerator),
+        );
+        objc.add_instance_method(
+            cls,
+            "countByEnumeratingWithState:objects:count:",
+            MethodImp::Host(hm_nsfast_enum),
+        );
     }
 
     // NSDictionary
     for cls in ["NSDictionary", "NSMutableDictionary"] {
         objc.add_class_method(cls, "dictionary", MethodImp::Host(hm_nsdict_new));
+        objc.add_class_method(
+            cls,
+            "dictionaryWithCapacity:",
+            MethodImp::Host(hm_nsdict_new),
+        );
+        objc.add_instance_method(cls, "init", MethodImp::Host(hm_nsdict_new));
+        objc.add_instance_method(cls, "initWithCapacity:", MethodImp::Host(hm_nsdict_new));
+        objc.add_class_method(
+            cls,
+            "dictionaryWithObject:forKey:",
+            MethodImp::Host(hm_nsdict_with_object_key),
+        );
+        objc.add_class_method(
+            cls,
+            "dictionaryWithObjects:forKeys:count:",
+            MethodImp::Host(hm_nsdict_with_objects_keys_count),
+        );
+        objc.add_instance_method(
+            cls,
+            "initWithObjects:forKeys:count:",
+            MethodImp::Host(hm_nsdict_with_objects_keys_count),
+        );
+        objc.add_instance_method(cls, "count", MethodImp::Host(hm_nsdict_count));
         objc.add_instance_method(
             cls,
             "objectForKey:",
@@ -2850,15 +3285,26 @@ pub fn init(env: &mut Environment) {
             "valueForKey:",
             MethodImp::Host(hm_nsdict_object_for_key),
         );
-        objc.add_instance_method(
-            cls,
+        for sel in [
             "setObject:forKey:",
-            MethodImp::Host(hm_nsdict_set_object),
-        );
+            "setObject:forKeyedSubscript:",
+            "setValue:forKey:",
+        ] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsdict_set_object));
+        }
+        for sel in ["removeObjectForKey:", "removeAllObjects"] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsdict_remove));
+        }
+        for sel in ["allKeys", "allValues"] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_nsdict_all_keys_values));
+        }
+        for sel in ["keyEnumerator", "objectEnumerator"] {
+            objc.add_instance_method(cls, sel, MethodImp::Host(hm_object_enumerator));
+        }
         objc.add_instance_method(
             cls,
-            "setObject:forKeyedSubscript:",
-            MethodImp::Host(hm_nsdict_set_object),
+            "countByEnumeratingWithState:objects:count:",
+            MethodImp::Host(hm_nsfast_enum),
         );
     }
 

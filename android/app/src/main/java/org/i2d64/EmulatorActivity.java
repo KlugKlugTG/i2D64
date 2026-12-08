@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
+import android.media.MediaPlayer;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Bundle;
@@ -49,6 +50,7 @@ public final class EmulatorActivity extends Activity {
     private boolean autoRotatedToLandscape = false;
     private int guestWidth = 390;
     private int guestHeight = 844;
+    private MediaPlayer bgmPlayer;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private final Runnable statsTicker = new Runnable() {
@@ -57,10 +59,72 @@ public final class EmulatorActivity extends Activity {
             if (checkCrashAndReturnToMenu()) {
                 return;
             }
+            pollGuestAudio();
             updateHud();
             handler.postDelayed(this, 150);
         }
     };
+
+    private void pollGuestAudio() {
+        for (int i = 0; i < 4; i++) {
+            String cmd = NativeBridge.pollAudioCommand();
+            if (cmd == null || cmd.isEmpty()) {
+                break;
+            }
+            if (cmd.startsWith("PLAY\t")) {
+                String[] parts = cmd.split("\t");
+                if (parts.length >= 2) {
+                    String path = parts[1];
+                    int loops = 0;
+                    float vol = 1.0f;
+                    if (parts.length >= 3) {
+                        try {
+                            loops = Integer.parseInt(parts[2]);
+                        } catch (Throwable ignored) {}
+                    }
+                    if (parts.length >= 4) {
+                        try {
+                            vol = Float.parseFloat(parts[3]);
+                        } catch (Throwable ignored) {}
+                    }
+                    playAudioFile(path, loops < 0 || loops > 0, vol);
+                }
+            } else if ("STOP".equals(cmd)) {
+                stopAudioPlayer();
+            }
+        }
+    }
+
+    private void playAudioFile(String path, boolean loop, float vol) {
+        try {
+            File f = new File(path);
+            if (!f.exists() || !f.isFile()) {
+                return;
+            }
+            stopAudioPlayer();
+            MediaPlayer mp = new MediaPlayer();
+            mp.setDataSource(f.getAbsolutePath());
+            mp.setLooping(loop);
+            mp.setVolume(vol, vol);
+            mp.prepare();
+            mp.start();
+            bgmPlayer = mp;
+        } catch (Throwable ignored) {}
+    }
+
+    private void stopAudioPlayer() {
+        if (bgmPlayer != null) {
+            try {
+                if (bgmPlayer.isPlaying()) {
+                    bgmPlayer.stop();
+                }
+            } catch (Throwable ignored) {}
+            try {
+                bgmPlayer.release();
+            } catch (Throwable ignored) {}
+            bgmPlayer = null;
+        }
+    }
 
     private boolean checkCrashAndReturnToMenu() {
         String crash = NativeBridge.pollCrashReport();
@@ -390,6 +454,7 @@ public final class EmulatorActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(statsTicker);
+        stopAudioPlayer();
         NativeBridge.stopGame();
         super.onDestroy();
     }

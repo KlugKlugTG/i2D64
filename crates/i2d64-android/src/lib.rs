@@ -1572,6 +1572,19 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     )
 }
 
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativePollAudioCommand(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let cmd = i2d64_hle::metal_vk::display_buffer()
+        .lock()
+        .ok()
+        .and_then(|mut fb| fb.audio_commands.pop_front())
+        .unwrap_or_default();
+    to_jstring(&mut env, &cmd)
+}
+
 pub fn default_library_dir(base: PathBuf) -> PathBuf {
     base.join("apps")
 }
