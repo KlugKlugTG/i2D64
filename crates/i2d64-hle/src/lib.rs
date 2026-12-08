@@ -399,4 +399,69 @@ mod tests {
         objc::s_method_getImplementation(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0x1111_0000);
     }
+
+    #[test]
+    fn mach_host_audio_unit_and_runloop_work() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        register_all(&mut env);
+
+        for sym in [
+            "_host_info",
+            "_host_statistics",
+            "_host_statistics64",
+            "_host_get_clock_service",
+            "_clock_get_time",
+            "_AudioUnitAddPropertyListener",
+            "_AudioUnitGetProperty",
+            "_OSSpinLockLock",
+            "_os_unfair_lock_lock",
+        ] {
+            assert!(
+                env.dyld.lookup(sym).is_some(),
+                "expected symbol {sym} to be registered in HLE"
+            );
+        }
+
+        // Verify _host_info fills host_basic_info and returns KERN_SUCCESS (0)
+        let info_buf = guest_malloc(64).to_bits();
+        let cnt_buf = guest_malloc(8).to_bits();
+        unsafe { guest_write_u32(cnt_buf, 12) };
+        let mut regs = Regs::new();
+        regs.x[0] = 0x103;
+        regs.x[1] = 1; // HOST_BASIC_INFO
+        regs.x[2] = info_buf;
+        regs.x[3] = cnt_buf;
+        libc::s_host_info(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { guest_read_u32(info_buf) }, 4); // max_cpus = 4
+
+        // Verify _AudioUnitGetProperty writes 44100.0 Hz sample rate for property 8
+        let asbd = guest_malloc(40).to_bits();
+        let size_ptr = guest_malloc(4).to_bits();
+        unsafe { guest_write_u32(size_ptr, 40) };
+        let mut regs = Regs::new();
+        regs.x[0] = 0x6000_2000;
+        regs.x[1] = 8; // kAudioUnitProperty_StreamFormat
+        regs.x[4] = asbd;
+        regs.x[5] = size_ptr;
+        metal_vk::s_AudioUnitGetProperty(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { guest_read_u64(asbd) }, 44100.0f64.to_bits());
+
+        // Verify CFRunLoopRunInMode returns 1 (kCFRunLoopRunFinished) so games don't hang in while(CFRunLoopRunInMode(...) == 4)
+        let mut regs = Regs::new();
+        foundation::s_CFRunLoopRunInMode(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+
+        // Verify +[NSBundle bundleWithIdentifier:] returns mainBundle
+        let cls_bundle = state(&mut env).objc.class_by_name("NSBundle").unwrap();
+        let sel_bwi = state(&mut env).objc.intern_sel("bundleWithIdentifier:");
+        let ident = state(&mut env).objc.alloc_nsstring("com.unity3d.framework");
+        let mut regs = Regs::new();
+        regs.x[0] = cls_bundle;
+        regs.x[1] = sel_bwi;
+        regs.x[2] = ident;
+        objc::s_objc_msgSend(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0);
+    }
 }

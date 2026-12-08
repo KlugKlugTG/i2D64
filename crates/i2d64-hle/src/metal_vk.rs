@@ -1093,7 +1093,8 @@ fn hm_eaglcontext_set_current(
     regs.set_ret_int(1);
 }
 
-fn hm_eaglcontext_present(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    crate::state(env).graphics.draw_calls += 1;
     if let Ok(mut fb) = display_buffer().lock() {
         fb.frame_number += 1;
     }
@@ -1111,7 +1112,11 @@ pub fn s_glClearColor(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_glClear(env: &mut Environment, _regs: &mut Regs) {
-    let cc = crate::state(env).graphics.clear_color;
+    let cc = {
+        let gfx = &mut crate::state(env).graphics;
+        gfx.has_custom_clear = true;
+        gfx.clear_color
+    };
     if let Ok(mut fb) = display_buffer().lock() {
         fb.clear(cc[0], cc[1], cc[2], cc[3]);
     }
@@ -1434,6 +1439,35 @@ fn hm_cadisplaylink_timestamp(env: &mut Environment, regs: &mut Regs, _recv: Gue
     s_CACurrentMediaTime(env, regs);
 }
 
+fn hm_cadisplaylink_invalidate(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    crate::state(env)
+        .graphics
+        .display_links
+        .retain(|l| l.link_obj != recv);
+    regs.set_ret_int(0);
+}
+
+fn hm_cadisplaylink_set_paused(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let paused = regs.x[2] != 0;
+    for l in &mut crate::state(env).graphics.display_links {
+        if l.link_obj == recv {
+            l.paused = paused;
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_cadisplaylink_is_paused(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let paused = crate::state(env)
+        .graphics
+        .display_links
+        .iter()
+        .find(|l| l.link_obj == recv)
+        .map(|l| l.paused)
+        .unwrap_or(false);
+    regs.set_ret_int(paused as u64);
+}
+
 fn hm_uiscreen_max_fps(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let hz = env.settings.target_refresh_rate.clamp(30, 240) as u64;
     regs.set_ret_int(hz);
@@ -1665,6 +1699,95 @@ fn hm_uiview_set_bg(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _s
         v.bg_color = c;
     }
     regs.set_ret_int(0);
+}
+
+fn hm_uiview_set_frame(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let x = f64::from_bits(regs.v[0][0]) as f32;
+    let y = f64::from_bits(regs.v[1][0]) as f32;
+    let w = f64::from_bits(regs.v[2][0]) as f32;
+    let h = f64::from_bits(regs.v[3][0]) as f32;
+    let cls = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .map(|o| o.class_name.clone())
+        .unwrap_or_else(|| "UIView".to_string());
+    let entry = crate::state(env)
+        .graphics
+        .views
+        .entry(recv)
+        .or_insert_with(|| ViewNode {
+            obj: recv,
+            class_name: cls,
+            x: 0.0,
+            y: 0.0,
+            w: 393.0,
+            h: 852.0,
+            bg_color: [0, 0, 0, 0],
+            text: String::new(),
+            text_color: [240, 244, 255, 255],
+            image_tex: None,
+            subviews: Vec::new(),
+            hidden: false,
+            button_target: 0,
+            button_action: String::new(),
+        });
+    entry.x = x;
+    entry.y = y;
+    if w > 0.0 {
+        entry.w = w;
+    }
+    if h > 0.0 {
+        entry.h = h;
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_uiview_set_hidden(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let hidden = regs.x[2] != 0;
+    if let Some(v) = crate::state(env).graphics.views.get_mut(&recv) {
+        v.hidden = hidden;
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_uiimageview_set_image(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let img_obj = regs.x[2];
+    let target_view = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else if sel.starts_with("init") {
+        crate::state(env).objc.alloc_object("UIImageView")
+    } else {
+        recv
+    };
+    let (tw, th) = crate::state(env)
+        .graphics
+        .textures
+        .get(&img_obj)
+        .map(|t| (t.width as f32, t.height as f32))
+        .unwrap_or((393.0, 852.0));
+    let entry = crate::state(env)
+        .graphics
+        .views
+        .entry(target_view)
+        .or_insert_with(|| ViewNode {
+            obj: target_view,
+            class_name: "UIImageView".to_string(),
+            x: 0.0,
+            y: 0.0,
+            w: tw,
+            h: th,
+            bg_color: [0, 0, 0, 0],
+            text: String::new(),
+            text_color: [255, 255, 255, 255],
+            image_tex: None,
+            subviews: Vec::new(),
+            hidden: false,
+            button_target: 0,
+            button_action: String::new(),
+        });
+    entry.image_tex = if img_obj != 0 { Some(img_obj) } else { None };
+    regs.set_ret_int(if sel.starts_with("init") { target_view } else { 0 });
 }
 
 fn hm_uilabel_set_text(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
@@ -2101,6 +2224,7 @@ pub fn run_interactive_loop(env: &mut Environment) {
             continue;
         }
         let frame_start = Instant::now();
+        crate::libc::advance_virtual_time_ns(16_666_667);
 
         // 1. Process touch events from Android screen.
         let touches: Vec<TouchInput> = display_buffer()
@@ -2123,9 +2247,33 @@ pub fn run_interactive_loop(env: &mut Environment) {
             .filter(|l| !l.paused)
             .cloned()
             .collect();
-        for link in links {
+        for link in &links {
             if link.target != 0 && !link.selector.is_empty() {
                 let _ = msg_send_1(env, link.target, &link.selector, link.link_obj);
+            }
+        }
+
+        // 3b. If no CADisplayLink is active, tick GLKViewController / custom view `update` / `drawView`
+        if links.is_empty() {
+            let key_win = crate::state(env).graphics.key_window;
+            let root_vc = crate::state(env)
+                .objc
+                .objects
+                .get(&key_win)
+                .and_then(|o| o.props.get("rootViewController").copied())
+                .unwrap_or(0);
+            if root_vc != 0 {
+                let has_update = crate::state(env)
+                    .objc
+                    .objects
+                    .get(&root_vc)
+                    .and_then(|o| crate::state(env).objc.classes.get(&o.class_name))
+                    .and_then(|c| c.instance_methods.get("update"))
+                    .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
+                    .unwrap_or(false);
+                if has_update {
+                    let _ = msg_send_0(env, root_vc, "update");
+                }
             }
         }
 
@@ -2211,13 +2359,12 @@ pub fn composite_frame(env: &mut Environment) {
     let views: Vec<ViewNode> = gfx.views.values().cloned().collect();
     let textures_clone = gfx.textures.clone();
     let splash_count = gfx.splash_screens.len().min(2);
-    let active_splash = if splash_count > 0 {
-        let frames_per_splash = 45u32;
+    let guest_has_rendered = draw_calls > 0 || has_clear || !views.is_empty();
+    let active_splash = if splash_count > 0 && !guest_has_rendered {
+        let frames_per_splash = 18u32;
         let idx = ((splash_frames.saturating_sub(1)) / frames_per_splash) as usize;
         if idx < splash_count {
             gfx.splash_screens.get(idx).cloned()
-        } else if draw_calls == 0 && views.is_empty() && !has_clear {
-            gfx.splash_screens.get(splash_count - 1).cloned()
         } else {
             None
         }
@@ -2633,6 +2780,147 @@ pub fn s_AudioComponentInstanceNew(_env: &mut Environment, regs: &mut Regs) {
     let out_inst = regs.arg_int(1);
     if out_inst >= 0x1000 {
         unsafe { guest_write_u64(out_inst, 0x6000_2000) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioUnitGetProperty(_env: &mut Environment, regs: &mut Regs) {
+    // OSStatus AudioUnitGetProperty(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope, AudioUnitElement inElement, void *outData, UInt32 *ioDataSize)
+    let prop_id = regs.arg_int(1) as u32;
+    let out_data = regs.arg_int(4);
+    let io_size = regs.arg_int(5);
+    let cap = if io_size >= 0x1000 {
+        unsafe { guest_read_u32(io_size) as usize }.min(256)
+    } else {
+        40
+    };
+    if out_data >= 0x1000 && cap > 0 {
+        unsafe { crate::guest_zero(out_data, cap) };
+        if prop_id == 8 && cap >= 40 {
+            // kAudioUnitProperty_StreamFormat -> AudioStreamBasicDescription (40 bytes):
+            // 44100.0 Hz, 'lpcm' (0x6c70636d), flags=0xc (SignedInteger | Packed), 4 B/pkt, 1 frm/pkt, 4 B/frm, 2 ch, 16 bits/ch
+            unsafe {
+                guest_write_u64(out_data, 44100.0f64.to_bits());
+                guest_write_u32(out_data + 8, 0x6c70_636d);
+                guest_write_u32(out_data + 12, 0x0c);
+                guest_write_u32(out_data + 16, 4);
+                guest_write_u32(out_data + 20, 1);
+                guest_write_u32(out_data + 24, 4);
+                guest_write_u32(out_data + 28, 2);
+                guest_write_u32(out_data + 32, 16);
+            }
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioUnitGetPropertyInfo(_env: &mut Environment, regs: &mut Regs) {
+    // OSStatus AudioUnitGetPropertyInfo(AudioUnit inUnit, AudioUnitPropertyID inID, AudioUnitScope inScope, AudioUnitElement inElement, UInt32 *outDataSize, Boolean *outWritable)
+    let out_size = regs.arg_int(4);
+    let out_writable = regs.arg_int(5);
+    if out_size >= 0x1000 {
+        unsafe { guest_write_u32(out_size, 40) };
+    }
+    if out_writable >= 0x1000 {
+        unsafe { *(out_writable as *mut u8) = 1 };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioConverterNew(_env: &mut Environment, regs: &mut Regs) {
+    let out_conv = regs.arg_int(2);
+    if out_conv >= 0x1000 {
+        unsafe { guest_write_u64(out_conv, 0x6000_3000) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_CMTimeMake(_env: &mut Environment, regs: &mut Regs) {
+    // CMTime { int64_t value (+0); int32_t timescale (+8); uint32_t flags (+12=1); int64_t epoch (+16=0); } (24 bytes -> sret in x8)
+    let value = regs.arg_int(0);
+    let timescale = (regs.arg_int(1) as u32).max(1);
+    let sret = regs.x[8];
+    if sret >= 0x1000 {
+        unsafe {
+            guest_write_u64(sret, value);
+            guest_write_u32(sret + 8, timescale);
+            guest_write_u32(sret + 12, 1); // kCMTimeFlags_Valid
+            guest_write_u64(sret + 16, 0);
+        }
+    }
+    regs.set_ret_int(sret);
+}
+
+pub fn s_CMTimeMakeWithSeconds(_env: &mut Environment, regs: &mut Regs) {
+    let secs = f64::from_bits(regs.v[0][0]);
+    let timescale = (regs.arg_int(0) as u32).max(600);
+    let value = (secs * (timescale as f64)) as i64 as u64;
+    let sret = regs.x[8];
+    if sret >= 0x1000 {
+        unsafe {
+            guest_write_u64(sret, value);
+            guest_write_u32(sret + 8, timescale);
+            guest_write_u32(sret + 12, 1);
+            guest_write_u64(sret + 16, 0);
+        }
+    }
+    regs.set_ret_int(sret);
+}
+
+pub fn s_CMTimeGetSeconds(_env: &mut Environment, regs: &mut Regs) {
+    // CMTime passed indirectly or in x0..x2 depending on ABI; return 0.016s
+    let ptr = regs.arg_int(0);
+    if ptr >= 0x1000 && (ptr & 0x7) == 0 {
+        let val = unsafe { guest_read_u64(ptr) as i64 };
+        let scale = unsafe { guest_read_u32(ptr + 8) as i32 };
+        if scale > 0 {
+            regs.set_ret_f64((val as f64) / (scale as f64));
+            return;
+        }
+    }
+    regs.set_ret_f64(0.0);
+}
+
+pub fn s_CVOpenGLESTextureCacheCreate(env: &mut Environment, regs: &mut Regs) {
+    let cache_out = regs.arg_int(4);
+    let obj = crate::state(env).objc.alloc_object("NSObject");
+    if cache_out >= 0x1000 {
+        unsafe { guest_write_u64(cache_out, obj) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_CVOpenGLESTextureCacheCreateTextureFromImage(env: &mut Environment, regs: &mut Regs) {
+    let tex_out = regs.arg_int(8);
+    let obj = crate::state(env).objc.alloc_object("NSObject");
+    if tex_out >= 0x1000 {
+        unsafe { guest_write_u64(tex_out, obj) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_CVOpenGLESTextureGetTarget(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0x0de1); // GL_TEXTURE_2D
+}
+
+pub fn s_CVOpenGLESTextureGetName(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(1);
+}
+
+pub fn s_CVPixelBufferCreate(env: &mut Environment, regs: &mut Regs) {
+    let w = (regs.arg_int(1) as u64).clamp(1, 2048);
+    let h = (regs.arg_int(2) as u64).clamp(1, 2048);
+    let out_pb = regs.arg_int(5);
+    let pb = crate::state(env).objc.alloc_object("CGContext");
+    let buf = guest_malloc((w * h * 4) as GuestUSize).to_bits();
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&pb) {
+        o.props.insert("data".to_string(), buf);
+        o.props.insert("width".to_string(), w);
+        o.props.insert("height".to_string(), h);
+        o.props.insert("bpr".to_string(), w * 4);
+    }
+    if out_pb >= 0x1000 {
+        unsafe { guest_write_u64(out_pb, pb) };
     }
     regs.set_ret_int(0);
 }
@@ -3110,9 +3398,15 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AUGraphAddNode", s_AUGraphAddNode),
         ("AUGraphRemoveNode", s_glNoop),
         ("AUGraphNodeInfo", s_AUGraphNodeInfo),
+        ("AUGraphGetNodeCount", s_glNoop),
+        ("AUGraphGetIndNode", s_glNoop),
         ("AUGraphConnectNodeInput", s_glNoop),
         ("AUGraphDisconnectNodeInput", s_glNoop),
         ("AUGraphClearConnections", s_glNoop),
+        ("AUGraphGetNumberOfInteractions", s_glNoop),
+        ("AUGraphGetInteractionInfo", s_glNoop),
+        ("AUGraphCountNodeInteractions", s_glNoop),
+        ("AUGraphGetNodeInteractions", s_glNoop),
         ("AUGraphInitialize", s_glNoop),
         ("AUGraphUninitialize", s_glNoop),
         ("AUGraphStart", s_glNoop),
@@ -3124,26 +3418,56 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AUGraphSetNodeInputCallback", s_glNoop),
         ("AUGraphAddRenderNotify", s_glNoop),
         ("AUGraphRemoveRenderNotify", s_glNoop),
+        ("CAShow", s_glNoop),
         ("AudioServicesPlaySystemSound", s_glNoop),
         ("AudioServicesPlayAlertSound", s_glNoop),
+        ("AudioServicesPlaySystemSoundWithCompletion", s_glNoop),
+        ("AudioServicesPlayAlertSoundWithCompletion", s_glNoop),
         ("AudioServicesCreateSystemSoundID", s_glNoop),
         ("AudioServicesDisposeSystemSoundID", s_glNoop),
+        ("AudioServicesAddSystemSoundCompletion", s_glNoop),
+        ("AudioServicesRemoveSystemSoundCompletion", s_glNoop),
+        ("AudioServicesGetPropertyInfo", s_glNoop),
+        ("AudioServicesGetProperty", s_glNoop),
+        ("AudioServicesSetProperty", s_glNoop),
         ("AudioOutputUnitStart", s_glNoop),
         ("AudioOutputUnitStop", s_glNoop),
         ("AudioUnitInitialize", s_glNoop),
         ("AudioUnitUninitialize", s_glNoop),
         ("AudioUnitReset", s_glNoop),
         ("AudioUnitSetProperty", s_glNoop),
-        ("AudioUnitGetProperty", s_glNoop),
-        ("AudioUnitGetPropertyInfo", s_glNoop),
+        ("AudioUnitGetProperty", s_AudioUnitGetProperty),
+        ("AudioUnitGetPropertyInfo", s_AudioUnitGetPropertyInfo),
         ("AudioUnitSetParameter", s_glNoop),
         ("AudioUnitGetParameter", s_glNoop),
         ("AudioUnitRender", s_glNoop),
+        ("AudioUnitProcess", s_glNoop),
+        ("AudioUnitProcessMultiple", s_glNoop),
         ("AudioUnitAddRenderNotify", s_glNoop),
         ("AudioUnitRemoveRenderNotify", s_glNoop),
+        ("AudioUnitAddPropertyListener", s_glNoop),
+        ("AudioUnitRemovePropertyListenerWithUserData", s_glNoop),
         ("AudioComponentFindNext", s_alcOpenDevice),
+        ("AudioComponentCount", s_alcMakeContextCurrent),
+        ("AudioComponentCopyName", s_glNoop),
+        ("AudioComponentGetDescription", s_glNoop),
+        ("AudioComponentGetVersion", s_glNoop),
         ("AudioComponentInstanceNew", s_AudioComponentInstanceNew),
         ("AudioComponentInstanceDispose", s_glNoop),
+        ("AudioComponentInstanceGetComponent", s_alcOpenDevice),
+        ("AudioComponentInstanceCanDo", s_alcMakeContextCurrent),
+        ("AudioConverterNew", s_AudioConverterNew),
+        ("AudioConverterNewSpecific", s_AudioConverterNew),
+        ("AudioConverterDispose", s_glNoop),
+        ("AudioConverterReset", s_glNoop),
+        ("AudioConverterGetProperty", s_glNoop),
+        ("AudioConverterGetPropertyInfo", s_glNoop),
+        ("AudioConverterSetProperty", s_glNoop),
+        ("AudioConverterConvertBuffer", s_glNoop),
+        ("AudioConverterFillComplexBuffer", s_glNoop),
+        ("AudioConverterConvertComplexBuffer", s_glNoop),
+        ("AudioFormatGetProperty", s_glNoop),
+        ("AudioFormatGetPropertyInfo", s_glNoop),
         ("AudioSessionInitialize", s_glNoop),
         ("AudioSessionSetActive", s_glNoop),
         ("AudioSessionSetActiveWithFlags", s_glNoop),
@@ -3151,33 +3475,131 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioSessionGetProperty", s_AudioSessionGetProperty),
         ("AudioSessionGetPropertySize", s_AudioSessionGetPropertySize),
         ("AudioSessionAddPropertyListener", s_glNoop),
+        ("AudioSessionRemovePropertyListener", s_glNoop),
         (
             "AudioSessionRemovePropertyListenerWithUserData",
             s_glNoop,
         ),
         ("AudioFileOpenURL", s_glNoop),
         ("AudioFileOpenWithCallbacks", s_glNoop),
+        ("AudioFileCreateWithURL", s_glNoop),
+        ("AudioFileInitializeWithCallbacks", s_glNoop),
+        ("AudioFileOptimize", s_glNoop),
         ("AudioFileGetPropertyInfo", s_glNoop),
         ("AudioFileGetProperty", s_glNoop),
+        ("AudioFileSetProperty", s_glNoop),
         ("AudioFileReadBytes", s_glNoop),
+        ("AudioFileWriteBytes", s_glNoop),
         ("AudioFileReadPacketData", s_glNoop),
+        ("AudioFileReadPackets", s_glNoop),
+        ("AudioFileWritePackets", s_glNoop),
         ("AudioFileClose", s_glNoop),
+        ("AudioFileStreamOpen", s_glNoop),
+        ("AudioFileStreamParseBytes", s_glNoop),
+        ("AudioFileStreamSeek", s_glNoop),
+        ("AudioFileStreamGetProperty", s_glNoop),
+        ("AudioFileStreamGetPropertyInfo", s_glNoop),
+        ("AudioFileStreamSetProperty", s_glNoop),
+        ("AudioFileStreamClose", s_glNoop),
         ("ExtAudioFileOpenURL", s_glNoop),
         ("ExtAudioFileWrapAudioFileID", s_glNoop),
+        ("ExtAudioFileCreateWithURL", s_glNoop),
         ("ExtAudioFileGetProperty", s_glNoop),
+        ("ExtAudioFileGetPropertyInfo", s_glNoop),
         ("ExtAudioFileSetProperty", s_glNoop),
         ("ExtAudioFileRead", s_glNoop),
+        ("ExtAudioFileWrite", s_glNoop),
+        ("ExtAudioFileWriteAsync", s_glNoop),
         ("ExtAudioFileSeek", s_glNoop),
+        ("ExtAudioFileTell", s_glNoop),
         ("ExtAudioFileDispose", s_glNoop),
         ("AudioQueueNewOutput", s_glNoop),
+        ("AudioQueueNewOutputWithDispatchQueue", s_glNoop),
+        ("AudioQueueNewInput", s_glNoop),
+        ("AudioQueueNewInputWithDispatchQueue", s_glNoop),
         ("AudioQueueAllocateBuffer", s_glNoop),
+        ("AudioQueueAllocateBufferWithPacketDescriptions", s_glNoop),
+        ("AudioQueueFreeBuffer", s_glNoop),
         ("AudioQueueEnqueueBuffer", s_glNoop),
+        ("AudioQueueEnqueueBufferWithParameters", s_glNoop),
         ("AudioQueueStart", s_glNoop),
+        ("AudioQueuePrime", s_glNoop),
         ("AudioQueuePause", s_glNoop),
         ("AudioQueueStop", s_glNoop),
         ("AudioQueueFlush", s_glNoop),
         ("AudioQueueReset", s_glNoop),
         ("AudioQueueDispose", s_glNoop),
+        ("AudioQueueGetParameter", s_glNoop),
+        ("AudioQueueSetParameter", s_glNoop),
+        ("AudioQueueGetProperty", s_glNoop),
+        ("AudioQueueSetProperty", s_glNoop),
+        ("AudioQueueGetPropertySize", s_glNoop),
+        ("AudioQueueAddPropertyListener", s_glNoop),
+        ("AudioQueueRemovePropertyListener", s_glNoop),
+        ("AudioQueueCreateTimeline", s_glNoop),
+        ("AudioQueueDisposeTimeline", s_glNoop),
+        ("AudioQueueGetCurrentTime", s_glNoop),
+        ("AudioQueueDeviceGetCurrentTime", s_glNoop),
+        ("AudioQueueDeviceTranslateTime", s_glNoop),
+        ("AudioQueueDeviceGetNearestStartTime", s_glNoop),
+        ("AudioQueueSetOfflineRenderFormat", s_glNoop),
+        ("AudioQueueOfflineRender", s_glNoop),
+        // CoreMedia & CoreVideo
+        ("CMTimeMake", s_CMTimeMake),
+        ("CMTimeMakeWithSeconds", s_CMTimeMakeWithSeconds),
+        ("CMTimeGetSeconds", s_CMTimeGetSeconds),
+        ("CMTimeCompare", s_glNoop),
+        ("CMTimeAdd", s_CMTimeMake),
+        ("CMTimeSubtract", s_CMTimeMake),
+        ("CMTimeConvertScale", s_CMTimeMake),
+        ("CMTimeRangeMake", s_CMTimeMake),
+        ("CMAudioFormatDescriptionCreate", s_glNoop),
+        ("CMVideoFormatDescriptionCreate", s_glNoop),
+        ("CMVideoFormatDescriptionCreateForImageBuffer", s_glNoop),
+        ("CMSampleBufferCreate", s_glNoop),
+        ("CMSampleBufferGetImageBuffer", s_glNoop),
+        ("CMSampleBufferGetPresentationTimeStamp", s_CMTimeMake),
+        ("CMSampleBufferGetDuration", s_CMTimeMake),
+        ("CMSampleBufferGetFormatDescription", s_glNoop),
+        ("CMSampleBufferGetDataBuffer", s_glNoop),
+        ("CMSampleBufferIsValid", s_alcMakeContextCurrent),
+        ("CMBlockBufferGetDataPointer", s_glNoop),
+        ("CMBlockBufferGetDataLength", s_glNoop),
+        ("CMClockGetHostTimeClock", s_alcOpenDevice),
+        ("CMClockGetTime", s_CMTimeMake),
+        ("CVOpenGLESTextureCacheCreate", s_CVOpenGLESTextureCacheCreate),
+        (
+            "CVOpenGLESTextureCacheCreateTextureFromImage",
+            s_CVOpenGLESTextureCacheCreateTextureFromImage,
+        ),
+        ("CVOpenGLESTextureCacheFlush", s_glNoop),
+        ("CVOpenGLESTextureGetTarget", s_CVOpenGLESTextureGetTarget),
+        ("CVOpenGLESTextureGetName", s_CVOpenGLESTextureGetName),
+        ("CVPixelBufferCreate", s_CVPixelBufferCreate),
+        ("CVPixelBufferCreateWithBytes", s_CVPixelBufferCreate),
+        ("CVPixelBufferLockBaseAddress", s_glNoop),
+        ("CVPixelBufferUnlockBaseAddress", s_glNoop),
+        ("CVPixelBufferGetBaseAddress", s_CGBitmapContextGetData),
+        ("CVPixelBufferGetBaseAddressOfPlane", s_CGBitmapContextGetData),
+        ("CVPixelBufferGetWidth", s_CGBitmapContextGetWidth),
+        ("CVPixelBufferGetHeight", s_CGBitmapContextGetHeight),
+        ("CVPixelBufferGetBytesPerRow", s_CGBitmapContextGetBytesPerRow),
+        ("CVPixelBufferGetBytesPerRowOfPlane", s_CGBitmapContextGetBytesPerRow),
+        ("CVPixelBufferGetPixelFormatType", s_CGImageGetAlphaInfo),
+        ("CVPixelBufferGetDataSize", s_CGBitmapContextGetBytesPerRow),
+        ("CVPixelBufferGetPlaneCount", s_glNoop),
+        ("CVPixelBufferIsPlanar", s_glNoop),
+        ("CVPixelBufferRelease", crate::foundation::s_CFRelease),
+        ("CVPixelBufferRetain", crate::foundation::s_CFRetain),
+        ("CVBufferRelease", crate::foundation::s_CFRelease),
+        ("CVBufferRetain", crate::foundation::s_CFRetain),
+        ("CVMetalTextureCacheCreate", s_CVOpenGLESTextureCacheCreate),
+        (
+            "CVMetalTextureCacheCreateTextureFromImage",
+            s_CVOpenGLESTextureCacheCreateTextureFromImage,
+        ),
+        ("CVMetalTextureGetTexture", s_CGImageCreateFromProvider),
+        ("CVMetalTextureCacheFlush", s_glNoop),
         ("alcOpenDevice", s_alcOpenDevice),
         ("alcCreateContext", s_alcCreateContext),
         ("alcMakeContextCurrent", s_alcMakeContextCurrent),
@@ -3697,6 +4119,26 @@ pub fn init(env: &mut Environment) {
         "preferredFramesPerSecond",
         MethodImp::Host(hm_uiscreen_max_fps),
     );
+    objc.add_instance_method(
+        "CADisplayLink",
+        "invalidate",
+        MethodImp::Host(hm_cadisplaylink_invalidate),
+    );
+    objc.add_instance_method(
+        "CADisplayLink",
+        "removeFromRunLoop:forMode:",
+        MethodImp::Host(hm_cadisplaylink_invalidate),
+    );
+    objc.add_instance_method(
+        "CADisplayLink",
+        "setPaused:",
+        MethodImp::Host(hm_cadisplaylink_set_paused),
+    );
+    objc.add_instance_method(
+        "CADisplayLink",
+        "isPaused",
+        MethodImp::Host(hm_cadisplaylink_is_paused),
+    );
 
     // UnityFramework fallback class & methods (overwritten if real UnityFramework dylib defines them)
     let _ = objc.ensure_class("UnityFramework", Some("NSObject"));
@@ -3885,11 +4327,26 @@ pub fn init(env: &mut Environment) {
         MethodImp::Host(hm_empty_array),
     );
 
-    for vcls in ["UIView", "UIWindow", "UILabel", "UIButton", "UIImageView", "MTKView"] {
+    for vcls in ["UIView", "UIWindow", "UILabel", "UIButton", "UIImageView", "MTKView", "GLKView"] {
         objc.add_instance_method(
             vcls,
             "initWithFrame:",
             MethodImp::Host(hm_uiview_init_frame),
+        );
+        objc.add_instance_method(
+            vcls,
+            "setFrame:",
+            MethodImp::Host(hm_uiview_set_frame),
+        );
+        objc.add_instance_method(
+            vcls,
+            "setBounds:",
+            MethodImp::Host(hm_uiview_set_frame),
+        );
+        objc.add_instance_method(
+            vcls,
+            "setHidden:",
+            MethodImp::Host(hm_uiview_set_hidden),
         );
         objc.add_instance_method(vcls, "layer", MethodImp::Host(hm_uiview_layer));
         objc.add_instance_method(
@@ -3903,6 +4360,16 @@ pub fn init(env: &mut Environment) {
             MethodImp::Host(hm_uiview_set_bg),
         );
     }
+    objc.add_instance_method(
+        "UIImageView",
+        "initWithImage:",
+        MethodImp::Host(hm_uiimageview_set_image),
+    );
+    objc.add_instance_method(
+        "UIImageView",
+        "setImage:",
+        MethodImp::Host(hm_uiimageview_set_image),
+    );
     objc.add_instance_method(
         "UIWindow",
         "makeKeyAndVisible",

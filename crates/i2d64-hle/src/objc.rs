@@ -764,13 +764,15 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
     if cls_ptr < 0x10000 || !env.memory.is_mapped(cls_ptr, 40) {
         return;
     }
-    let (meta_ptr, super_ptr, bits) = unsafe {
+    let (raw_meta_ptr, raw_super_ptr, bits) = unsafe {
         (
             guest_read_u64(cls_ptr),
             guest_read_u64(cls_ptr + 8),
             guest_read_u64(cls_ptr + 32),
         )
     };
+    let meta_ptr = raw_meta_ptr & 0x0000_7fff_ffff_fff8;
+    let super_ptr = raw_super_ptr & 0x0000_7fff_ffff_fff8;
     let ro_ptr = bits & 0x0000_7fff_ffff_fff8;
     if ro_ptr < 0x10000 || !env.memory.is_mapped(ro_ptr, 40) {
         return;
@@ -936,9 +938,17 @@ fn parse_guest_method_list(
             };
             (s, imp_target)
         } else {
-            let name_ptr = unsafe { guest_read_u64(entry) };
-            let imp_ptr = unsafe { guest_read_u64(entry + 16) };
-            let s = crate::guest_string_checked(env, name_ptr);
+            let raw_name = unsafe { guest_read_u64(entry) };
+            let raw_imp = unsafe { guest_read_u64(entry + 16) };
+            let name_ptr = raw_name & 0x0000_7fff_ffff_fff8;
+            let imp_ptr = raw_imp & 0x0000_7fff_ffff_fff8;
+            let s = crate::state(env)
+                .objc
+                .addr_to_sel
+                .get(&raw_name)
+                .or_else(|| crate::state(env).objc.addr_to_sel.get(&name_ptr))
+                .cloned()
+                .or_else(|| crate::guest_string_checked(env, name_ptr));
             (s, imp_ptr)
         };
         if let Some(sel) = sel_str {
@@ -2009,12 +2019,21 @@ fn hm_nsobject_perform_selector(
     if sel.starts_with("performSelectorOnMainThread:") {
         let res = msg_send_1(env, receiver, &target_sel, arg_obj);
         regs.set_ret_int(res);
-    } else if sel == "performSelector:withObject:afterDelay:" {
-        // Schedule or invoke non-recursively when delay <= 0.0
-        let delay = f64::from_bits(regs.v[0][0]);
-        if delay <= 0.001 {
-            let _ = msg_send_1(env, receiver, &target_sel, arg_obj);
-        }
+    } else if sel.starts_with("performSelector:withObject:afterDelay:") {
+        let delay = f64::from_bits(regs.v[0][0]).max(0.0);
+        // Schedule as a one-shot runloop timer so both `afterDelay: 0`
+        // (e.g. UnityAppController's `startUnity:`) and `afterDelay: 1.5`
+        // (splash screen transitions) execute cleanly on the runloop.
+        crate::state(env)
+            .foundation
+            .timers
+            .push(crate::foundation::RegisteredTimer {
+                timer_obj: arg_obj,
+                target: receiver,
+                selector: target_sel,
+                interval: delay,
+                repeats: false,
+            });
         regs.set_ret_int(0);
     } else {
         let res = msg_send_1(env, receiver, &target_sel, arg_obj);
@@ -2427,6 +2446,7 @@ pub fn init(env: &mut Environment) {
         "performSelector:onThread:withObject:waitUntilDone:",
         "performSelector:onThread:withObject:waitUntilDone:modes:",
         "performSelector:withObject:afterDelay:",
+        "performSelector:withObject:afterDelay:inModes:",
     ] {
         objc.add_instance_method("NSObject", sel, MethodImp::Host(hm_nsobject_perform_selector));
         objc.add_class_method("NSObject", sel, MethodImp::Host(hm_nsobject_perform_selector));
