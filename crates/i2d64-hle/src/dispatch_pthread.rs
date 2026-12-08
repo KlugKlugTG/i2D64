@@ -33,6 +33,7 @@ pub struct DispatchPthreadState {
     identity_codecvt: GuestUSize,
     ascii_ctype: GuestUSize,
     thread_priorities: HashMap<u64, i32>,
+    cancellation_state: i32,
 }
 
 impl DispatchPthreadState {
@@ -47,6 +48,7 @@ impl DispatchPthreadState {
             identity_codecvt: 0,
             ascii_ctype: 0,
             thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
+            cancellation_state: 0,
         }
     }
 }
@@ -409,6 +411,19 @@ pub fn s_pthread_get_stacksize_np(_env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_pthread_mach_thread_np(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0x103);
+}
+
+fn s_pthread_setcancelstate(env: &mut Environment, regs: &mut Regs) {
+    let state = regs.arg_i32(0);
+    if !matches!(state, 0 | 1) { // PTHREAD_CANCEL_ENABLE / DISABLE
+        regs.set_ret_i32(i2d64_core::memory::DARWIN_EINVAL);
+        return;
+    }
+    let previous = std::mem::replace(&mut crate::state(env).dispatch.cancellation_state, state);
+    if regs.x[1] != 0 {
+        unsafe { guest_write_u32(regs.x[1], previous as u32) };
+    }
+    regs.set_ret_i32(0);
 }
 
 fn s_pthread_getschedparam(env: &mut Environment, regs: &mut Regs) {
@@ -2023,6 +2038,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_attr_destroy", s_pthread_ok),
         ("pthread_get_stackaddr_np", s_pthread_get_stackaddr_np),
         ("pthread_getschedparam", s_pthread_getschedparam),
+        ("pthread_setcancelstate", s_pthread_setcancelstate),
         ("pthread_setschedparam", s_pthread_setschedparam),
         ("sched_yield", |_, regs| {
             std::thread::yield_now();

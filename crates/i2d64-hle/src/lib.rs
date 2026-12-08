@@ -293,6 +293,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_uniform_query_signals_end_of_enumeration() {
+        let mut env = Environment::new(Default::default());
+        let mut regs = Regs::new();
+        metal_vk::s_glGetActiveAttribOrUniform(&mut env, &mut regs);
+        metal_vk::s_glGetError(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0x0501);
+        metal_vk::s_glGetError(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn objc_property_write_reaches_guest_heap_storage() {
+        let mut env = Environment::new(Default::default());
+        let object = state(&mut env).objc.alloc_object("ExampleOutletOwner");
+        let outlet = state(&mut env).objc.alloc_object("ExampleOutlet");
+        let mut regs = Regs::new();
+        regs.x[0] = object;
+        regs.x[2] = 16;
+        regs.x[3] = outlet;
+
+        objc::s_objc_setProperty(&mut env, &mut regs);
+        assert_eq!(unsafe { guest_read_u64(object + 16) }, outlet);
+
+        // A compiled setter can also write the field directly.
+        unsafe { guest_write_u64(object + 16, 0) };
+        regs.x[0] = object;
+        objc::s_objc_getProperty(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
     fn state_installs_lazily() {
         let mut env = Environment::new(i2d64_core::settings::Settings::default());
         assert!(env.hle_opt::<State>().is_none());

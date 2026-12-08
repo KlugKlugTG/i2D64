@@ -466,6 +466,7 @@ pub struct GraphicsState {
     pub bound_mtl_tex: GuestUSize,
     pub bound_mtl_vbuf: GuestUSize,
     pub bound_mtl_vcount: usize,
+    gl_error: u32,
     pub splash_screens: Vec<GuestTexture>,
     pub splash_frames_elapsed: u32,
     pub gl_buffers: HashMap<u32, Vec<u8>>,
@@ -521,6 +522,7 @@ impl GraphicsState {
             bound_mtl_tex: 0,
             bound_mtl_vbuf: 0,
             bound_mtl_vcount: 0,
+            gl_error: 0,
             splash_screens: Vec::new(),
             splash_frames_elapsed: 0,
             gl_buffers: HashMap::new(),
@@ -2136,23 +2138,25 @@ pub fn s_glGetShaderOrProgramiv(_env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-pub fn s_glGetActiveAttribOrUniform(_env: &mut Environment, regs: &mut Regs) {
-    let len_out = regs.arg_int(3);
-    let size_out = regs.arg_int(4);
-    let type_out = regs.arg_int(5);
-    let name_out = regs.arg_int(6);
-    if len_out >= 0x1000 {
-        unsafe { guest_write_u32(len_out, 0) };
+const GL_INVALID_ENUM: u32 = 0x0500;
+const GL_INVALID_VALUE: u32 = 0x0501;
+
+fn set_gl_error(env: &mut Environment, error: u32) {
+    let current = &mut crate::state(env).graphics.gl_error;
+    if *current == 0 {
+        *current = error;
     }
-    if size_out >= 0x1000 {
-        unsafe { guest_write_u32(size_out, 1) };
-    }
-    if type_out >= 0x1000 {
-        unsafe { guest_write_u32(type_out, 0x1406) }; // GL_FLOAT
-    }
-    if name_out >= 0x1000 {
-        unsafe { *(name_out as *mut u8) = 0 };
-    }
+}
+
+pub fn s_glGetError(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_u32(std::mem::take(&mut crate::state(env).graphics.gl_error));
+}
+
+pub fn s_glGetActiveAttribOrUniform(env: &mut Environment, _regs: &mut Regs) {
+    // The software bridge reports zero active entries in glGetProgramiv.
+    // Every index is therefore out of range. Clients can enumerate by
+    // checking glGetError until it returns GL_INVALID_VALUE.
+    set_gl_error(env, GL_INVALID_VALUE);
 }
 
 pub fn s_glGetRenderbufferParameteriv(_env: &mut Environment, regs: &mut Regs) {
@@ -2178,16 +2182,20 @@ pub fn s_glCheckFramebufferStatus(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0x8cd5); // GL_FRAMEBUFFER_COMPLETE
 }
 
-pub fn s_glGetShaderPrecisionFormat(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_glGetShaderPrecisionFormat(env: &mut Environment, regs: &mut Regs) {
     let shader = regs.arg_u32(0);
     if !matches!(shader, 0x8B30 | 0x8B31) { // fragment or vertex shader
+        set_gl_error(env, GL_INVALID_ENUM);
         return;
     }
     let (low, high, precision) = match regs.arg_u32(1) {
         // The software backend stores all float precisions as IEEE f32.
         0x8DF0..=0x8DF2 => (127, 127, 23),
         0x8DF3..=0x8DF5 => (31, 30, 0),
-        _ => return,
+        _ => {
+            set_gl_error(env, GL_INVALID_ENUM);
+            return;
+        },
     };
     let (range, out_precision) = (regs.x[2], regs.x[3]);
     unsafe {
@@ -3095,6 +3103,14 @@ fn hm_uiimage_scale(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 /// `UIApplicationMain(argc, argv, principalClassName, delegateClassName)`
+fn hm_uiapp_delegate(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(crate::state(env).graphics.app_delegate);
+}
+
+fn hm_uiapp_set_delegate(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    crate::state(env).graphics.app_delegate = regs.x[2];
+}
+
 pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
     let _argc = regs.arg_int(0);
     let _argv = regs.arg_int(1);
@@ -4817,7 +4833,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("glDrawRangeElements", s_glDrawElements),
         ("glFlush", s_glNoop),
         ("glFinish", s_glNoop),
-        ("glGetError", s_glNoop),
+        ("glGetError", s_glGetError),
         ("glGetString", s_glGetString),
         ("glGetStringi", s_glGetString),
         ("glGetIntegerv", s_glGetIntegerv),
@@ -6093,6 +6109,8 @@ pub fn init(env: &mut Environment) {
         "rootViewController",
         MethodImp::Host(hm_uiwindow_root_vc),
     );
+    objc.add_instance_method("UIApplication", "delegate", MethodImp::Host(hm_uiapp_delegate));
+    objc.add_instance_method("UIApplication", "setDelegate:", MethodImp::Host(hm_uiapp_set_delegate));
     objc.add_instance_method("UIViewController", "view", MethodImp::Host(hm_uivc_view));
     objc.add_instance_method(
         "UIViewController",

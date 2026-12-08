@@ -49,6 +49,7 @@ pub struct ClassInfo {
 pub struct ObjCHeapObject {
     pub class_name: String,
     pub ref_count: u32,
+    allocation_size: usize,
     pub props: HashMap<String, u64>,
     pub str_val: Option<String>,
     pub bytes_val: Vec<u8>,
@@ -58,10 +59,11 @@ pub struct ObjCHeapObject {
 }
 
 impl ObjCHeapObject {
-    pub fn new(class_name: &str) -> Self {
+    fn new(class_name: &str, allocation_size: usize) -> Self {
         Self {
             class_name: class_name.to_string(),
             ref_count: 1,
+            allocation_size,
             props: HashMap::new(),
             str_val: None,
             bytes_val: Vec::new(),
@@ -246,7 +248,8 @@ impl ObjCState {
             crate::guest_zero(obj, size);
             guest_write_u64(obj, class_ptr);
         }
-        self.objects.insert(obj, ObjCHeapObject::new(class_name));
+        self.objects
+            .insert(obj, ObjCHeapObject::new(class_name, size));
         obj
     }
 
@@ -2127,12 +2130,26 @@ fn hm_nsobject_kvc_set(
     regs.set_ret_int(0);
 }
 
+fn property_has_backing_storage(
+    env: &mut Environment,
+    object: GuestUSize,
+    offset: GuestUSize,
+    slot: GuestUSize,
+) -> bool {
+    // Objective-C instances are allocated on the guest heap. They are
+    // tracked by ObjCState rather than the Mach-O/mmap memory index.
+    env.memory.is_mapped(slot, 8)
+        || crate::state(env).objc.objects.get(&object).is_some_and(|entry| {
+            offset + 8 <= entry.allocation_size as GuestUSize
+        })
+}
+
 pub fn s_objc_getProperty(env: &mut Environment, regs: &mut Regs) {
     let obj = regs.arg_int(0);
     let offset = regs.arg_int(2) as i64;
     if obj >= 0x10000 && offset >= 0 && offset < 65536 {
         let slot = (obj as i64 + offset) as GuestUSize;
-        if env.memory.is_mapped(slot, 8) {
+        if property_has_backing_storage(env, obj, offset as u64, slot) {
             let val = unsafe { guest_read_u64(slot) };
             regs.set_ret_int(val);
             return;
@@ -2157,7 +2174,7 @@ pub fn s_objc_setProperty(env: &mut Environment, regs: &mut Regs) {
     let new_val = regs.arg_int(3);
     if obj >= 0x10000 && offset >= 0 && offset < 65536 {
         let slot = (obj as i64 + offset) as GuestUSize;
-        if env.memory.is_mapped(slot, 8) {
+        if property_has_backing_storage(env, obj, offset as u64, slot) {
             unsafe { guest_write_u64(slot, new_val) };
         }
         if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
@@ -2174,7 +2191,7 @@ pub fn s_objc_setProperty_specialized(env: &mut Environment, regs: &mut Regs) {
     let offset = regs.arg_int(3) as i64;
     if obj >= 0x10000 && offset >= 0 && offset < 65536 {
         let slot = (obj as i64 + offset) as GuestUSize;
-        if env.memory.is_mapped(slot, 8) {
+        if property_has_backing_storage(env, obj, offset as u64, slot) {
             unsafe { guest_write_u64(slot, new_val) };
         }
         if let Some(o) = crate::state(env).objc.objects.get_mut(&obj) {
