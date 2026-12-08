@@ -913,7 +913,7 @@ impl Environment {
                 }
                 return Some(match best {
                     Some((name, addr)) => {
-                        format!("{}+{:#x} ({})", image.name, pc - addr, name)
+                        format!("{}+{offset:#x} ({name}+{:#x})", image.name, pc - addr)
                     }
                     None => format!("{}+{:#x}", image.name, offset),
                 });

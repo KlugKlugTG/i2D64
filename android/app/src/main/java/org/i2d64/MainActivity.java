@@ -28,16 +28,11 @@ import android.widget.Toast;
 public final class MainActivity extends Activity {
     private static final int REQ_PICK_IPA = 1001;
     private static final int REQ_PICK_FOLDER = 1002;
-    private static volatile String pendingCrashReport = null;
 
     private FrameLayout contentFrame;
     private final TextView[] tabLabels = new TextView[4];
     private final View[] tabIndicators = new View[4];
     private int activeTab = 0;
-
-    public static void setPendingCrashReport(String report) {
-        pendingCrashReport = report;
-    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -69,14 +64,6 @@ public final class MainActivity extends Activity {
         Ui.applyImmersiveFullscreen(getWindow());
         if (activeTab == 0) {
             LibraryScreen.refresh(this);
-        }
-        String crash = pendingCrashReport;
-        if (crash == null || crash.isEmpty()) {
-            crash = NativeBridge.pollCrashReport();
-        }
-        if (crash != null && !crash.isEmpty()) {
-            pendingCrashReport = null;
-            showCrashHandlerDialog(this, crash);
         }
     }
 
@@ -383,6 +370,18 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == EmulatorActivity.REQUEST_PLAY) {
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                LogsScreen.setLastSessionLogs(data.getStringExtra(EmulatorActivity.EXTRA_LOGS));
+                showCrashHandlerDialog(this, data.getStringExtra(EmulatorActivity.EXTRA_CRASH));
+            } else {
+                LogsScreen.setLastSessionLogs(null);
+                showCrashHandlerDialog(this,
+                        "Game\tThe Android game process ended unexpectedly"
+                        + "\tLook for the i2D64, AndroidRuntime and libc entries in Android logcat.");
+            }
+            return;
+        }
         if (resultCode != Activity.RESULT_OK || data == null) return;
         Uri uri = data.getData();
         if (uri == null) return;

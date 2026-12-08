@@ -13,9 +13,10 @@ use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::dyld::lookup_symbol;
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
-use i2d64_core::memory::{guest_free, guest_malloc};
+use i2d64_core::memory::{guest_aligned_alloc, guest_free, guest_malloc};
 use i2d64_log::log_dbg;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub struct QueuedBlock {
     pub block_or_ctx: GuestUSize,
@@ -29,6 +30,10 @@ pub struct DispatchPthreadState {
     pub global_queue_ptr: GuestUSize,
     pub main_queue_tasks: VecDeque<QueuedBlock>,
     pub image_name_cache: HashMap<usize, GuestUSize>,
+    identity_codecvt: GuestUSize,
+    ascii_ctype: GuestUSize,
+    thread_priorities: HashMap<u64, i32>,
+    cancellation_state: i32,
 }
 
 impl DispatchPthreadState {
@@ -40,6 +45,10 @@ impl DispatchPthreadState {
             global_queue_ptr: 0,
             main_queue_tasks: VecDeque::new(),
             image_name_cache: HashMap::new(),
+            identity_codecvt: 0,
+            ascii_ctype: 0,
+            thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
+            cancellation_state: 0,
         }
     }
 }
@@ -317,8 +326,12 @@ pub fn s_Block_object_dispose(_env: &mut Environment, regs: &mut Regs) {
 // POSIX Threads (libsystem_pthread)
 // ---------------------------------------------------------------------------
 
+const MAIN_PTHREAD: u64 = 0x7000_0001;
+const DEFAULT_PRIORITY: i32 = 31;
+const DARWIN_SCHED_OTHER: i32 = 1;
+
 pub fn s_pthread_self(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0x7000_0001);
+    regs.set_ret_int(MAIN_PTHREAD);
 }
 
 pub fn s_pthread_main_np(_env: &mut Environment, regs: &mut Regs) {
@@ -400,10 +413,58 @@ pub fn s_pthread_mach_thread_np(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0x103);
 }
 
-pub fn s_pthread_create(_env: &mut Environment, regs: &mut Regs) {
+fn s_pthread_setcancelstate(env: &mut Environment, regs: &mut Regs) {
+    let state = regs.arg_i32(0);
+    if !matches!(state, 0 | 1) { // PTHREAD_CANCEL_ENABLE / DISABLE
+        regs.set_ret_i32(i2d64_core::memory::DARWIN_EINVAL);
+        return;
+    }
+    let previous = std::mem::replace(&mut crate::state(env).dispatch.cancellation_state, state);
+    if regs.x[1] != 0 {
+        unsafe { guest_write_u32(regs.x[1], previous as u32) };
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_pthread_getschedparam(env: &mut Environment, regs: &mut Regs) {
+    let (thread, policy, param) = (regs.x[0], regs.x[1], regs.x[2]);
+    let Some(&priority) = crate::state(env).dispatch.thread_priorities.get(&thread) else {
+        regs.set_ret_i32(crate::libc::DESRCH);
+        return;
+    };
+    if policy == 0 || param == 0 {
+        regs.set_ret_i32(i2d64_core::memory::DARWIN_EINVAL);
+        return;
+    }
+    unsafe {
+        guest_write_u32(policy, DARWIN_SCHED_OTHER as u32);
+        guest_write_u32(param, priority as u32);
+        guest_write_u32(param + 4, 0); // Darwin's opaque sched_param padding
+    }
+    regs.set_ret_i32(0);
+}
+
+fn s_pthread_setschedparam(env: &mut Environment, regs: &mut Regs) {
+    let (thread, policy, param) = (regs.x[0], regs.arg_i32(1), regs.x[2]);
+    let Some(priority) = crate::state(env).dispatch.thread_priorities.get_mut(&thread) else {
+        regs.set_ret_i32(crate::libc::DESRCH);
+        return;
+    };
+    if policy != DARWIN_SCHED_OTHER || param == 0 {
+        regs.set_ret_i32(i2d64_core::memory::DARWIN_EINVAL);
+        return;
+    }
+    // Keep the ordinary scheduling priority visible to guest queries.
+    // The Android host scheduler remains in charge of thread scheduling.
+    *priority = unsafe { guest_read_u32(param) } as i32;
+    regs.set_ret_i32(0);
+}
+
+pub fn s_pthread_create(env: &mut Environment, regs: &mut Regs) {
     static NEXT_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7000_0002);
     let thread_out = regs.arg_int(0);
     let tid = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::state(env).dispatch.thread_priorities.insert(tid, DEFAULT_PRIORITY);
     if thread_out != 0 {
         unsafe { guest_write_u64(thread_out, tid) };
     }
@@ -617,12 +678,124 @@ pub fn s_cpp_new(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ptr);
 }
 
+fn s_cpp_new_aligned_nothrow(_env: &mut Environment, regs: &mut Regs) {
+    let alignment = regs.x[1];
+    let size = regs.x[0].max(1);
+    regs.set_ret_int(guest_aligned_alloc(alignment, size).to_bits());
+}
+
+fn s_cpp_new_aligned(env: &mut Environment, regs: &mut Regs) {
+    s_cpp_new_aligned_nothrow(env, regs);
+    if regs.x[0] == 0 {
+        env.stop_with_report("libc++ aligned operator new could not allocate memory", regs);
+    }
+}
+
 pub fn s_cpp_delete(_env: &mut Environment, regs: &mut Regs) {
     let ptr = regs.arg_int(0);
     if ptr != 0 {
         guest_free(i2d64_core::mem::MutVoidPtr::from_bits(ptr));
     }
     regs.set_ret_int(0);
+}
+
+#[repr(C)]
+struct SharedControlBlock {
+    vptr: GuestUSize,
+    strong_owners: AtomicI64,
+    weak_owners: AtomicI64,
+}
+
+fn s_cpp_add_shared(_env: &mut Environment, regs: &mut Regs) {
+    let block = unsafe { &*(regs.x[0] as *const SharedControlBlock) };
+    block.strong_owners.fetch_add(1, Ordering::Relaxed);
+}
+
+fn s_cpp_add_weak(_env: &mut Environment, regs: &mut Regs) {
+    let block = unsafe { &*(regs.x[0] as *const SharedControlBlock) };
+    block.weak_owners.fetch_add(1, Ordering::Relaxed);
+}
+
+fn s_cpp_lock_weak(_env: &mut Environment, regs: &mut Regs) {
+    let this = regs.x[0];
+    let block = unsafe { &*(this as *const SharedControlBlock) };
+    let result = block.strong_owners.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owners| {
+        if owners >= 0 { owners.checked_add(1) } else { None }
+    });
+    regs.set_ret_int(if result.is_ok() { this } else { 0 });
+}
+
+fn call_shared_destructor(env: &mut Environment, regs: &Regs, slot: u64) {
+    let this = regs.x[0];
+    // After the complete and deleting destructors come __on_zero_shared
+    // and __on_zero_shared_weak in the Itanium/ARM64 vtable.
+    let func = unsafe { guest_read_u64(guest_read_u64(this) + slot * 8) };
+    let mut callback = Regs::new();
+    callback.x[0] = this;
+    let stack_top = env.threads.current_stack_top();
+    if let Err(err) = abi::call_guest_function(env, func, &mut callback, &[], stack_top) {
+        env.stop_with_report(&format!("libc++ shared_ptr destructor failed: {err}"), regs);
+    }
+}
+
+fn s_cpp_release_shared(env: &mut Environment, regs: &mut Regs) {
+    let block = unsafe { &*(regs.x[0] as *const SharedControlBlock) };
+    if block.strong_owners.fetch_sub(1, Ordering::AcqRel) == 0 {
+        call_shared_destructor(env, regs, 2);
+        s_cpp_release_weak(env, regs);
+    }
+}
+
+fn s_cpp_release_weak(env: &mut Environment, regs: &mut Regs) {
+    let block = unsafe { &*(regs.x[0] as *const SharedControlBlock) };
+    if block.weak_owners.fetch_sub(1, Ordering::AcqRel) == 0 {
+        call_shared_destructor(env, regs, 3);
+    }
+}
+
+fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const UNSET: u64 = 0;
+    const PENDING: u64 = 1;
+    const COMPLETE: u64 = u64::MAX;
+
+    struct ResetOnUnwind<'a>(&'a AtomicU64);
+    impl Drop for ResetOnUnwind<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.compare_exchange(
+                PENDING, UNSET, Ordering::Release, Ordering::Relaxed,
+            );
+        }
+    }
+
+    let flag = regs.arg_int(0);
+    if !i2d64_core::mem::is_valid_guest_ptr(flag) || flag % 8 != 0 {
+        env.stop_with_report("libc++ call_once received an invalid once_flag", regs);
+    }
+    // libc++ uses an aligned unsigned long once_flag on Darwin ARM64.
+    let flag = unsafe { AtomicU64::from_ptr(flag as *mut u64) };
+    loop {
+        match flag.compare_exchange(UNSET, PENDING, Ordering::Acquire, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(COMPLETE) => return,
+            Err(PENDING) => {
+                let depth = env.lock.release_all();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                env.lock.reacquire(depth);
+            }
+            Err(_) => env.stop_with_report("libc++ call_once received an invalid flag state", regs),
+        }
+    }
+
+    let _reset = ResetOnUnwind(flag);
+    let mut callback = Regs::new();
+    callback.x[0] = regs.arg_int(1);
+    let stack_top = env.threads.current_stack_top();
+    if let Err(err) = abi::call_guest_function(env, regs.arg_int(2), &mut callback, &[], stack_top) {
+        env.stop_with_report(&format!("libc++ call_once callback failed: {err}"), regs);
+    }
+    flag.store(COMPLETE, Ordering::Release);
 }
 
 pub fn s_cxa_guard_acquire(_env: &mut Environment, regs: &mut Regs) {
@@ -1457,6 +1630,305 @@ pub fn s_libcpp_random_device_call(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `std::__1::basic_ostream` / `basic_istream` / `basic_streambuf` / `ios_base` methods returning `this` (`x0`)
+const CODECVT_CHAR_ID: &str = "_ZNSt3__17codecvtIcc11__mbstate_tE2idE";
+const CTYPE_CHAR_ID: &str = "_ZNSt3__15ctypeIcE2idE";
+
+const CODECVT_VTABLE: &[&str] = &[
+    "i2d64_facet_keep_alive", // complete and deleting destructors
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive", // locale::facet::__on_zero_shared
+    "i2d64_codecvt_noconv", // do_out
+    "i2d64_codecvt_noconv", // do_in
+    "i2d64_codecvt_unshift",
+    "i2d64_codecvt_one", // do_encoding
+    "i2d64_codecvt_one", // do_always_noconv
+    "i2d64_codecvt_length",
+    "i2d64_codecvt_one", // do_max_length
+];
+
+const CTYPE_VTABLE: &[&str] = &[
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_ctype_upper",
+    "i2d64_ctype_upper_range",
+    "i2d64_ctype_lower",
+    "i2d64_ctype_lower_range",
+    "i2d64_ctype_identity", // do_widen
+    "i2d64_ctype_widen_range",
+    "i2d64_ctype_identity", // do_narrow
+    "i2d64_ctype_narrow_range",
+];
+
+#[derive(Clone, Copy)]
+enum CharFacet {
+    Codecvt,
+    CType,
+}
+
+fn char_facet(env: &Environment, id: u64) -> Option<CharFacet> {
+    [(CODECVT_CHAR_ID, CharFacet::Codecvt), (CTYPE_CHAR_ID, CharFacet::CType)]
+        .into_iter()
+        .find_map(|(name, kind)| (env.hle_variables.get(name) == Some(&id)).then_some(kind))
+}
+
+fn s_libcpp_has_facet(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_bool(char_facet(env, regs.x[1]).is_some());
+}
+
+fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
+    let Some(kind) = char_facet(env, regs.x[1]) else {
+        env.stop_with_report("libc++ locale::use_facet requested an unsupported facet", regs);
+    };
+
+    let dispatch = &crate::state(env).dispatch;
+    let (current, vtable_symbols, object_size, table_size) = match kind {
+        CharFacet::Codecvt => (dispatch.identity_codecvt, CODECVT_VTABLE, 16, 0),
+        CharFacet::CType => (dispatch.ascii_ctype, CTYPE_VTABLE, 32, 256 * 4),
+    };
+    if current != 0 {
+        regs.set_ret_int(current);
+        return;
+    }
+
+    let mut slots = Vec::with_capacity(vtable_symbols.len());
+    for symbol in vtable_symbols {
+        let Some(stub) = env.dyld.lookup(symbol).and_then(|index| env.host_stub_for_index(index)) else {
+            env.stop_with_report("Could not allocate the libc++ facet vtable stubs", regs);
+        };
+        slots.push(stub);
+    }
+    // Two Itanium ABI metadata words precede the virtual functions.
+    let vtable_offset = object_size + 16;
+    let table_offset = vtable_offset + (slots.len() as u64) * 8;
+    let facet = guest_malloc(table_offset + table_size).to_bits();
+    if facet == 0 {
+        env.stop_with_report("Could not allocate the libc++ character facet", regs);
+    }
+    unsafe {
+        guest_write_u64(facet, facet + vtable_offset);
+        for (i, stub) in slots.into_iter().enumerate() {
+            guest_write_u64(facet + vtable_offset + (i as u64) * 8, stub);
+        }
+        if let CharFacet::CType = kind {
+            guest_write_u64(facet + 16, facet + table_offset);
+            for byte in 0..=255u8 {
+                guest_write_u32(facet + table_offset + u64::from(byte) * 4, crate::libc::darwin_ctype_flags(byte));
+            }
+        }
+    }
+    let dispatch = &mut crate::state(env).dispatch;
+    match kind {
+        CharFacet::Codecvt => dispatch.identity_codecvt = facet,
+        CharFacet::CType => dispatch.ascii_ctype = facet,
+    }
+    regs.set_ret_int(facet);
+}
+
+fn ctype_case_range(regs: &mut Regs, convert: fn(&u8) -> u8) {
+    let low = regs.x[1];
+    let high = regs.x[2];
+    for address in low..high {
+        let item = address as *mut u8;
+        unsafe { item.write(convert(&item.read())) };
+    }
+    regs.set_ret_int(high);
+}
+
+fn ctype_copy_range(regs: &mut Regs, output: u64) {
+    let low = regs.x[1];
+    let high = regs.x[2];
+    if high > low {
+        unsafe { std::ptr::copy(low as *const u8, output as *mut u8, (high - low) as usize) };
+    }
+    regs.set_ret_int(high);
+}
+
+fn s_codecvt_noconv(_env: &mut Environment, regs: &mut Regs) {
+    unsafe {
+        guest_write_u64(regs.x[4], regs.x[2]);
+        guest_write_u64(regs.x[7], regs.x[5]);
+    }
+    regs.set_ret_i32(3); // std::codecvt_base::noconv
+}
+
+fn s_codecvt_unshift(_env: &mut Environment, regs: &mut Regs) {
+    unsafe { guest_write_u64(regs.x[4], regs.x[2]) };
+    regs.set_ret_i32(3);
+}
+
+fn s_codecvt_length(_env: &mut Environment, regs: &mut Regs) {
+    let available = regs.x[3].saturating_sub(regs.x[2]);
+    regs.set_ret_i32(available.min(regs.x[4]).min(i32::MAX as u64) as i32);
+}
+
+// ARM64 libc++ ios_base and basic_streambuf<char> layout offsets.
+const IOS_FMTFLAGS: u64 = 8;
+const IOS_STATE: u64 = 32;
+const IOS_EXCEPTIONS: u64 = 36;
+const IOS_BUFFER: u64 = 40;
+const IOS_LOCALE: u64 = 48;
+const IOS_SKIPWS: u32 = 0x1000;
+const IOS_BAD: u32 = 1;
+const IOS_END_AND_FAIL: u32 = 2 | 4;
+const STREAM_CURRENT: u64 = 24;
+const STREAM_END: u64 = 32;
+
+fn s_ios_init(_env: &mut Environment, regs: &mut Regs) {
+    let (ios, buffer) = (regs.x[0], regs.x[1]);
+    unsafe {
+        guest_write_u32(ios + IOS_FMTFLAGS, IOS_SKIPWS | 2); // dec
+        guest_write_u64(ios + 16, 6); // precision
+        guest_write_u64(ios + 24, 0); // width
+        guest_write_u32(ios + IOS_STATE, if buffer == 0 { IOS_BAD } else { 0 });
+        guest_write_u32(ios + IOS_EXCEPTIONS, 0);
+        guest_write_u64(ios + IOS_BUFFER, buffer);
+        guest_write_u64(ios + IOS_LOCALE, 0); // default C locale
+    }
+}
+
+fn clear_ios_state(env: &mut Environment, regs: &Regs, ios: u64, state: u32) {
+    let buffer = unsafe { guest_read_u64(ios + IOS_BUFFER) };
+    let state = if buffer == 0 { state | IOS_BAD } else { state };
+    unsafe {
+        guest_write_u32(ios + IOS_STATE, state);
+        if guest_read_u32(ios + IOS_EXCEPTIONS) & state != 0 {
+            env.stop_with_report("libc++ ios_base state triggered an enabled stream exception", regs);
+        }
+    }
+}
+
+fn s_ios_clear(env: &mut Environment, regs: &mut Regs) {
+    clear_ios_state(env, regs, regs.x[0], regs.arg_u32(1));
+}
+
+fn s_ios_getloc(_env: &mut Environment, regs: &mut Regs) {
+    // A nontrivial C++ locale is returned indirectly through x8.
+    unsafe { guest_write_u64(regs.x[8], guest_read_u64(regs.x[0] + IOS_LOCALE)) };
+}
+
+fn s_streambuf_init(_env: &mut Environment, regs: &mut Regs) {
+    // Default locale and the six get/put area pointers. The derived
+    // streambuf constructor supplies the vptr.
+    unsafe { crate::guest_zero(regs.x[0] + 8, 7 * 8) };
+}
+
+fn call_streambuf(env: &mut Environment, regs: &Regs, buffer: u64, slot: u64, arg: u64) -> i32 {
+    let func = unsafe { guest_read_u64(guest_read_u64(buffer) + slot * 8) };
+    let mut callback = Regs::new();
+    callback.x[0] = buffer;
+    callback.x[1] = arg;
+    let stack_top = env.threads.current_stack_top();
+    if let Err(err) = abi::call_guest_function(env, func, &mut callback, &[], stack_top) {
+        env.stop_with_report(&format!("libc++ streambuf character read failed: {err}"), regs);
+    }
+    callback.x[0] as i32
+}
+
+fn s_streambuf_uflow(env: &mut Environment, regs: &mut Regs) {
+    let buffer = regs.x[0];
+    if call_streambuf(env, regs, buffer, 9, 0) < 0 {
+        regs.set_ret_i32(-1);
+        return;
+    }
+    let current = unsafe { guest_read_u64(buffer + STREAM_CURRENT) };
+    let end = unsafe { guest_read_u64(buffer + STREAM_END) };
+    if current < end {
+        let value = unsafe { *(current as *const u8) };
+        unsafe { guest_write_u64(buffer + STREAM_CURRENT, current + 1) };
+        regs.set_ret_i32(i32::from(value));
+    } else {
+        regs.set_ret_i32(-1);
+    }
+}
+
+fn s_streambuf_xsgetn(env: &mut Environment, regs: &mut Regs) {
+    let (buffer, output, limit) = (regs.x[0], regs.x[1], regs.arg_i64(2).max(0) as u64);
+    let mut count = 0;
+    while count < limit {
+        let current = unsafe { guest_read_u64(buffer + STREAM_CURRENT) };
+        let end = unsafe { guest_read_u64(buffer + STREAM_END) };
+        let available = end.saturating_sub(current).min(limit - count);
+        if available != 0 {
+            unsafe {
+                std::ptr::copy(current as *const u8, (output + count) as *mut u8, available as usize);
+                guest_write_u64(buffer + STREAM_CURRENT, current + available);
+            }
+            count += available;
+        } else {
+            let value = call_streambuf(env, regs, buffer, 10, 0);
+            if value < 0 {
+                break;
+            }
+            unsafe { ((output + count) as *mut u8).write(value as u8) };
+            count += 1;
+        }
+    }
+    regs.set_ret_int(count);
+}
+
+fn s_streambuf_xsputn(env: &mut Environment, regs: &mut Regs) {
+    let (buffer, input, limit) = (regs.x[0], regs.x[1], regs.arg_i64(2).max(0) as u64);
+    let mut count = 0;
+    while count < limit {
+        let current = unsafe { guest_read_u64(buffer + 48) }; // pptr()
+        let end = unsafe { guest_read_u64(buffer + 56) }; // epptr()
+        let space = end.saturating_sub(current).min(limit - count);
+        if space != 0 {
+            unsafe {
+                std::ptr::copy((input + count) as *const u8, current as *mut u8, space as usize);
+                guest_write_u64(buffer + 48, current + space);
+            }
+            count += space;
+        } else {
+            let value = unsafe { *((input + count) as *const u8) };
+            if call_streambuf(env, regs, buffer, 13, value.into()) < 0 { // overflow
+                break;
+            }
+            count += 1;
+        }
+    }
+    regs.set_ret_int(count);
+}
+
+fn s_istream_sentry(env: &mut Environment, regs: &mut Regs) {
+    let sentry = regs.x[0];
+    let stream = regs.x[1];
+    // Itanium ABI virtual-base offset for basic_ios, whose first base is ios_base.
+    let offset = unsafe { guest_read_u64(guest_read_u64(stream).wrapping_sub(24)) };
+    let ios = stream.wrapping_add(offset);
+    let state = unsafe { guest_read_u32(ios + IOS_STATE) };
+    let buffer = unsafe { guest_read_u64(ios + IOS_BUFFER) };
+    let mut ok = state == 0 && buffer != 0;
+    if ok && !regs.arg_bool(2) && unsafe { guest_read_u32(ios + IOS_FMTFLAGS) } & IOS_SKIPWS != 0 {
+        loop {
+            let current = unsafe { guest_read_u64(buffer + STREAM_CURRENT) };
+            let end = unsafe { guest_read_u64(buffer + STREAM_END) };
+            let ch = if current < end {
+                unsafe { *(current as *const u8) as i32 }
+            } else {
+                call_streambuf(env, regs, buffer, 9, 0) // underflow
+            };
+            if ch < 0 {
+                clear_ios_state(env, regs, ios, IOS_END_AND_FAIL);
+                ok = false;
+                break;
+            }
+            if !matches!(ch, 9..=13 | 32) {
+                break;
+            }
+            if current < end {
+                unsafe { guest_write_u64(buffer + STREAM_CURRENT, current + 1) };
+            } else if call_streambuf(env, regs, buffer, 10, 0) < 0 { // uflow
+                clear_ios_state(env, regs, ios, IOS_END_AND_FAIL);
+                ok = false;
+                break;
+            }
+        }
+    }
+    unsafe { (sentry as *mut u8).write(u8::from(ok)) };
+}
+
 pub fn s_libcpp_stream_self(_env: &mut Environment, regs: &mut Regs) {
     let this = regs.arg_int(0);
     regs.set_ret_int(this);
@@ -1565,6 +2037,13 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_attr_setschedpolicy", s_pthread_ok),
         ("pthread_attr_destroy", s_pthread_ok),
         ("pthread_get_stackaddr_np", s_pthread_get_stackaddr_np),
+        ("pthread_getschedparam", s_pthread_getschedparam),
+        ("pthread_setcancelstate", s_pthread_setcancelstate),
+        ("pthread_setschedparam", s_pthread_setschedparam),
+        ("sched_yield", |_, regs| {
+            std::thread::yield_now();
+            regs.set_ret_i32(0);
+        }),
         ("pthread_get_stacksize_np", s_pthread_get_stacksize_np),
         ("pthread_setname_np", s_pthread_ok),
         ("pthread_getname_np", s_pthread_ok),
@@ -1595,6 +2074,16 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         // C++ ABI
         ("__cxa_atexit", s_pthread_ok),
         ("__cxa_finalize", s_pthread_ok),
+        ("_ZNSt3__111__call_onceERVmPvPFvS2_E", s_cpp_call_once),
+        ("_ZNSt3__119__shared_weak_count10__add_weakEv", s_cpp_add_weak),
+        ("_ZNSt3__119__shared_weak_count12__add_sharedEv", s_cpp_add_shared),
+        ("_ZNSt3__119__shared_weak_count14__release_weakEv", s_cpp_release_weak),
+        ("_ZNSt3__119__shared_weak_count16__release_sharedEv", s_cpp_release_shared),
+        ("_ZNSt3__119__shared_weak_count4lockEv", s_cpp_lock_weak),
+        // The base class owns only the counters and has no destructor work.
+        ("_ZNSt3__119__shared_weak_countD2Ev", |_, _| {}),
+        // Concrete control blocks override this when they own a deleter.
+        ("_ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info", |_, regs| regs.set_ret_int(0)),
         ("__cxa_guard_acquire", s_cxa_guard_acquire),
         ("__cxa_guard_release", s_cxa_guard_release),
         ("__cxa_guard_abort", s_pthread_ok),
@@ -1606,6 +2095,16 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_pure_virtual", s_pthread_ok),
         ("_Znwm", s_cpp_new),
         ("_Znam", s_cpp_new),
+        ("_ZnwmSt11align_val_t", s_cpp_new_aligned),
+        ("_ZnamSt11align_val_t", s_cpp_new_aligned),
+        ("_ZnwmSt11align_val_tRKSt9nothrow_t", s_cpp_new_aligned_nothrow),
+        ("_ZnamSt11align_val_tRKSt9nothrow_t", s_cpp_new_aligned_nothrow),
+        ("_ZdlPvSt11align_val_t", s_cpp_delete),
+        ("_ZdaPvSt11align_val_t", s_cpp_delete),
+        ("_ZdlPvmSt11align_val_t", s_cpp_delete),
+        ("_ZdaPvmSt11align_val_t", s_cpp_delete),
+        ("_ZdlPvSt11align_val_tRKSt9nothrow_t", s_cpp_delete),
+        ("_ZdaPvSt11align_val_tRKSt9nothrow_t", s_cpp_delete),
         ("_ZnwmRKSt9nothrow_t", s_cpp_new),
         ("_ZnamRKSt9nothrow_t", s_cpp_new),
         ("_ZdlPv", s_cpp_delete),
@@ -1996,10 +2495,10 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "_ZNSt3__125notify_all_at_thread_exitERNS_18condition_variableENS_11unique_lockINS_5mutexEEE",
             s_pthread_ok,
         ),
-        ("_ZNSt3__18ios_base4initEPv", s_pthread_ok),
-        ("_ZNSt3__18ios_base5clearEj", s_pthread_ok),
+        ("_ZNSt3__18ios_base4initEPv", s_ios_init),
+        ("_ZNSt3__18ios_base5clearEj", s_ios_clear),
         ("_ZNSt3__18ios_baseD2Ev", s_pthread_ok),
-        ("_ZNKSt3__18ios_base6getlocEv", s_libcpp_stream_self),
+        ("_ZNKSt3__18ios_base6getlocEv", s_ios_getloc),
         ("_ZNSt3__18ios_base5imbueERKNS_6localeE", s_libcpp_stream_self),
         (
             "_ZNSt3__18ios_base33__set_badbit_and_consider_rethrowEv",
@@ -2010,7 +2509,16 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             s_pthread_ok,
         ),
         ("_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev", s_pthread_ok),
-        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev", s_libcpp_stream_self),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev", s_streambuf_init),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv", s_streambuf_uflow),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl", s_streambuf_xsgetn),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl", s_streambuf_xsputn),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl", s_libcpp_stream_self),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv", s_pthread_ok),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE4syncEv", s_pthread_ok),
+        ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE", |_, _| {}),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC1ERS3_b", s_istream_sentry),
+        ("_ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE6sentryC2ERS3_b", s_istream_sentry),
         ("_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev", s_libcpp_stream_self),
         ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev", s_libcpp_stream_self),
         ("_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev", s_libcpp_stream_self),
@@ -2043,8 +2551,20 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__16localeD1Ev", s_pthread_ok),
         ("_ZNSt3__16localeD2Ev", s_pthread_ok),
         ("_ZNSt3__16localeaSERKS0_", s_libcpp_stream_self),
-        ("_ZNKSt3__16locale9use_facetERNS0_2idE", s_libcpp_stream_self),
-        ("_ZNKSt3__16locale9has_facetERNS0_2idE", s_pthread_main_np),
+        ("_ZNKSt3__16locale9use_facetERNS0_2idE", s_libcpp_use_facet),
+        ("_ZNKSt3__16locale9has_facetERNS0_2idE", s_libcpp_has_facet),
+        ("i2d64_facet_keep_alive", |_, _| {}),
+        ("i2d64_ctype_upper", |_, regs| regs.set_ret_u32(u32::from(regs.arg_u8(1).to_ascii_uppercase()))),
+        ("i2d64_ctype_lower", |_, regs| regs.set_ret_u32(u32::from(regs.arg_u8(1).to_ascii_lowercase()))),
+        ("i2d64_ctype_identity", |_, regs| regs.set_ret_u32(u32::from(regs.arg_u8(1)))),
+        ("i2d64_ctype_upper_range", |_, regs| ctype_case_range(regs, u8::to_ascii_uppercase)),
+        ("i2d64_ctype_lower_range", |_, regs| ctype_case_range(regs, u8::to_ascii_lowercase)),
+        ("i2d64_ctype_widen_range", |_, regs| ctype_copy_range(regs, regs.x[3])),
+        ("i2d64_ctype_narrow_range", |_, regs| ctype_copy_range(regs, regs.x[4])),
+        ("i2d64_codecvt_noconv", s_codecvt_noconv),
+        ("i2d64_codecvt_unshift", s_codecvt_unshift),
+        ("i2d64_codecvt_one", |_, regs| regs.set_ret_i32(1)),
+        ("i2d64_codecvt_length", s_codecvt_length),
         (
             "_ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv",
             s_pthread_ok,
@@ -2117,6 +2637,8 @@ pub fn init(env: &mut Environment) {
     // Allocate dummy stream/locale/vtable globals for libc++ / C++ ABI
     let cpp_globals = guest_malloc(2048).to_bits();
     if cpp_globals != 0 {
+        env.register_hle_variable(CODECVT_CHAR_ID, cpp_globals + 96);
+        env.register_hle_variable(CTYPE_CHAR_ID, cpp_globals + 128);
         for sym in [
             "__ZNSt3__14coutE",
             "_ZNSt3__14coutE",
@@ -2126,10 +2648,6 @@ pub fn init(env: &mut Environment) {
             "_ZNSt3__14clogE",
             "__ZNSt3__13cinE",
             "_ZNSt3__13cinE",
-            "__ZNSt3__15ctypeIcE2idE",
-            "_ZNSt3__15ctypeIcE2idE",
-            "__ZNSt3__17codecvtIcc11__mbstate_tE2idE",
-            "_ZNSt3__17codecvtIcc11__mbstate_tE2idE",
             "__ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
             "_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
             "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",

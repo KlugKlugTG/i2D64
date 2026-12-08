@@ -24,8 +24,8 @@ use crate::fixups::{
 };
 use crate::macho::{
     export_trie_lookup, MachO, MachOError, S_INIT_FUNC_OFFSETS, S_LAZY_SYMBOL_POINTERS,
-    S_MOD_INIT_FUNC_POINTERS, S_NON_LAZY_SYMBOL_POINTERS, S_THREAD_LOCAL_INITIALIZED_VALUES,
-    S_THREAD_LOCAL_VARIABLES, S_THREAD_LOCAL_VARIABLES_INIT,
+    S_MOD_INIT_FUNC_POINTERS, S_NON_LAZY_SYMBOL_POINTERS, S_THREAD_LOCAL_REGULAR,
+    S_THREAD_LOCAL_ZEROFILL,
 };
 use crate::mem::{align_up, GuestUSize};
 use crate::memory::{MemError, PROT_EXEC, PROT_READ, PROT_WRITE};
@@ -881,9 +881,7 @@ fn setup_tls(
         .filter(|s| {
             matches!(
                 s.sect_type(),
-                S_THREAD_LOCAL_VARIABLES
-                    | S_THREAD_LOCAL_VARIABLES_INIT
-                    | S_THREAD_LOCAL_INITIALIZED_VALUES
+                S_THREAD_LOCAL_REGULAR | S_THREAD_LOCAL_ZEROFILL
             )
         })
         .collect();
@@ -899,7 +897,7 @@ fn setup_tls(
     let area_size = area_end.saturating_sub(area_base);
     let mut init_copies: Vec<(GuestUSize, Vec<u8>)> = Vec::new();
     for section in &tls_sections {
-        if section.sect_type() == S_THREAD_LOCAL_VARIABLES {
+        if section.sect_type() == S_THREAD_LOCAL_ZEROFILL {
             continue; // zero-initialised
         }
         let bytes = section.file_bytes(data);
@@ -955,21 +953,15 @@ fn collect_init_functions(
                 }
             }
             S_INIT_FUNC_OFFSETS => {
-                // u32 offsets relative to the containing segment's
-                // runtime base.
-                let seg_runtime = macho
-                    .segments
-                    .iter()
-                    .find(|s| s.name == section.segment)
-                    .map(|s| s.vmaddr.wrapping_add(slide as u64))
-                    .unwrap_or(0);
+                // dyld stores each initializer as a 32-bit image-relative offset.
+                let image_base = env.images[image_index].runtime_base;
                 let count = (section.size / 4) as usize;
                 for i in 0..count {
                     // SAFETY: same mapped-memory contract as above.
                     let off = unsafe {
                         ((runtime + (i as GuestUSize) * 4) as *const u32).read_unaligned()
                     };
-                    fns.push(seg_runtime.wrapping_add(off as GuestUSize));
+                    fns.push(image_base + off as GuestUSize);
                 }
             }
             _ => {}

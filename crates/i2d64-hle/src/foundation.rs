@@ -1096,16 +1096,24 @@ fn ensure_bundle_loaded(env: &mut Environment, recv: GuestUSize) {
                             .get(idx)
                             .map(|i| i.init_functions.clone())
                             .unwrap_or_default();
+                        if !inits.is_empty() {
+                            i2d64_log::log_info!("running {} initializer(s) in {}", inits.len(), candidate.display());
+                        }
                         for func in inits {
                             let mut iregs = Regs::new();
                             let stack_top = env.threads.current_stack_top();
-                            let _ = i2d64_core::abi::call_guest_function(
+                            if let Err(err) = i2d64_core::abi::call_guest_function(
                                 env,
                                 func,
                                 &mut iregs,
                                 &[],
                                 stack_top,
-                            );
+                            ) {
+                                env.stop_with_report(
+                                    &format!("{} initializer failed: {err}", candidate.display()),
+                                    &iregs,
+                                );
+                            }
                         }
                     }
                     Err(e) => {

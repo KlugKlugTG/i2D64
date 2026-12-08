@@ -25,6 +25,7 @@ use i2d64_core::memory::{
 };
 use i2d64_log::{log_error, log_once, log_warn};
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -158,6 +159,8 @@ pub struct LibcState {
     pub umask: u32,
     pub started_at: SystemTime,
     pub stdin_eof_pipe: bool,
+    passwd: Option<(Box<DarwinPasswd>, CString)>,
+    locales: HashMap<GuestUSize, usize>,
 }
 
 impl LibcState {
@@ -195,6 +198,8 @@ impl LibcState {
             umask: 0o022,
             started_at: SystemTime::now(),
             stdin_eof_pipe: false,
+            passwd: None,
+            locales: HashMap::new(),
         }
     }
 
@@ -705,7 +710,33 @@ fn s_memcpy(_env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_memmove(_env: &mut Environment, regs: &mut Regs) {
-    s_memcpy(_env, regs);
+    let (dst, src, n) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2) as usize);
+    if n != 0 && dst != 0 && src != 0 {
+        // memmove permits overlap in both directions.
+        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, n) };
+    }
+    regs.set_ret_int(dst);
+}
+
+fn checked_memory_op(env: &mut Environment, regs: &mut Regs, operation: &str, func: HostFn) {
+    let len = regs.arg_int(2);
+    let capacity = regs.arg_int(3);
+    if len > capacity {
+        env.stop_with_report(&format!("{operation}: {len} bytes exceed destination capacity {capacity}"), regs);
+    }
+    func(env, regs);
+}
+
+fn s_memcpy_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_memory_op(env, regs, "__memcpy_chk", s_memcpy);
+}
+
+fn s_memmove_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_memory_op(env, regs, "__memmove_chk", s_memmove);
+}
+
+fn s_memset_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_memory_op(env, regs, "__memset_chk", s_memset);
 }
 
 fn s_memset(_env: &mut Environment, regs: &mut Regs) {
@@ -5592,6 +5623,131 @@ fn s_getppid(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(unsafe { libc::getppid() } as i64);
 }
 
+#[repr(C)]
+struct DarwinPasswd {
+    name: u64,
+    password: u64,
+    uid: u32,
+    gid: u32,
+    change: i64,
+    class: u64,
+    gecos: u64,
+    directory: u64,
+    shell: u64,
+    expire: i64,
+    fields: i32,
+}
+
+fn guest_passwd(env: &mut Environment) -> GuestUSize {
+    let home = CString::new(env.sandbox_root.to_string_lossy().as_bytes()).unwrap_or_default();
+    let (passwd, _) = state(env).libc.passwd.get_or_insert_with(|| {
+        // Use the emulated account and its sandbox home. Android's passwd
+        // record has a different layout and names the host app's account.
+        let passwd = Box::new(DarwinPasswd {
+            name: c"mobile".as_ptr() as u64,
+            password: c"*".as_ptr() as u64,
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+            change: 0,
+            class: c"".as_ptr() as u64,
+            gecos: c"Mobile User".as_ptr() as u64,
+            directory: home.as_ptr() as u64,
+            shell: c"/bin/sh".as_ptr() as u64,
+            expire: 0,
+            fields: 0,
+        });
+        (passwd, home)
+    });
+    passwd.as_mut() as *mut DarwinPasswd as GuestUSize
+}
+
+fn s_getpwuid(env: &mut Environment, regs: &mut Regs) {
+    let uid = regs.arg_u32(0);
+    let result = if uid == unsafe { libc::getuid() } {
+        guest_passwd(env)
+    } else {
+        0
+    };
+    regs.set_ret_int(result);
+}
+
+fn s_getpwnam(env: &mut Environment, regs: &mut Regs) {
+    let name = unsafe { guest_string(regs.arg_int(0)) };
+    let result = if name.as_deref() == Some("mobile") {
+        guest_passwd(env)
+    } else {
+        0
+    };
+    regs.set_ret_int(result);
+}
+
+fn s_setlocale(_env: &mut Environment, regs: &mut Regs) {
+    let category = regs.arg_i32(0);
+    let locale = regs.x[1];
+    let supported = (0..=6).contains(&category)
+        && (locale == 0 || matches!(
+            unsafe { guest_string(locale) }.as_deref(),
+            Some("" | "C" | "POSIX")
+        ));
+    // The libc++ character facets and Darwin ctype tables use the C locale.
+    regs.set_ret_int(if supported { c"C".as_ptr() as u64 } else { 0 });
+}
+
+fn s_newlocale(env: &mut Environment, regs: &mut Regs) {
+    let darwin_mask = regs.arg_u32(0);
+    let name = regs.x[1];
+    let base = regs.x[2];
+    if darwin_mask & !0x3f != 0 || name == 0 {
+        fail_ptr(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let host_base = if base == 0 {
+        std::ptr::null_mut()
+    } else if let Some(&locale) = state(env).libc.locales.get(&base) {
+        locale as libc::locale_t
+    } else {
+        fail_ptr(env, regs, DARWIN_EINVAL);
+        return;
+    };
+
+    let mut host_mask = 0;
+    for (bit, category) in [
+        libc::LC_COLLATE_MASK, libc::LC_CTYPE_MASK, libc::LC_MONETARY_MASK,
+        libc::LC_NUMERIC_MASK, libc::LC_TIME_MASK, libc::LC_MESSAGES_MASK,
+    ].into_iter().enumerate() {
+        if darwin_mask & (1 << bit) != 0 {
+            host_mask |= category;
+        }
+    }
+    let handle = if base == 0 { guest_malloc(8).to_bits() } else { base };
+    if handle == 0 {
+        fail_ptr(env, regs, DENOMEM);
+        return;
+    }
+    let host = unsafe { libc::newlocale(host_mask, name as *const libc::c_char, host_base) };
+    if host.is_null() {
+        let errno = host_errno_darwin();
+        if base == 0 {
+            guest_free(i2d64_core::mem::MutVoidPtr::from_bits(handle));
+        }
+        fail_ptr(env, regs, errno);
+        return;
+    }
+    state(env).libc.locales.insert(handle, host as usize);
+    regs.set_ret_int(handle);
+}
+
+fn s_freelocale(env: &mut Environment, regs: &mut Regs) {
+    let handle = regs.x[0];
+    let Some(host) = state(env).libc.locales.remove(&handle) else {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    unsafe { libc::freelocale(host as libc::locale_t) };
+    guest_free(i2d64_core::mem::MutVoidPtr::from_bits(handle));
+    regs.set_ret_i32(0);
+}
+
 fn s_getuid(_env: &mut Environment, regs: &mut Regs) {
     // SAFETY: plain query.
     regs.set_ret_i64(unsafe { libc::getuid() } as i64);
@@ -7483,6 +7639,44 @@ fn s_mmap(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(base);
 }
 
+fn s_madvise(env: &mut Environment, regs: &mut Regs) {
+    let address = regs.arg_int(0);
+    let len = regs.arg_int(1);
+    let advice = regs.arg_i32(2);
+    if address % i2d64_core::memory::page_size() != 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    if len != 0 && !env.memory.is_mapped(address, len) {
+        fail(env, regs, DENOMEM);
+        return;
+    }
+
+    let host_advice = match advice {
+        0 => libc::MADV_NORMAL,
+        1 => libc::MADV_RANDOM,
+        2 => libc::MADV_SEQUENTIAL,
+        3 => libc::MADV_WILLNEED,
+        4 => {
+            // Darwin's DONTNEED is advisory. Linux MADV_DONTNEED can erase
+            // private anonymous pages, so leave their contents alone.
+            regs.set_ret_i32(0);
+            return;
+        }
+        #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+        5 => libc::MADV_FREE,
+        _ => {
+            fail(env, regs, DARWIN_EINVAL);
+            return;
+        }
+    };
+    if len == 0 || unsafe { libc::madvise(address as *mut libc::c_void, len as usize, host_advice) } == 0 {
+        regs.set_ret_i32(0);
+    } else {
+        fail(env, regs, host_errno_darwin());
+    }
+}
+
 fn s_munmap(env: &mut Environment, regs: &mut Regs) {
     let addr = regs.arg_int(0);
     let len = regs.arg_int(1);
@@ -7552,6 +7746,24 @@ fn s_NSGetProgname(env: &mut Environment, regs: &mut Regs) {
         unsafe { crate::guest_write_u64(cell, prog_ptr) };
     }
     regs.set_ret_int(cell);
+}
+
+fn s_getsectiondata(env: &mut Environment, regs: &mut Regs) {
+    let header = regs.arg_int(0);
+    let segment = unsafe { guest_string(regs.arg_int(1)) };
+    let section = unsafe { guest_string(regs.arg_int(2)) };
+    let section_info = segment.zip(section).and_then(|(segment, section)| {
+        let image = env.images.iter().find(|image| image.runtime_base == header)?;
+        let info = image.macho.section(&segment, &section)?;
+        let address = info.addr.wrapping_add(image.slide as GuestUSize);
+        env.memory.is_mapped(address, info.size).then_some((address, info.size))
+    });
+    let (address, len) = section_info.unwrap_or((0, 0));
+    let out_len = regs.arg_int(3);
+    if out_len != 0 {
+        unsafe { crate::guest_write_u64(out_len, len) };
+    }
+    regs.set_ret_int(address);
 }
 
 fn s_NSGetMachExecuteHeader(env: &mut Environment, regs: &mut Regs) {
@@ -8172,7 +8384,7 @@ pub fn init(env: &mut Environment) {
     }
 }
 
-fn darwin_ctype_flags(b: u8) -> u32 {
+pub(crate) fn darwin_ctype_flags(b: u8) -> u32 {
     const CTYPE_A: u32 = 0x0000_0100; // alpha
     const CTYPE_C: u32 = 0x0000_0200; // control
     const CTYPE_D: u32 = 0x0000_0400; // digit
@@ -9687,6 +9899,22 @@ fn s_sqlite3_errmsg(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(guest_strdup("not an error"));
 }
 
+// Darwin's ARM64 stack probe takes the size in x9 and preserves the arguments.
+fn s_chkstk_darwin(env: &mut Environment, regs: &mut Regs) {
+    let requested = regs.x[9];
+    let within_stack = env.threads.current().is_some_and(|thread| {
+        regs.sp <= thread.stack_top
+            && regs.sp.checked_sub(requested).is_some_and(|bottom| bottom >= thread.stack_base)
+    });
+    // The thread manager maps the entire guest stack read/write at registration.
+    if !within_stack {
+        env.stop_with_report(
+            &format!("Guest stack probe exceeded the mapped stack ({requested} bytes requested)"),
+            regs,
+        );
+    }
+}
+
 // =====================================================================
 // Registration
 // =====================================================================
@@ -9703,6 +9931,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("_NSGetProgname", s_NSGetProgname));
     table.push(("NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
+    table.push(("__chkstk_darwin", s_chkstk_darwin));
+    table.push(("__memcpy_chk", s_memcpy_chk));
+    table.push(("__memmove_chk", s_memmove_chk));
+    table.push(("__memset_chk", s_memset_chk));
     table.push(("__error", s___error));
     table.push(("_exit", s__exit));
     table.push(("abort", s_abort));
@@ -9771,10 +10003,12 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("freopen", s_freopen));
     table.push(("fscanf", s_fscanf));
     table.push(("fseek", s_fseek));
+    table.push(("fseeko", s_fseek));
     table.push(("fstat", s_fstat));
     table.push(("fstatat", s_fstatat));
     table.push(("fsync", s_fsync));
     table.push(("ftell", s_ftell));
+    table.push(("ftello", s_ftell));
     table.push(("ftruncate", s_ftruncate));
     table.push(("futimens", s_futimens));
     table.push(("futimes", s_futimes));
@@ -9792,6 +10026,12 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("gethostid", s_gethostid));
     table.push(("getline", s_getline));
     table.push(("getlogin", s_getlogin));
+    table.push(("getsectiondata", s_getsectiondata));
+    table.push(("getpwnam", s_getpwnam));
+    table.push(("getpwuid", s_getpwuid));
+    table.push(("setlocale", s_setlocale));
+    table.push(("newlocale", s_newlocale));
+    table.push(("freelocale", s_freelocale));
     table.push(("getopt", s_getopt));
     table.push(("getopt_long", s_getopt_long));
     table.push(("getopt_long_only", s_getopt_long_only));
@@ -9853,6 +10093,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("mktime", s_mktime));
     table.push(("mmap", s_mmap));
     table.push(("mprotect", s_mprotect));
+    table.push(("madvise", s_madvise));
     table.push(("munmap", s_munmap));
     table.push(("nanosleep", s_nanosleep));
     table.push(("open", s_open));
@@ -9879,6 +10120,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("realloc", s_realloc));
     table.push(("reallocf", s_reallocf));
     table.push(("realpath", s_realpath));
+    table.push(("realpath$DARWIN_EXTSN", s_realpath));
     table.push(("remove", s_remove));
     table.push(("rename", s_rename));
     table.push(("rewind", s_rewind));

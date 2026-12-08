@@ -20,7 +20,7 @@ use i2d64_core::memory::guest_malloc;
 use i2d64_log::log_info;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 
 pub static SESSION_RUNNING: AtomicBool = AtomicBool::new(false);
 pub static SESSION_PAUSED: AtomicBool = AtomicBool::new(false);
+pub static SESSION_FRAME_PROGRESS: AtomicU64 = AtomicU64::new(0);
+pub static SESSION_GUEST_PRESENTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug)]
 pub struct TouchInput {
@@ -47,6 +49,8 @@ pub struct DisplayBuffer {
     pub frame_number: u64,
     pub fps: f32,
     pub draw_calls: u64,
+    pending_draw_calls: u64,
+    explicit_present: bool,
     pub hle_calls: u64,
     pub backend_name: String,
     pub vk_device_name: String,
@@ -65,6 +69,8 @@ impl DisplayBuffer {
             frame_number: 0,
             fps: 0.0,
             draw_calls: 0,
+            pending_draw_calls: 0,
+            explicit_present: false,
             hle_calls: 0,
             backend_name: "Metal -> Vulkan 1.1".to_string(),
             vk_device_name: "Vulkan Hardware Bridge".to_string(),
@@ -72,6 +78,28 @@ impl DisplayBuffer {
             touches: VecDeque::new(),
             audio_commands: VecDeque::new(),
         }
+    }
+
+    pub fn reset_frame_stats(&mut self) {
+        self.frame_number = 1;
+        self.fps = 0.0;
+        self.draw_calls = 0;
+        self.pending_draw_calls = 0;
+        self.explicit_present = false;
+    }
+
+    fn record_draw(&mut self) {
+        self.pending_draw_calls += 1;
+    }
+
+    fn finish_frame(&mut self) {
+        self.frame_number += 1;
+        self.draw_calls = std::mem::take(&mut self.pending_draw_calls);
+    }
+
+    fn present_frame(&mut self) {
+        self.explicit_present = true;
+        self.finish_frame();
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -438,6 +466,7 @@ pub struct GraphicsState {
     pub bound_mtl_tex: GuestUSize,
     pub bound_mtl_vbuf: GuestUSize,
     pub bound_mtl_vcount: usize,
+    gl_error: u32,
     pub splash_screens: Vec<GuestTexture>,
     pub splash_frames_elapsed: u32,
     pub gl_buffers: HashMap<u32, Vec<u8>>,
@@ -493,6 +522,7 @@ impl GraphicsState {
             bound_mtl_tex: 0,
             bound_mtl_vbuf: 0,
             bound_mtl_vcount: 0,
+            gl_error: 0,
             splash_screens: Vec::new(),
             splash_frames_elapsed: 0,
             gl_buffers: HashMap::new(),
@@ -1137,15 +1167,13 @@ fn hm_mtlenc_draw(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
     gfx.draw_calls += 1;
     gfx.bound_mtl_vcount = vcount;
     let bound_tex = gfx.bound_mtl_tex;
-    if let Some(tex) = gfx.textures.get(&bound_tex).cloned() {
-        if let Ok(mut fb) = display_buffer().lock() {
+    if let Ok(mut fb) = display_buffer().lock() {
+        fb.record_draw();
+        if let Some(tex) = gfx.textures.get(&bound_tex) {
             let fw = fb.width as i32;
             let fh = fb.height as i32;
             fb.blit_rgba(&tex.rgba, tex.width, tex.height, 0, 0, fw, fh);
-            fb.draw_calls += 1;
         }
-    } else if let Ok(mut fb) = display_buffer().lock() {
-        fb.draw_calls += 1;
     }
     regs.set_ret_int(0);
 }
@@ -1154,16 +1182,33 @@ fn hm_mtlenc_end(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _se
     regs.set_ret_int(0);
 }
 
-fn hm_mtlcmdbuf_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    crate::state(env).graphics.draw_calls += 1;
+fn hm_mtlcmdbuf_present(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let state = crate::state(env);
+    state.graphics.draw_calls += 1;
+    if let Some(command_buffer) = state.objc.objects.get_mut(&recv) {
+        command_buffer.props.insert("scheduledPresent".to_string(), 1);
+    }
     regs.set_ret_int(0);
 }
 
-fn hm_mtlcmdbuf_commit(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_mtlcmdbuf_commit(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let presented = crate::state(env)
+        .objc
+        .objects
+        .get_mut(&recv)
+        .and_then(|command_buffer| command_buffer.props.remove("scheduledPresent"))
+        .is_some();
     if let Ok(mut fb) = display_buffer().lock() {
-        fb.frame_number += 1;
+        if presented {
+            fb.present_frame();
+        } else {
+            fb.frame_number += 1;
+        }
     }
-    let _ = env;
+    if presented {
+        SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
+        SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
+    }
     regs.set_ret_int(0);
 }
 
@@ -1254,8 +1299,10 @@ fn hm_eaglcontext_current(
 fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     crate::state(env).graphics.draw_calls += 1;
     if let Ok(mut fb) = display_buffer().lock() {
-        fb.frame_number += 1;
+        fb.present_frame();
     }
+    SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
+    SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
     regs.set_ret_int(1);
 }
 
@@ -1998,22 +2045,17 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
     let gfx = &mut crate::state(env).graphics;
     gfx.draw_calls += 1;
 
-    if !tris.is_empty() {
-        if let Ok(mut fb) = display_buffer().lock() {
+    if let Ok(mut fb) = display_buffer().lock() {
+        fb.record_draw();
+        if !tris.is_empty() {
             for (v0, v1, v2) in &tris {
                 fb.draw_textured_triangle(*v0, *v1, *v2, tex_opt.as_ref());
             }
-            fb.draw_calls += 1;
-        }
-    } else if let Some(tex) = tex_opt {
-        if let Ok(mut fb) = display_buffer().lock() {
+        } else if let Some(tex) = tex_opt {
             let fw = fb.width as i32;
             let fh = fb.height as i32;
             fb.blit_rgba(&tex.rgba, tex.width, tex.height, 0, 0, fw, fh);
-            fb.draw_calls += 1;
         }
-    } else if let Ok(mut fb) = display_buffer().lock() {
-        fb.draw_calls += 1;
     }
 }
 
@@ -2096,23 +2138,25 @@ pub fn s_glGetShaderOrProgramiv(_env: &mut Environment, regs: &mut Regs) {
     }
 }
 
-pub fn s_glGetActiveAttribOrUniform(_env: &mut Environment, regs: &mut Regs) {
-    let len_out = regs.arg_int(3);
-    let size_out = regs.arg_int(4);
-    let type_out = regs.arg_int(5);
-    let name_out = regs.arg_int(6);
-    if len_out >= 0x1000 {
-        unsafe { guest_write_u32(len_out, 0) };
+const GL_INVALID_ENUM: u32 = 0x0500;
+const GL_INVALID_VALUE: u32 = 0x0501;
+
+fn set_gl_error(env: &mut Environment, error: u32) {
+    let current = &mut crate::state(env).graphics.gl_error;
+    if *current == 0 {
+        *current = error;
     }
-    if size_out >= 0x1000 {
-        unsafe { guest_write_u32(size_out, 1) };
-    }
-    if type_out >= 0x1000 {
-        unsafe { guest_write_u32(type_out, 0x1406) }; // GL_FLOAT
-    }
-    if name_out >= 0x1000 {
-        unsafe { *(name_out as *mut u8) = 0 };
-    }
+}
+
+pub fn s_glGetError(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_u32(std::mem::take(&mut crate::state(env).graphics.gl_error));
+}
+
+pub fn s_glGetActiveAttribOrUniform(env: &mut Environment, _regs: &mut Regs) {
+    // The software bridge reports zero active entries in glGetProgramiv.
+    // Every index is therefore out of range. Clients can enumerate by
+    // checking glGetError until it returns GL_INVALID_VALUE.
+    set_gl_error(env, GL_INVALID_VALUE);
 }
 
 pub fn s_glGetRenderbufferParameteriv(_env: &mut Environment, regs: &mut Regs) {
@@ -2136,6 +2180,33 @@ pub fn s_glGetRenderbufferParameteriv(_env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_glCheckFramebufferStatus(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0x8cd5); // GL_FRAMEBUFFER_COMPLETE
+}
+
+pub fn s_glGetShaderPrecisionFormat(env: &mut Environment, regs: &mut Regs) {
+    let shader = regs.arg_u32(0);
+    if !matches!(shader, 0x8B30 | 0x8B31) { // fragment or vertex shader
+        set_gl_error(env, GL_INVALID_ENUM);
+        return;
+    }
+    let (low, high, precision) = match regs.arg_u32(1) {
+        // The software backend stores all float precisions as IEEE f32.
+        0x8DF0..=0x8DF2 => (127, 127, 23),
+        0x8DF3..=0x8DF5 => (31, 30, 0),
+        _ => {
+            set_gl_error(env, GL_INVALID_ENUM);
+            return;
+        },
+    };
+    let (range, out_precision) = (regs.x[2], regs.x[3]);
+    unsafe {
+        if range != 0 {
+            guest_write_u32(range, low);
+            guest_write_u32(range + 4, high);
+        }
+        if out_precision != 0 {
+            guest_write_u32(out_precision, precision);
+        }
+    }
 }
 
 pub fn s_glGetString(env: &mut Environment, regs: &mut Regs) {
@@ -2393,6 +2464,15 @@ fn hm_uiapp_set_status_bar_orientation(
         }
     }
     regs.set_ret_int(0);
+}
+
+fn hm_uiview_init_coder(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    if let Some(coder) = crate::state(env).objc.objects.get(&regs.x[2]) {
+        for (i, key) in crate::legacy_nib::FRAME_KEYS.into_iter().enumerate() {
+            regs.v[i][0] = coder.props.get(key).copied().unwrap_or(0);
+        }
+    }
+    hm_uiview_init_frame(env, regs, recv, sel);
 }
 
 fn hm_uiview_init_frame(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
@@ -2830,6 +2910,18 @@ fn hm_uivc_view(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: 
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("view".to_string(), default_v);
     }
+    let nib_name = {
+        let objc = &crate::state(env).objc;
+        objc.objects.get(&recv)
+            .and_then(|object| object.props.get("nibName"))
+            .and_then(|&name| objc.read_nsstring(name))
+    };
+    if let Some(name) = nib_name {
+        crate::legacy_nib::load_nib(env, &name, recv);
+        if let Some(object) = crate::state(env).objc.objects.get_mut(&recv) {
+            object.props.remove("viewLoaded");
+        }
+    }
     let has_guest_load_view = {
         let objc = &crate::state(env).objc;
         objc.objects
@@ -3011,6 +3103,14 @@ fn hm_uiimage_scale(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 /// `UIApplicationMain(argc, argv, principalClassName, delegateClassName)`
+fn hm_uiapp_delegate(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(crate::state(env).graphics.app_delegate);
+}
+
+fn hm_uiapp_set_delegate(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    crate::state(env).graphics.app_delegate = regs.x[2];
+}
+
 pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
     let _argc = regs.arg_int(0);
     let _argv = regs.arg_int(1);
@@ -3039,38 +3139,53 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
         .read_nsstring(delegate_ns)
         .unwrap_or_default();
 
-    // If delegateClassName was nil, locate the guest class implementing
-    // `application:didFinishLaunchingWithOptions:` or `applicationDidFinishLaunching:`.
+    let app = crate::state(env).graphics.shared_app;
     if delegate_cls_name.is_empty() {
-        let found = crate::state(env)
-            .objc
-            .classes
-            .values()
-            .find(|c| {
-                c.instance_methods
-                    .contains_key("application:didFinishLaunchingWithOptions:")
-                    || c.instance_methods
-                        .contains_key("applicationDidFinishLaunching:")
-                    || c.name.contains("AppDelegate")
-                    || c.name.contains("AppController")
+        crate::legacy_nib::load_main_nib(env, app);
+    }
+    let nib_delegate = crate::state(env).graphics.app_delegate;
+    if nib_delegate != 0 {
+        if let Some(object) = crate::state(env).objc.objects.get(&nib_delegate) {
+            delegate_cls_name = object.class_name.clone();
+        }
+    }
+
+    // Legacy nib-based apps may pass nil. Prefer a class with guest lifecycle
+    // methods over placeholder HLE classes that happen to have delegate names.
+    if delegate_cls_name.is_empty() {
+        let objc = &crate::state(env).objc;
+        delegate_cls_name = objc.classes.values()
+            .filter(|class| {
+                ["application:didFinishLaunchingWithOptions:", "applicationDidFinishLaunching:"]
+                    .iter()
+                    .any(|selector| matches!(
+                        class.instance_methods.get(*selector),
+                        Some(MethodImp::Guest(_))
+                    ))
             })
-            .map(|c| c.name.clone());
-        delegate_cls_name = found.unwrap_or_else(|| "NSObject".to_string());
+            .min_by(|a, b| a.name.cmp(&b.name))
+            .map(|class| class.name.clone())
+            .unwrap_or_else(|| "NSObject".to_string());
     }
 
     log_info!(
         "UIApplicationMain starting with delegate class {}",
         delegate_cls_name
     );
-    let app = crate::state(env).graphics.shared_app;
-    let delegate = crate::state(env).objc.alloc_object(&delegate_cls_name);
-    crate::state(env).graphics.app_delegate = delegate;
-    let _ = msg_send_0(env, delegate, "init");
+    let delegate = if nib_delegate != 0 {
+        nib_delegate
+    } else {
+        let delegate = crate::state(env).objc.alloc_object(&delegate_cls_name);
+        crate::state(env).graphics.app_delegate = delegate;
+        let _ = msg_send_0(env, delegate, "init");
+        delegate
+    };
 
-    // Pre-create a default UIWindow in case the app uses a Storyboard/NIB.
-    let default_win = crate::state(env).objc.alloc_object("UIWindow");
-    crate::state(env).graphics.key_window = default_win;
-    let _ = msg_send_1(env, delegate, "setWindow:", default_win);
+    if crate::state(env).graphics.key_window == 0 {
+        let default_win = crate::state(env).objc.alloc_object("UIWindow");
+        crate::state(env).graphics.key_window = default_win;
+        let _ = msg_send_1(env, delegate, "setWindow:", default_win);
+    }
 
     // If there is a guest UIViewController subclass (from Storyboard/NIB), remember it
     // as a fallback ONLY if `didFinishLaunching` does not set up its own rootViewController/views.
@@ -3167,7 +3282,6 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
 /// Interactive 60 FPS display/event loop driven until the user closes
 /// the Emulation screen (`SESSION_RUNNING == false`).
 pub fn run_interactive_loop(env: &mut Environment) {
-    SESSION_RUNNING.store(true, Ordering::SeqCst);
     let mut last_fps_tick = Instant::now();
     let mut frames_in_sec = 0u32;
 
@@ -3237,6 +3351,7 @@ pub fn run_interactive_loop(env: &mut Environment) {
 
         // 4. Composite UIWindow / UIView hierarchy + telemetry HUD into DisplayBuffer.
         composite_frame(env);
+        SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
 
         frames_in_sec += 1;
         let elapsed_sec = last_fps_tick.elapsed().as_secs_f32();
@@ -3557,8 +3672,8 @@ pub fn composite_frame(env: &mut Environment) {
     let has_clear = gfx.has_custom_clear;
     let clear_col = gfx.clear_color;
     let draw_calls = gfx.draw_calls;
-    let views: Vec<ViewNode> = gfx.views.values().cloned().collect();
-    let textures_clone = gfx.textures.clone();
+    let views = &gfx.views;
+    let textures = &gfx.textures;
     let splash_count = gfx.splash_screens.len().min(2);
     let guest_has_rendered = draw_calls > 0;
     let active_splash = if splash_count > 0 && !guest_has_rendered {
@@ -3574,7 +3689,12 @@ pub fn composite_frame(env: &mut Environment) {
     };
 
     if let Ok(mut fb) = display_buffer().lock() {
-        fb.frame_number += 1;
+        if fb.explicit_present {
+            // Metal and EAGL finalize their own counts at presentation.
+            fb.frame_number += 1;
+        } else {
+            fb.finish_frame();
+        }
         if let Some(splash) = active_splash {
             if let Ok(mut guard) = last_splash_texture().lock() {
                 *guard = Some(splash.clone());
@@ -3591,11 +3711,19 @@ pub fn composite_frame(env: &mut Environment) {
             fb.clear(0, 0, 0, 255);
         }
 
+        if gfx.key_window != 0
+            && views.iter().any(|(&id, view)| {
+                id != gfx.key_window && !view.hidden && view.w > 0.0 && view.h > 0.0
+            })
+        {
+            SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
+        }
+
         // Composite UIKit views created by the guest.
         // IMPORTANT: When OpenGL ES / Metal draw calls are active (`draw_calls > 0`),
         // never paint opaque view `bg_color` (such as UIWindow's black background) over
         // the already-rendered 3D/2D framebuffer!
-        for v in &views {
+        for v in views.values() {
             if v.hidden {
                 continue;
             }
@@ -3609,7 +3737,7 @@ pub fn composite_frame(env: &mut Environment) {
                 );
             }
             if let Some(tex_id) = v.image_tex {
-                if let Some(t) = textures_clone.get(&tex_id) {
+                if let Some(t) = textures.get(&tex_id) {
                     fb.blit_rgba(
                         &t.rgba,
                         t.width,
@@ -4636,6 +4764,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("glShaderSource", s_glNoop),
         ("glCompileShader", s_glNoop),
         ("glGetShaderiv", s_glGetShaderOrProgramiv),
+        ("glGetShaderPrecisionFormat", s_glGetShaderPrecisionFormat),
         ("glGetShaderInfoLog", s_glNoop),
         ("glDeleteShader", s_glNoop),
         ("glCreateProgram", s_glCreateShaderOrProgram),
@@ -4704,7 +4833,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("glDrawRangeElements", s_glDrawElements),
         ("glFlush", s_glNoop),
         ("glFinish", s_glNoop),
-        ("glGetError", s_glNoop),
+        ("glGetError", s_glGetError),
         ("glGetString", s_glGetString),
         ("glGetStringi", s_glGetString),
         ("glGetIntegerv", s_glGetIntegerv),
@@ -5529,6 +5658,11 @@ pub fn init(env: &mut Environment) {
         MethodImp::Host(hm_cadisplaylink_create),
     );
     objc.add_instance_method(
+        "UIScreen",
+        "displayLinkWithTarget:selector:",
+        MethodImp::Host(hm_cadisplaylink_create),
+    );
+    objc.add_instance_method(
         "CADisplayLink",
         "duration",
         MethodImp::Host(hm_cadisplaylink_duration),
@@ -5864,6 +5998,7 @@ pub fn init(env: &mut Environment) {
             "initWithFrame:",
             MethodImp::Host(hm_uiview_init_frame),
         );
+        objc.add_instance_method(vcls, "initWithCoder:", MethodImp::Host(hm_uiview_init_coder));
         objc.add_instance_method(
             vcls,
             "setFrame:",
@@ -5979,6 +6114,8 @@ pub fn init(env: &mut Environment) {
         "rootViewController",
         MethodImp::Host(hm_uiwindow_root_vc),
     );
+    objc.add_instance_method("UIApplication", "delegate", MethodImp::Host(hm_uiapp_delegate));
+    objc.add_instance_method("UIApplication", "setDelegate:", MethodImp::Host(hm_uiapp_set_delegate));
     objc.add_instance_method("UIViewController", "view", MethodImp::Host(hm_uivc_view));
     objc.add_instance_method(
         "UIViewController",

@@ -30,6 +30,7 @@
 
         <activity
             android:name=".EmulatorActivity"
+            android:process=":game"
             android:screenOrientation="fullSensor"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="false" />

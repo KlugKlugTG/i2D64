@@ -6,7 +6,6 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Context;
-import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -401,11 +400,7 @@ public final class LibraryScreen {
         playBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                Intent intent = new Intent(a, EmulatorActivity.class);
-                intent.putExtra(EmulatorActivity.EXTRA_SOURCE_PATH, e.sourcePath);
-                intent.putExtra(EmulatorActivity.EXTRA_TITLE, e.title);
-                intent.putExtra(EmulatorActivity.EXTRA_BUNDLE_ID, e.bundleId);
-                a.startActivity(intent);
+                EmulatorActivity.launch(a, e);
             }
         });
         btnBox.addView(playBtn, plp);

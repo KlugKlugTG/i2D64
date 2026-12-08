@@ -5,6 +5,7 @@ import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
@@ -14,6 +15,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -39,9 +42,18 @@ import javax.microedition.khronos.opengles.GL10;
  * with Pause, Logs, and Exit controls.
  */
 public final class EmulatorActivity extends Activity {
-    public static final String EXTRA_SOURCE_PATH = "source_path";
-    public static final String EXTRA_TITLE = "title";
-    public static final String EXTRA_BUNDLE_ID = "bundle_id";
+    static final int REQUEST_PLAY = 1003;
+    static final String EXTRA_CRASH = "crash";
+    static final String EXTRA_LOGS = "logs";
+    private static final String EXTRA_SOURCE_PATH = "source_path";
+    private static final String EXTRA_TITLE = "title";
+
+    static void launch(Activity launcher, AppEntry entry) {
+        Intent intent = new Intent(launcher, EmulatorActivity.class);
+        intent.putExtra(EXTRA_SOURCE_PATH, entry.sourcePath);
+        intent.putExtra(EXTRA_TITLE, entry.title);
+        launcher.startActivityForResult(intent, REQUEST_PLAY);
+    }
 
     private GLSurfaceView glView;
     private TextView hudStats;
@@ -51,12 +63,21 @@ public final class EmulatorActivity extends Activity {
     private int guestWidth = 390;
     private int guestHeight = 844;
     private MediaPlayer bgmPlayer;
+    private String appTitle = "Game";
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final SessionWatchdog watchdog = new SessionWatchdog();
 
     private final Runnable statsTicker = new Runnable() {
         @Override
         public void run() {
-            if (checkCrashAndReturnToMenu()) {
+            if (isFinishing() || checkCrashAndReturnToMenu()) {
+                return;
+            }
+            String timeout = watchdog.check(
+                    NativeBridge.getSessionProgress(), paused, SystemClock.elapsedRealtime());
+            if (timeout != null) {
+                String report = NativeBridge.reportWatchdogTimeout(appTitle, timeout);
+                finishGame(report.isEmpty() ? crashMessage(timeout) : report);
                 return;
             }
             pollGuestAudio();
@@ -106,9 +127,11 @@ public final class EmulatorActivity extends Activity {
             mp.setDataSource(f.getAbsolutePath());
             mp.setLooping(loop);
             mp.setVolume(vol, vol);
-            mp.prepare();
-            mp.start();
+            mp.setOnPreparedListener(player -> {
+                if (bgmPlayer == player) player.start();
+            });
             bgmPlayer = mp;
+            mp.prepareAsync();
         } catch (Throwable ignored) {}
     }
 
@@ -129,11 +152,34 @@ public final class EmulatorActivity extends Activity {
     private boolean checkCrashAndReturnToMenu() {
         String crash = NativeBridge.pollCrashReport();
         if (crash != null && !crash.isEmpty()) {
-            MainActivity.setPendingCrashReport(crash);
-            finish();
+            finishGame(crash);
             return true;
         }
         return false;
+    }
+
+    private String crashMessage(String reason) {
+        return appTitle + "\t" + reason + "\t" + reason;
+    }
+
+    private void finishGame(String crash) {
+        if (isFinishing()) return;
+        NativeBridge.stopGame();
+        Intent result = new Intent();
+        if (crash != null) {
+            result.putExtra(EXTRA_CRASH, crash.substring(0, Math.min(crash.length(), 96_000)));
+        }
+        String logs = NativeBridge.getLogs();
+        if (logs != null && !logs.isEmpty()) {
+            result.putExtra(EXTRA_LOGS, logs.substring(Math.max(0, logs.length() - 64_000)));
+        }
+        setResult(RESULT_OK, result);
+        super.finish();
+    }
+
+    @Override
+    public void finish() {
+        finishGame(null);
     }
 
     @Override
@@ -142,10 +188,13 @@ public final class EmulatorActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Ui.applyImmersiveFullscreen(getWindow());
+        SettingsScreen.loadPersisted(this);
         configureHighRefreshRateAndVsync();
 
         final String sourcePath = getIntent().getStringExtra(EXTRA_SOURCE_PATH);
         final String title = getIntent().getStringExtra(EXTRA_TITLE);
+        if (title != null && !title.isEmpty()) appTitle = title;
+        if (savedInstanceState != null) paused = savedInstanceState.getBoolean("paused");
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFF090B10);
@@ -191,7 +240,7 @@ public final class EmulatorActivity extends Activity {
         hud.setPadding(hp, vp, hp, vp);
 
         hudStats = new TextView(this);
-        hudStats.setText("60.0 FPS");
+        hudStats.setText("0.0 FPS  ·  0 draws/frame");
         hudStats.setTextColor(Ui.TEXT_SECONDARY);
         hudStats.setTextSize(11f);
         hudStats.setTypeface(Typeface.MONOSPACE);
@@ -205,12 +254,12 @@ public final class EmulatorActivity extends Activity {
                 pauseBtn.setText(paused ? "Resume" : "Pause");
             }
         });
+        pauseBtn.setText(paused ? "Resume" : "Pause");
         hud.addView(pauseBtn);
 
         TextView exitBtn = hudButton("Menu", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                NativeBridge.stopGame();
                 finish();
             }
         });
@@ -240,13 +289,24 @@ public final class EmulatorActivity extends Activity {
 
         setContentView(root);
 
+        if (savedInstanceState != null && !NativeBridge.getSessionProgress().isEmpty()) {
+            return;
+        }
         if (sourcePath != null && !sourcePath.isEmpty()) {
             File extractDir = new File(getFilesDir(), "extracted");
             if (!extractDir.exists()) {
                 //noinspection ResultOfMethodCallIgnored
                 extractDir.mkdirs();
             }
-            NativeBridge.startGame(sourcePath, extractDir.getAbsolutePath());
+            String status = NativeBridge.startGame(sourcePath, extractDir.getAbsolutePath());
+            if ("OK".equals(status)) {
+                NativeBridge.setPaused(paused);
+            } else {
+                String reason = status.isEmpty() ? "Android could not start the native runtime" : status;
+                finishGame(crashMessage(reason));
+            }
+        } else {
+            finishGame(crashMessage("No game path was supplied"));
         }
     }
 
@@ -374,8 +434,7 @@ public final class EmulatorActivity extends Activity {
                     setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
                 }
             } catch (Throwable ignored) {}
-            String fps = cols[5];
-            hudStats.setText(String.format(Locale.US, "%s FPS", fps));
+            hudStats.setText(String.format(Locale.US, "%s FPS  ·  %s draws/frame", cols[5], cols[6]));
         }
     }
 
@@ -447,15 +506,26 @@ public final class EmulatorActivity extends Activity {
     @Override
     protected void onPause() {
         handler.removeCallbacks(statsTicker);
+        watchdog.reset();
         if (glView != null) glView.onPause();
         super.onPause();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("paused", paused);
+        super.onSaveInstanceState(state);
     }
 
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(statsTicker);
         stopAudioPlayer();
-        NativeBridge.stopGame();
         super.onDestroy();
+        if (isFinishing()) {
+            // This activity runs in :game. Finish delivers the result to the library
+            // before this process is stopped, even if native guest code is still looping.
+            Process.killProcess(Process.myPid());
+        }
     }
 }
