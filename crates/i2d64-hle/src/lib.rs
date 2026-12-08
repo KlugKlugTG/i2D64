@@ -464,4 +464,80 @@ mod tests {
         objc::s_objc_msgSend(&mut env, &mut regs);
         assert_ne!(regs.x[0], 0);
     }
+
+    #[test]
+    fn strtoul_endptr_pac_scudo_fast_enum_and_gles_work() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        register_all(&mut env);
+
+        // 1. Verify strtoul("17.0", &endptr, 10) parses 17 and writes endptr = str + 2 without panicking
+        let ver_str = guest_strdup("17.0");
+        let endptr_cell = i2d64_core::memory::guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = ver_str;
+        regs.x[1] = endptr_cell;
+        regs.x[2] = 10;
+        libc::s_strtoul(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 17);
+        assert_eq!(unsafe { guest_read_u64(endptr_cell) }, ver_str + 2);
+
+        // 2. Verify strip_pac_preserve_scudo preserves Android Scudo 0xb4 tag and strips PAC 0x80 tag
+        assert_eq!(
+            objc::strip_pac_preserve_scudo(0xb400_0076_852a_81c0),
+            0xb400_0076_852a_81c0
+        );
+        assert_eq!(
+            objc::strip_pac_preserve_scudo(0x8015_0001_0003_a1b4),
+            0x0000_0001_0003_a1b4
+        );
+
+        // 3. Verify NSFastEnumeration (`for (id x in set)`) iterates NSSet elements
+        let set_obj = state(&mut env).objc.alloc_object("NSSet");
+        let item1 = state(&mut env).objc.alloc_nsstring("touch1");
+        let item2 = state(&mut env).objc.alloc_nsstring("touch2");
+        if let Some(o) = state(&mut env).objc.objects.get_mut(&set_obj) {
+            o.array_val.push(item1);
+            o.array_val.push(item2);
+        }
+        let enum_state = i2d64_core::memory::guest_malloc(64).to_bits();
+        let stack_buf = i2d64_core::memory::guest_malloc(128).to_bits();
+        unsafe { guest_zero(enum_state, 64) };
+        let sel_enum = state(&mut env)
+            .objc
+            .intern_sel("countByEnumeratingWithState:objects:count:");
+        let mut regs = Regs::new();
+        regs.x[0] = set_obj;
+        regs.x[1] = sel_enum;
+        regs.x[2] = enum_state;
+        regs.x[3] = stack_buf;
+        regs.x[4] = 16;
+        objc::s_objc_msgSend(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 2);
+        let items_ptr = unsafe { guest_read_u64(enum_state + 8) };
+        assert_eq!(unsafe { guest_read_u64(items_ptr) }, item1);
+        assert_eq!(unsafe { guest_read_u64(items_ptr + 8) }, item2);
+
+        // 4. Verify glGetRenderbufferParameteriv and glGetShaderOrProgramiv
+        let out_param = i2d64_core::memory::guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = 0x8d41; // GL_RENDERBUFFER
+        regs.x[1] = 0x8d42; // GL_RENDERBUFFER_WIDTH
+        regs.x[2] = out_param;
+        metal_vk::s_glGetRenderbufferParameteriv(&mut env, &mut regs);
+        assert!(unsafe { guest_read_u32(out_param) } >= 64);
+
+        let mut regs = Regs::new();
+        regs.x[0] = 1;
+        regs.x[1] = 0x8b84; // GL_INFO_LOG_LENGTH -> 0
+        regs.x[2] = out_param;
+        metal_vk::s_glGetShaderOrProgramiv(&mut env, &mut regs);
+        assert_eq!(unsafe { guest_read_u32(out_param) }, 0);
+
+        let mut regs = Regs::new();
+        regs.x[0] = 1;
+        regs.x[1] = 0x8b81; // GL_COMPILE_STATUS -> 1
+        regs.x[2] = out_param;
+        metal_vk::s_glGetShaderOrProgramiv(&mut env, &mut regs);
+        assert_eq!(unsafe { guest_read_u32(out_param) }, 1);
+    }
 }

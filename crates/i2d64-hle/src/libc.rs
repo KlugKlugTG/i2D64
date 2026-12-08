@@ -1225,6 +1225,9 @@ fn parse_long(text: &str, base: u32, bits: u32) -> (i128, usize, bool) {
     } else if radix == 16 && i + 1 < bytes.len() && bytes[i] == b'0' && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
         i += 2;
     }
+    if !(2..=36).contains(&radix) {
+        radix = 10;
+    }
     let digit_start = i;
     let mut value: i128 = 0;
     let mut overflow = false;
@@ -1269,11 +1272,12 @@ fn parse_long(text: &str, base: u32, bits: u32) -> (i128, usize, bool) {
 }
 
 fn strtol_impl(env: &Environment, regs: &mut Regs, bits: u32, signed: bool) {
+    // long strtol(const char *str [x0], char **endptr [x1], int base [x2])
     let text = read_cstr_arg(regs, 0).unwrap_or_default();
-    let base = regs.arg_i32(1) as u32;
+    let endptr = regs.arg_int(1);
+    let base = regs.arg_i32(2) as u32;
     let (value, consumed, ovf) = parse_long(&text, base, bits);
-    let endptr = regs.arg_int(2);
-    if endptr != 0 {
+    if endptr >= 0x1000 {
         // SAFETY: endptr is a char** cell per strtol contract.
         unsafe { crate::guest_write_u64(endptr, regs.arg_int(0) + consumed as u64) };
     }
@@ -1284,18 +1288,19 @@ fn strtol_impl(env: &Environment, regs: &mut Regs, bits: u32, signed: bool) {
     regs.set_ret_int(value as u64);
 }
 
-fn s_strtol(env: &mut Environment, regs: &mut Regs) {
+pub fn s_strtol(env: &mut Environment, regs: &mut Regs) {
     strtol_impl(env, regs, 64, true);
 }
-fn s_strtoll(env: &mut Environment, regs: &mut Regs) {
+pub fn s_strtoll(env: &mut Environment, regs: &mut Regs) {
     strtol_impl(env, regs, 64, true);
 }
-fn s_strtoul(env: &mut Environment, regs: &mut Regs) {
+pub fn s_strtoul(env: &mut Environment, regs: &mut Regs) {
+    // unsigned long strtoul(const char *str [x0], char **endptr [x1], int base [x2])
     let text = read_cstr_arg(regs, 0).unwrap_or_default();
-    let base = regs.arg_i32(1) as u32;
+    let endptr = regs.arg_int(1);
+    let base = regs.arg_i32(2) as u32;
     let (value, consumed, ovf) = parse_long(&text, base, 64);
-    let endptr = regs.arg_int(2);
-    if endptr != 0 {
+    if endptr >= 0x1000 {
         // SAFETY: endptr cell per contract.
         unsafe { crate::guest_write_u64(endptr, regs.arg_int(0) + consumed as u64) };
     }
@@ -1304,7 +1309,7 @@ fn s_strtoul(env: &mut Environment, regs: &mut Regs) {
     }
     regs.set_ret_int(value as u64);
 }
-fn s_strtoull(env: &mut Environment, regs: &mut Regs) {
+pub fn s_strtoull(env: &mut Environment, regs: &mut Regs) {
     s_strtoul(env, regs);
 }
 fn s_atoi(_env: &mut Environment, regs: &mut Regs) {
@@ -1325,11 +1330,12 @@ fn s_atof(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_f64(parse_double_prefix(&text).0);
 }
 
-fn s_strtod(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_strtod(_env: &mut Environment, regs: &mut Regs) {
+    // double strtod(const char *str [x0], char **endptr [x1])
     let text = read_cstr_arg(regs, 0).unwrap_or_default();
     let (value, consumed) = parse_double_prefix(&text);
-    let endptr = regs.arg_int(2);
-    if endptr != 0 {
+    let endptr = regs.arg_int(1);
+    if endptr >= 0x1000 {
         // SAFETY: endptr cell per contract.
         unsafe { crate::guest_write_u64(endptr, regs.arg_int(0) + consumed as u64) };
     }

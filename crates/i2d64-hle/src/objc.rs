@@ -107,6 +107,19 @@ pub struct ObjCState {
     pub host_imp_stubs: HashMap<String, (String, String, bool)>,
     /// Active `(receiver, imp_addr)` guest calls on the current stack to break infinite swizzle cycles.
     pub active_guest_dispatches: Vec<(GuestUSize, GuestUSize)>,
+    /// Cached singleton instances per class name for `+shared*` / `+default*` / `+current*` / `+main*`.
+    pub singletons: HashMap<String, GuestUSize>,
+}
+
+/// Strip Mach-O PAC / chained-fixup upper 16-bit tags while preserving
+/// Android Scudo's `0xb4` top-byte tag on host heap pointers.
+#[inline]
+pub fn strip_pac_preserve_scudo(ptr: GuestUSize) -> GuestUSize {
+    if (ptr >> 56) == 0xb4 {
+        ptr
+    } else {
+        ptr & 0x0000_7fff_ffff_ffff
+    }
 }
 
 impl ObjCState {
@@ -127,7 +140,19 @@ impl ObjCState {
             methods: HashMap::new(),
             host_imp_stubs: HashMap::new(),
             active_guest_dispatches: Vec::new(),
+            singletons: HashMap::new(),
         }
+    }
+
+    pub fn get_or_alloc_singleton(&mut self, class_name: &str) -> GuestUSize {
+        if let Some(&existing) = self.singletons.get(class_name) {
+            if existing != 0 {
+                return existing;
+            }
+        }
+        let obj = self.alloc_object(class_name);
+        self.singletons.insert(class_name.to_string(), obj);
+        obj
     }
 
     /// Intern a selector name and return its guest `SEL` pointer.
@@ -771,19 +796,21 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
             guest_read_u64(cls_ptr + 32),
         )
     };
-    let meta_ptr = raw_meta_ptr & 0x0000_7fff_ffff_fff8;
-    let super_ptr = raw_super_ptr & 0x0000_7fff_ffff_fff8;
-    let ro_ptr = bits & 0x0000_7fff_ffff_fff8;
+    let meta_ptr = strip_pac_preserve_scudo(raw_meta_ptr) & !7;
+    let super_ptr = strip_pac_preserve_scudo(raw_super_ptr) & !7;
+    let ro_ptr = strip_pac_preserve_scudo(bits) & !7;
     if ro_ptr < 0x10000 || !env.memory.is_mapped(ro_ptr, 40) {
         return;
     }
-    let (instance_size, name_ptr, method_list_ptr) = unsafe {
+    let (instance_size, raw_name_ptr, raw_method_list_ptr) = unsafe {
         (
             guest_read_u32(ro_ptr + 8) as usize,
             guest_read_u64(ro_ptr + 24),
             guest_read_u64(ro_ptr + 32),
         )
     };
+    let name_ptr = strip_pac_preserve_scudo(raw_name_ptr);
+    let method_list_ptr = strip_pac_preserve_scudo(raw_method_list_ptr);
     let Some(class_name) = crate::guest_string_checked(env, name_ptr) else {
         return;
     };
@@ -794,6 +821,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
     // Recursively register superclass first if it is an unregistered guest class.
     if super_ptr >= 0x10000
         && !crate::state(env).objc.ptr_to_class.contains_key(&super_ptr)
+        && !crate::state(env).objc.ptr_to_class.contains_key(&raw_super_ptr)
         && env.host_stub_index(super_ptr).is_none()
     {
         register_guest_objc_class(env, super_ptr, slide);
@@ -804,6 +832,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
             .objc
             .ptr_to_class
             .get(&super_ptr)
+            .or_else(|| crate::state(env).objc.ptr_to_class.get(&raw_super_ptr))
             .map(|(n, _)| n.clone())
             .or_else(|| Some("NSObject".to_string()))
     } else {
@@ -879,9 +908,9 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
     // Also parse class methods from metaclass's class_ro_t if present.
     if meta_ptr >= 0x10000 && env.memory.is_mapped(meta_ptr, 40) {
         let meta_bits = unsafe { guest_read_u64(meta_ptr + 32) };
-        let meta_ro = meta_bits & 0x0000_7fff_ffff_fff8;
+        let meta_ro = strip_pac_preserve_scudo(meta_bits) & !7;
         if meta_ro >= 0x10000 && env.memory.is_mapped(meta_ro, 40) {
-            let meta_methods = unsafe { guest_read_u64(meta_ro + 32) };
+            let meta_methods = strip_pac_preserve_scudo(unsafe { guest_read_u64(meta_ro + 32) });
             parse_guest_method_list(env, &class_name, meta_methods, true);
         }
     }
@@ -940,8 +969,9 @@ fn parse_guest_method_list(
         } else {
             let raw_name = unsafe { guest_read_u64(entry) };
             let raw_imp = unsafe { guest_read_u64(entry + 16) };
-            let name_ptr = raw_name & 0x0000_7fff_ffff_fff8;
-            let imp_ptr = raw_imp & 0x0000_7fff_ffff_fff8;
+            // `name` is a 1-byte-aligned C string / SEL pointer; `imp` is a 4-byte-aligned ARM64 code address.
+            let name_ptr = strip_pac_preserve_scudo(raw_name);
+            let imp_ptr = strip_pac_preserve_scudo(raw_imp) & !3;
             let s = {
                 let objc = &crate::state(env).objc;
                 objc.addr_to_sel
@@ -1730,19 +1760,25 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let receiver = unsafe { guest_read_u64(super_struct) };
-    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) & 0x0000_7fff_ffff_fff8 };
+    let raw_cls_ptr = unsafe { guest_read_u64(super_struct + 8) };
+    let cls_ptr = strip_pac_preserve_scudo(raw_cls_ptr) & !7;
     regs.x[0] = receiver;
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
-    if cls_ptr >= 0x10000 && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr) {
+    if cls_ptr >= 0x10000
+        && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr)
+        && !crate::state(env).objc.ptr_to_class.contains_key(&raw_cls_ptr)
+    {
         register_guest_objc_class(env, cls_ptr, 0);
     }
+    let recv_is_class = crate::state(env).objc.ptr_to_class.contains_key(&receiver);
     let (super_name, is_meta) = crate::state(env)
         .objc
         .ptr_to_class
         .get(&cls_ptr)
+        .or_else(|| crate::state(env).objc.ptr_to_class.get(&raw_cls_ptr))
         .cloned()
-        .unwrap_or_else(|| ("NSObject".to_string(), false));
-    dispatch_method(env, regs, receiver, &super_name, &sel_name, is_meta);
+        .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class));
+    dispatch_method(env, regs, receiver, &super_name, &sel_name, is_meta || recv_is_class);
 }
 
 /// `objc_msgSendSuper2(objc_super *super, SEL _cmd, ...)` — `super->super_class`
@@ -1762,18 +1798,24 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
         return;
     }
     let receiver = unsafe { guest_read_u64(super_struct) };
-    let cls_ptr = unsafe { guest_read_u64(super_struct + 8) & 0x0000_7fff_ffff_fff8 };
+    let raw_cls_ptr = unsafe { guest_read_u64(super_struct + 8) };
+    let cls_ptr = strip_pac_preserve_scudo(raw_cls_ptr) & !7;
     regs.x[0] = receiver;
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
-    if cls_ptr >= 0x10000 && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr) {
+    if cls_ptr >= 0x10000
+        && !crate::state(env).objc.ptr_to_class.contains_key(&cls_ptr)
+        && !crate::state(env).objc.ptr_to_class.contains_key(&raw_cls_ptr)
+    {
         register_guest_objc_class(env, cls_ptr, 0);
     }
+    let recv_is_class = crate::state(env).objc.ptr_to_class.contains_key(&receiver);
     let (cur_name, is_meta) = crate::state(env)
         .objc
         .ptr_to_class
         .get(&cls_ptr)
+        .or_else(|| crate::state(env).objc.ptr_to_class.get(&raw_cls_ptr))
         .cloned()
-        .unwrap_or_else(|| ("NSObject".to_string(), false));
+        .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class));
     let mut parent_name = crate::state(env)
         .objc
         .classes
@@ -1783,18 +1825,19 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
     if parent_name == cur_name && cur_name != "NSObject" {
         parent_name = "NSObject".to_string();
     }
-    dispatch_method(env, regs, receiver, &parent_name, &sel_name, is_meta);
+    dispatch_method(env, regs, receiver, &parent_name, &sel_name, is_meta || recv_is_class);
 }
 
 fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (String, bool) {
     let objc = &mut crate::state(env).objc;
-    if let Some((name, is_meta)) = objc.ptr_to_class.get(&receiver) {
+    let clean_recv = strip_pac_preserve_scudo(receiver);
+    if let Some((name, is_meta)) = objc.ptr_to_class.get(&receiver).or_else(|| objc.ptr_to_class.get(&clean_recv)) {
         return (name.clone(), !*is_meta || true);
     }
-    if let Some(obj) = objc.objects.get(&receiver) {
+    if let Some(obj) = objc.objects.get(&receiver).or_else(|| objc.objects.get(&clean_recv)) {
         return (obj.class_name.clone(), false);
     }
-    if objc.cf_constant_strings.contains_key(&receiver) {
+    if objc.cf_constant_strings.contains_key(&receiver) || objc.cf_constant_strings.contains_key(&clean_recv) {
         return ("NSString".to_string(), false);
     }
     // Inspect isa pointer at offset 0 of the guest object.
@@ -1805,8 +1848,9 @@ fn resolve_receiver_class(env: &mut Environment, receiver: GuestUSize) -> (Strin
         && (top_byte == 0 || top_byte == 0xb4)
         && (untagged & 0x7) == 0
     {
-        let isa = unsafe { guest_read_u64(receiver) & 0x0000_7fff_ffff_fff8 };
-        if let Some((name, is_meta)) = objc.ptr_to_class.get(&isa) {
+        let raw_isa = unsafe { guest_read_u64(receiver) };
+        let isa = strip_pac_preserve_scudo(raw_isa) & !7;
+        if let Some((name, is_meta)) = objc.ptr_to_class.get(&isa).or_else(|| objc.ptr_to_class.get(&raw_isa)) {
             return (name.clone(), *is_meta);
         }
     }
@@ -1919,7 +1963,7 @@ fn dispatch_method(
                 return;
             }
             if is_class_method && (sel_name.starts_with("shared") || sel_name.starts_with("default") || sel_name.starts_with("current") || sel_name.starts_with("main")) {
-                let singleton = crate::state(env).objc.alloc_object(class_name);
+                let singleton = crate::state(env).objc.get_or_alloc_singleton(class_name);
                 regs.x[0] = singleton;
                 return;
             }
