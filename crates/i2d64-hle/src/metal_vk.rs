@@ -102,6 +102,18 @@ impl DisplayBuffer {
         self.finish_frame();
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn publish_gles(&mut self, width: u32, height: u32, pixels: &mut Vec<u8>, draws: u64) {
+        self.width = width;
+        self.height = height;
+        std::mem::swap(&mut self.rgba, pixels);
+        self.pending_draw_calls = draws;
+        self.present_frame();
+        if self.backend_name != "OpenGL ES (Android)" {
+            self.backend_name = "OpenGL ES (Android)".to_owned();
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.clamp(64, 2048);
         let h = height.clamp(64, 2048);
@@ -483,6 +495,8 @@ pub struct GraphicsState {
     pub gl_attrib_names: HashMap<(u32, String), u32>,
     pub gl_next_uniform_loc: i32,
     pub current_eagl_ctx: GuestUSize,
+    #[cfg(target_os = "android")]
+    pub(super) android_gles: HashMap<GuestUSize, crate::android_gles::Context>,
     pub active_touches: HashMap<u32, GuestUSize>,
     pub audio_render_callbacks: Vec<(GuestUSize, GuestUSize)>,
     pub audio_io_buf: GuestUSize,
@@ -544,6 +558,8 @@ impl GraphicsState {
             gl_attrib_names: HashMap::new(),
             gl_next_uniform_loc: 1,
             current_eagl_ctx: 0,
+            #[cfg(target_os = "android")]
+            android_gles: HashMap::new(),
             active_touches: HashMap::new(),
             audio_render_callbacks: Vec::new(),
             audio_io_buf: 0,
@@ -1262,30 +1278,65 @@ fn hm_cametaldrawable_texture(
 // ---------------------------------------------------------------------------
 
 fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
-    crate::state(env).graphics.current_eagl_ctx = recv;
+    let graphics = &mut crate::state(env).graphics;
+    #[cfg(target_os = "android")]
+    {
+        if regs.x[2] == 3 && (_sel == "initWithAPI:" || regs.x[3] == 0) {
+            if let Some(context) = crate::android_gles::Context::new() {
+                graphics.android_gles.insert(recv, context);
+                log_info!("Android GLES: created an EAGL ES 3 context");
+                regs.set_ret_int(recv);
+                return;
+            }
+            crate::android_gles::Context::log_egl_failure("context creation");
+        }
+        if graphics.android_gles.contains_key(&graphics.current_eagl_ctx) {
+            regs.set_ret_int(recv);
+            return;
+        }
+    }
+    graphics.current_eagl_ctx = recv;
     regs.set_ret_int(recv);
 }
 
-fn hm_eaglcontext_set_current(
-    env: &mut Environment,
-    regs: &mut Regs,
-    _recv: GuestUSize,
-    _sel: &str,
-) {
+fn hm_eaglcontext_set_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     let ctx = regs.x[2];
+    let graphics = &mut crate::state(env).graphics;
+    #[cfg(target_os = "android")]
+    {
+        if let Some(native) = graphics.android_gles.get(&ctx) {
+            let activated = native.make_current();
+            if activated {
+                graphics.current_eagl_ctx = ctx;
+            } else {
+                crate::android_gles::Context::log_egl_failure("setCurrentContext");
+            }
+            regs.set_ret_int(u64::from(activated));
+            return;
+        }
+        if let Some(previous) = graphics.android_gles.get(&graphics.current_eagl_ctx) {
+            if !previous.clear_current() {
+                crate::android_gles::Context::log_egl_failure("clearing current context");
+                regs.set_ret_int(0);
+                return;
+            }
+            graphics.current_eagl_ctx = 0;
+        }
+    }
     if ctx != 0 {
-        crate::state(env).graphics.current_eagl_ctx = ctx;
+        graphics.current_eagl_ctx = ctx;
     }
     regs.set_ret_int(1);
 }
 
-fn hm_eaglcontext_current(
-    env: &mut Environment,
-    regs: &mut Regs,
-    _recv: GuestUSize,
-    _sel: &str,
-) {
-    let cur = crate::state(env).graphics.current_eagl_ctx;
+fn hm_eaglcontext_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let graphics = &crate::state(env).graphics;
+    let cur = graphics.current_eagl_ctx;
+    #[cfg(target_os = "android")]
+    if !graphics.android_gles.is_empty() {
+        regs.set_ret_int(cur);
+        return;
+    }
     let ctx = if cur != 0 {
         cur
     } else {
@@ -1296,10 +1347,47 @@ fn hm_eaglcontext_current(
     regs.set_ret_int(ctx);
 }
 
+fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let device_scale = _env.settings.device_model().scale;
+        let state = crate::state(_env);
+        let scale = state.objc.objects.get(&regs.x[3])
+            .and_then(|layer| layer.props.get("contentScaleFactor"))
+            .map(|&bits| f64::from_bits(bits))
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(device_scale);
+        let graphics = &mut state.graphics;
+        if let Some(context) = graphics.android_gles.get_mut(&_recv) {
+            let stored = graphics.current_eagl_ctx == _recv
+                && context.allocate_drawable(regs.x[2] as u32, scale);
+            regs.set_ret_int(u64::from(stored));
+            return;
+        }
+    }
+    regs.set_ret_int(1);
+}
+
 fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    crate::state(env).graphics.draw_calls += 1;
-    if let Ok(mut fb) = display_buffer().lock() {
-        fb.present_frame();
+    let graphics = &mut crate::state(env).graphics;
+    #[cfg(target_os = "android")]
+    let native_frame = if let Some(context) = graphics.android_gles.get_mut(&_recv) {
+        if graphics.current_eagl_ctx != _recv || !context.publish(regs.x[2] as u32) {
+            regs.set_ret_int(0);
+            return;
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "android"))]
+    let native_frame = false;
+
+    graphics.draw_calls += 1;
+    if !native_frame {
+        if let Ok(mut fb) = display_buffer().lock() {
+            fb.present_frame();
+        }
     }
     SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
     SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
@@ -3869,46 +3957,50 @@ pub fn s_CGBitmapContextCreateImage(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_CGContextDrawImage(env: &mut Environment, regs: &mut Regs) {
-    // CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image)
-    // x0 = c, d0..d3 = rect (x, y, w, h), x1 = image
-    let ctx = regs.arg_int(0);
-    let image = regs.arg_int(1);
-    let (data_ptr, cw, ch, bpr) = crate::state(env)
-        .objc
-        .objects
-        .get(&ctx)
-        .map(|o| {
-            (
-                o.props.get("data").copied().unwrap_or(0),
-                o.props.get("width").copied().unwrap_or(0) as u32,
-                o.props.get("height").copied().unwrap_or(0) as u32,
-                o.props.get("bpr").copied().unwrap_or(0) as u32,
-            )
-        })
-        .unwrap_or((0, 0, 0, 0));
-    let Some(tex) = crate::state(env).graphics.textures.get(&image).cloned() else {
+    // x0 = CGContextRef, d0..d3 = CGRect, x1 = CGImageRef.
+    let state = crate::state(env);
+    let Some(context) = state.objc.objects.get(&regs.arg_int(0)) else {
         return;
     };
-    if data_ptr >= 0x10000 && cw > 0 && ch > 0 && tex.width > 0 && tex.height > 0 {
-        let stride = bpr.max(cw * 4) as usize;
-        let total = stride * (ch as usize);
-        if env.memory.is_mapped(data_ptr, total as GuestUSize) {
-            let mut out = vec![0u8; total];
-            for y in 0..ch {
-                let sy = ((y as u64 * tex.height as u64) / ch as u64).min((tex.height - 1) as u64)
-                    as u32;
-                for x in 0..cw {
-                    let sx = ((x as u64 * tex.width as u64) / cw as u64)
-                        .min((tex.width - 1) as u64) as u32;
-                    let s = ((sy * tex.width + sx) * 4) as usize;
-                    let d = (y as usize) * stride + (x as usize) * 4;
-                    if s + 4 <= tex.rgba.len() && d + 4 <= out.len() {
-                        out[d..d + 4].copy_from_slice(&tex.rgba[s..s + 4]);
-                    }
-                }
+    let Some(texture) = state.graphics.textures.get(&regs.arg_int(1)) else {
+        return;
+    };
+    let data = *context.props.get("data").unwrap_or(&0);
+    let width = context.props.get("width").copied().unwrap_or(0) as usize;
+    let height = context.props.get("height").copied().unwrap_or(0) as usize;
+    let stride = context.props.get("bpr").copied().unwrap_or(0) as usize;
+    let source_width = texture.width as usize;
+    let source_height = texture.height as usize;
+    let row_bytes = width * 4;
+    let Some(size) = stride.checked_mul(height) else {
+        return;
+    };
+    if data < 0x10000 || row_bytes > stride || size > isize::MAX as usize
+        || data.checked_add(size as u64).is_none() || source_width == 0 || source_height == 0
+    {
+        return;
+    }
+
+    // A supplied CGBitmapContext buffer is valid for stride * height bytes.
+    // The guest may allocate it on the native heap, outside the Mach-O maps.
+    let mut scaled_row = Vec::new();
+    for y in 0..height {
+        let source_offset = y * source_height / height * source_width * 4;
+        let Some(source) = texture.rgba.get(source_offset..source_offset + source_width * 4) else {
+            return;
+        };
+        let target = data + (y * stride) as u64;
+        let row = if width == source_width {
+            source
+        } else {
+            scaled_row.resize(row_bytes, 0);
+            for (x, pixel) in scaled_row.chunks_exact_mut(4).enumerate() {
+                let sample = x * source_width / width * 4;
+                pixel.copy_from_slice(&source[sample..sample + 4]);
             }
-            unsafe { crate::guest_write(data_ptr, &out) };
-        }
+            &scaled_row
+        };
+        unsafe { crate::guest_write(target, row) };
     }
 }
 
@@ -5645,7 +5737,7 @@ pub fn init(env: &mut Environment) {
     objc.add_instance_method(
         "EAGLContext",
         "renderbufferStorage:fromDrawable:",
-        MethodImp::Host(hm_eaglcontext_set_current),
+        MethodImp::Host(hm_eaglcontext_storage),
     );
     objc.add_instance_method(
         "EAGLContext",
