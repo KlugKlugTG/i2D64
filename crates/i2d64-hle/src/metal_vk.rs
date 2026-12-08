@@ -2263,14 +2263,15 @@ pub fn run_interactive_loop(env: &mut Environment) {
                 .and_then(|o| o.props.get("rootViewController").copied())
                 .unwrap_or(0);
             if root_vc != 0 {
-                let has_update = crate::state(env)
-                    .objc
-                    .objects
-                    .get(&root_vc)
-                    .and_then(|o| crate::state(env).objc.classes.get(&o.class_name))
-                    .and_then(|c| c.instance_methods.get("update"))
-                    .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
-                    .unwrap_or(false);
+                let has_update = {
+                    let objc = &crate::state(env).objc;
+                    objc.objects
+                        .get(&root_vc)
+                        .and_then(|o| objc.classes.get(&o.class_name))
+                        .and_then(|c| c.instance_methods.get("update"))
+                        .map(|imp| matches!(imp, crate::objc::MethodImp::Guest(_)))
+                        .unwrap_or(false)
+                };
                 if has_update {
                     let _ = msg_send_0(env, root_vc, "update");
                 }

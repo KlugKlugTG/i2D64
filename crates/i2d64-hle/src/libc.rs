@@ -8440,7 +8440,7 @@ fn s_host_page_size(_env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t host_info_out, mach_msg_type_number_t *host_info_outCnt)`
-fn s_host_info(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_host_info(_env: &mut Environment, regs: &mut Regs) {
     let flavor = regs.arg_u32(1);
     let out_info = regs.arg_int(2);
     let io_cnt = regs.arg_int(3);

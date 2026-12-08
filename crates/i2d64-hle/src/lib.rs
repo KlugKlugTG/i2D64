@@ -423,8 +423,8 @@ mod tests {
         }
 
         // Verify _host_info fills host_basic_info and returns KERN_SUCCESS (0)
-        let info_buf = guest_malloc(64).to_bits();
-        let cnt_buf = guest_malloc(8).to_bits();
+        let info_buf = i2d64_core::memory::guest_malloc(64).to_bits();
+        let cnt_buf = i2d64_core::memory::guest_malloc(8).to_bits();
         unsafe { guest_write_u32(cnt_buf, 12) };
         let mut regs = Regs::new();
         regs.x[0] = 0x103;
@@ -436,8 +436,8 @@ mod tests {
         assert_eq!(unsafe { guest_read_u32(info_buf) }, 4); // max_cpus = 4
 
         // Verify _AudioUnitGetProperty writes 44100.0 Hz sample rate for property 8
-        let asbd = guest_malloc(40).to_bits();
-        let size_ptr = guest_malloc(4).to_bits();
+        let asbd = i2d64_core::memory::guest_malloc(40).to_bits();
+        let size_ptr = i2d64_core::memory::guest_malloc(4).to_bits();
         unsafe { guest_write_u32(size_ptr, 40) };
         let mut regs = Regs::new();
         regs.x[0] = 0x6000_2000;
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(regs.x[0], 1);
 
         // Verify +[NSBundle bundleWithIdentifier:] returns mainBundle
-        let cls_bundle = state(&mut env).objc.class_by_name("NSBundle").unwrap();
+        let cls_bundle = state(&mut env).objc.ensure_class("NSBundle", Some("NSObject"));
         let sel_bwi = state(&mut env).objc.intern_sel("bundleWithIdentifier:");
         let ident = state(&mut env).objc.alloc_nsstring("com.unity3d.framework");
         let mut regs = Regs::new();

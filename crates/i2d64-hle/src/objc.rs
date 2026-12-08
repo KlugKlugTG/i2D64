@@ -942,13 +942,14 @@ fn parse_guest_method_list(
             let raw_imp = unsafe { guest_read_u64(entry + 16) };
             let name_ptr = raw_name & 0x0000_7fff_ffff_fff8;
             let imp_ptr = raw_imp & 0x0000_7fff_ffff_fff8;
-            let s = crate::state(env)
-                .objc
-                .addr_to_sel
-                .get(&raw_name)
-                .or_else(|| crate::state(env).objc.addr_to_sel.get(&name_ptr))
-                .cloned()
-                .or_else(|| crate::guest_string_checked(env, name_ptr));
+            let s = {
+                let objc = &crate::state(env).objc;
+                objc.addr_to_sel
+                    .get(&raw_name)
+                    .or_else(|| objc.addr_to_sel.get(&name_ptr))
+                    .cloned()
+            }
+            .or_else(|| crate::guest_string_checked(env, name_ptr));
             (s, imp_ptr)
         };
         if let Some(sel) = sel_str {
