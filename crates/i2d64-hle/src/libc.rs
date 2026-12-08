@@ -634,9 +634,25 @@ fn read_tm(src: GuestUSize) -> TmParts {
     }
 }
 
+/// Virtual time offset (in nanoseconds) accumulated when guest code calls
+/// `sleep`, `usleep`, `nanosleep`, or `sched_yield` so guest time-wait loops
+/// (`while (now < deadline) { usleep(...); }`) advance immediately without
+/// stalling the main emulation thread.
+static VIRTUAL_TIME_OFFSET_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn advance_virtual_time_ns(delta_ns: u64) {
+    VIRTUAL_TIME_OFFSET_NS.fetch_add(delta_ns, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn virtual_time_offset_ns() -> u64 {
+    VIRTUAL_TIME_OFFSET_NS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Current time as (unix secs, nanos).
 fn now_unix() -> (i64, i64) {
-    let now = SystemTime::now();
+    let voff = virtual_time_offset_ns();
+    let now = SystemTime::now() + Duration::from_nanos(voff);
     match now.duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
         Err(e) => {
@@ -1850,11 +1866,11 @@ fn s_clock_gettime(_env: &mut Environment, regs: &mut Regs) {
     let clk = regs.arg_i32(0);
     let out = regs.arg_int(1);
     // SAFETY: host clock_gettime into a stack timespec.
-    let (sec, nsec) = unsafe {
+    let (mut sec, mut nsec) = unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         let host_clk = match clk {
             0 => libc::CLOCK_REALTIME,
-            1 | 4 | 8 => libc::CLOCK_MONOTONIC,
+            1 | 4 | 6 | 8 | 12 | 16 => libc::CLOCK_MONOTONIC,
             _ => {
                 regs.set_ret_i64(-1);
                 return;
@@ -1866,6 +1882,13 @@ fn s_clock_gettime(_env: &mut Environment, regs: &mut Regs) {
         }
         (ts.tv_sec as i64, ts.tv_nsec as i64)
     };
+    let voff = virtual_time_offset_ns();
+    sec += (voff / 1_000_000_000) as i64;
+    nsec += (voff % 1_000_000_000) as i64;
+    if nsec >= 1_000_000_000 {
+        sec += 1;
+        nsec -= 1_000_000_000;
+    }
     write_timespec(out, sec, nsec);
     regs.set_ret_i64(0);
 }
@@ -1883,7 +1906,8 @@ fn s_clock_gettime_nsec_np(_env: &mut Environment, regs: &mut Regs) {
         }
         (ts.tv_sec as u64, ts.tv_nsec as u64)
     };
-    regs.set_ret_int(sec * 1_000_000_000 + nsec);
+    let total = (sec * 1_000_000_000 + nsec).wrapping_add(virtual_time_offset_ns());
+    regs.set_ret_int(total);
 }
 
 fn s_gettimeofday(env: &mut Environment, regs: &mut Regs) {
@@ -2207,13 +2231,19 @@ fn s_tzset(_env: &mut Environment, _regs: &mut Regs) {
 }
 
 fn s_sleep(_env: &mut Environment, regs: &mut Regs) {
-    let secs = regs.arg_u32(0);
-    std::thread::sleep(Duration::from_secs(secs as u64));
+    let secs = regs.arg_u32(0) as u64;
+    if secs > 0 {
+        advance_virtual_time_ns(secs.saturating_mul(1_000_000_000));
+        std::thread::sleep(Duration::from_micros(50));
+    }
     regs.set_ret_u32(0);
 }
 fn s_usleep(_env: &mut Environment, regs: &mut Regs) {
-    let usec = regs.arg_u32(0);
-    std::thread::sleep(Duration::from_micros(usec as u64));
+    let usec = regs.arg_u32(0) as u64;
+    if usec > 0 {
+        advance_virtual_time_ns(usec.saturating_mul(1_000));
+        std::thread::sleep(Duration::from_micros(usec.min(50)));
+    }
     regs.set_ret_i64(0);
 }
 fn s_nanosleep(_env: &mut Environment, regs: &mut Regs) {
@@ -2224,7 +2254,13 @@ fn s_nanosleep(_env: &mut Environment, regs: &mut Regs) {
         fail(_env, regs, DARWIN_EINVAL);
         return;
     }
-    std::thread::sleep(Duration::new(sec as u64, nsec as u32));
+    let total_ns = (sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64);
+    if total_ns > 0 {
+        advance_virtual_time_ns(total_ns);
+        std::thread::sleep(Duration::from_nanos(total_ns.min(50_000)));
+    }
     if rem != 0 {
         write_timespec(rem, 0, 0);
     }
@@ -2238,7 +2274,8 @@ fn s_mach_absolute_time(_env: &mut Environment, regs: &mut Regs) {
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
         (ts.tv_sec as u64, ts.tv_nsec as u64)
     };
-    regs.set_ret_int(sec * 1_000_000_000 + nsec);
+    let total = (sec * 1_000_000_000 + nsec).wrapping_add(virtual_time_offset_ns());
+    regs.set_ret_int(total);
 }
 
 fn s_mach_timebase_info(_env: &mut Environment, regs: &mut Regs) {
@@ -8402,7 +8439,65 @@ fn s_host_page_size(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-fn s_task_info(_env: &mut Environment, regs: &mut Regs) {
+/// `kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t host_info_out, mach_msg_type_number_t *host_info_outCnt)`
+pub fn s_host_info(_env: &mut Environment, regs: &mut Regs) {
+    let flavor = regs.arg_u32(1);
+    let out_info = regs.arg_int(2);
+    let io_cnt = regs.arg_int(3);
+    if out_info >= 0x1000 {
+        let words = if io_cnt >= 0x1000 {
+            unsafe { crate::guest_read_u32(io_cnt) as usize }.min(128)
+        } else {
+            12
+        };
+        unsafe { crate::guest_zero(out_info, words * 4) };
+        if flavor == 1 {
+            // HOST_BASIC_INFO (12 x u32 = 48 bytes):
+            // +0: max_cpus (6)
+            // +4: avail_cpus (6)
+            // +8: memory_size (2 GB = 0x80000000)
+            // +12: cpu_type (CPU_TYPE_ARM64 = 0x0100000c)
+            // +16: cpu_subtype (CPU_SUBTYPE_ARM64_ALL = 0)
+            // +20: cpu_threadtype (0)
+            // +24: physical_cpu (6)
+            // +28: physical_cpu_max (6)
+            // +32: logical_cpu (6)
+            // +36: logical_cpu_max (6)
+            // +40..48: max_mem (6 GB = 0x180000000)
+            let basic: [u32; 12] = [
+                6,
+                6,
+                0x8000_0000,
+                0x0100_000c,
+                0,
+                0,
+                6,
+                6,
+                6,
+                6,
+                0x8000_0000,
+                1,
+            ];
+            let n = words.min(basic.len());
+            for (i, &w) in basic[..n].iter().enumerate() {
+                unsafe { crate::guest_write_u32(out_info + (i as GuestUSize) * 4, w) };
+            }
+            if io_cnt >= 0x1000 {
+                unsafe { crate::guest_write_u32(io_cnt, n as u32) };
+            }
+        } else if flavor == 3 && words >= 2 {
+            // HOST_SCHED_INFO: min_timeout=1, min_quantum=10
+            unsafe {
+                crate::guest_write_u32(out_info, 1);
+                crate::guest_write_u32(out_info + 4, 10);
+            }
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// `kern_return_t host_statistics(host_t host_priv, host_flavor_t flavor, host_info_t host_info_out, mach_msg_type_number_t *host_info_outCnt)`
+fn s_host_statistics(_env: &mut Environment, regs: &mut Regs) {
     let out_info = regs.arg_int(2);
     let io_cnt = regs.arg_int(3);
     if out_info >= 0x1000 {
@@ -8412,8 +8507,356 @@ fn s_task_info(_env: &mut Environment, regs: &mut Regs) {
             16
         };
         unsafe { crate::guest_zero(out_info, words * 4) };
+        if words >= 4 {
+            // vm_statistics_data_t / vm_statistics64_data_t:
+            // free_count = 262144 (4 GB), active_count = 65536, inactive_count = 32768, wire_count = 16384
+            unsafe {
+                crate::guest_write_u32(out_info, 262_144);
+                crate::guest_write_u32(out_info + 4, 65_536);
+                crate::guest_write_u32(out_info + 8, 32_768);
+                crate::guest_write_u32(out_info + 12, 16_384);
+            }
+        }
     }
     regs.set_ret_int(0);
+}
+
+fn s_host_processor_info(_env: &mut Environment, regs: &mut Regs) {
+    let out_proc_cnt = regs.arg_int(2);
+    let out_info = regs.arg_int(3);
+    let out_info_cnt = regs.arg_int(4);
+    if out_proc_cnt >= 0x1000 {
+        unsafe { crate::guest_write_u32(out_proc_cnt, 6) };
+    }
+    if out_info >= 0x1000 {
+        let buf = guest_malloc(6 * 16).to_bits();
+        if buf != 0 {
+            unsafe { crate::guest_write_u64(out_info, buf) };
+        }
+    }
+    if out_info_cnt >= 0x1000 {
+        unsafe { crate::guest_write_u32(out_info_cnt, 24) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_host_get_clock_service(_env: &mut Environment, regs: &mut Regs) {
+    let clock_serv_out = regs.arg_int(2);
+    if clock_serv_out >= 0x1000 {
+        unsafe { crate::guest_write_u32(clock_serv_out, 0x301) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_clock_get_time(_env: &mut Environment, regs: &mut Regs) {
+    let cur_time = regs.arg_int(1);
+    if cur_time >= 0x1000 {
+        let (sec, nsec) = now_unix();
+        unsafe {
+            crate::guest_write_u32(cur_time, sec as u32);
+            crate::guest_write_u32(cur_time + 4, nsec as u32);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_task_info(_env: &mut Environment, regs: &mut Regs) {
+    let flavor = regs.arg_u32(1);
+    let out_info = regs.arg_int(2);
+    let io_cnt = regs.arg_int(3);
+    if out_info >= 0x1000 {
+        let words = if io_cnt >= 0x1000 {
+            unsafe { crate::guest_read_u32(io_cnt) as usize }.min(128)
+        } else {
+            16
+        };
+        unsafe { crate::guest_zero(out_info, words * 4) };
+        if (flavor == 20 || flavor == 4 || flavor == 5) && words >= 6 {
+            // MACH_TASK_BASIC_INFO / TASK_BASIC_INFO: virtual_size & resident_size = 64 MB
+            unsafe {
+                crate::guest_write_u64(out_info, 256 * 1024 * 1024);
+                crate::guest_write_u64(out_info + 8, 64 * 1024 * 1024);
+            }
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+// ---- <libkern/OSAtomic.h> & <os/lock.h> ------------------------------------
+
+fn s_OSSpinLockLock(_env: &mut Environment, regs: &mut Regs) {
+    let lock = regs.arg_int(0);
+    if lock >= 0x1000 {
+        unsafe { crate::guest_write_u32(lock, 1) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_OSSpinLockTry(_env: &mut Environment, regs: &mut Regs) {
+    let lock = regs.arg_int(0);
+    if lock >= 0x1000 {
+        unsafe { crate::guest_write_u32(lock, 1) };
+    }
+    regs.set_ret_int(1);
+}
+
+fn s_OSSpinLockUnlock(_env: &mut Environment, regs: &mut Regs) {
+    let lock = regs.arg_int(0);
+    if lock >= 0x1000 {
+        unsafe { crate::guest_write_u32(lock, 0) };
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_OSMemoryBarrier(_env: &mut Environment, regs: &mut Regs) {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    regs.set_ret_int(0);
+}
+
+fn s_OSAtomicAdd32(_env: &mut Environment, regs: &mut Regs) {
+    let amt = regs.arg_i32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) as i32 };
+        let next = cur.wrapping_add(amt);
+        unsafe { crate::guest_write_u32(ptr, next as u32) };
+        regs.set_ret_i32(next);
+    } else {
+        regs.set_ret_i32(amt);
+    }
+}
+
+fn s_OSAtomicIncrement32(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) as i32 };
+        let next = cur.wrapping_add(1);
+        unsafe { crate::guest_write_u32(ptr, next as u32) };
+        regs.set_ret_i32(next);
+    } else {
+        regs.set_ret_i32(1);
+    }
+}
+
+fn s_OSAtomicDecrement32(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) as i32 };
+        let next = cur.wrapping_sub(1);
+        unsafe { crate::guest_write_u32(ptr, next as u32) };
+        regs.set_ret_i32(next);
+    } else {
+        regs.set_ret_i32(0);
+    }
+}
+
+fn s_OSAtomicAdd64(_env: &mut Environment, regs: &mut Regs) {
+    let amt = regs.arg_int(0) as i64;
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u64(ptr) as i64 };
+        let next = cur.wrapping_add(amt);
+        unsafe { crate::guest_write_u64(ptr, next as u64) };
+        regs.set_ret_i64(next);
+    } else {
+        regs.set_ret_i64(amt);
+    }
+}
+
+fn s_OSAtomicIncrement64(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u64(ptr) as i64 };
+        let next = cur.wrapping_add(1);
+        unsafe { crate::guest_write_u64(ptr, next as u64) };
+        regs.set_ret_i64(next);
+    } else {
+        regs.set_ret_i64(1);
+    }
+}
+
+fn s_OSAtomicDecrement64(_env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u64(ptr) as i64 };
+        let next = cur.wrapping_sub(1);
+        unsafe { crate::guest_write_u64(ptr, next as u64) };
+        regs.set_ret_i64(next);
+    } else {
+        regs.set_ret_i64(0);
+    }
+}
+
+fn s_OSAtomicOr32(_env: &mut Environment, regs: &mut Regs) {
+    let mask = regs.arg_u32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        let next = cur | mask;
+        unsafe { crate::guest_write_u32(ptr, next) };
+        regs.set_ret_u32(next);
+    } else {
+        regs.set_ret_u32(mask);
+    }
+}
+
+fn s_OSAtomicOr32Orig(_env: &mut Environment, regs: &mut Regs) {
+    let mask = regs.arg_u32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        unsafe { crate::guest_write_u32(ptr, cur | mask) };
+        regs.set_ret_u32(cur);
+    } else {
+        regs.set_ret_u32(0);
+    }
+}
+
+fn s_OSAtomicAnd32(_env: &mut Environment, regs: &mut Regs) {
+    let mask = regs.arg_u32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        let next = cur & mask;
+        unsafe { crate::guest_write_u32(ptr, next) };
+        regs.set_ret_u32(next);
+    } else {
+        regs.set_ret_u32(0);
+    }
+}
+
+fn s_OSAtomicAnd32Orig(_env: &mut Environment, regs: &mut Regs) {
+    let mask = regs.arg_u32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        unsafe { crate::guest_write_u32(ptr, cur & mask) };
+        regs.set_ret_u32(cur);
+    } else {
+        regs.set_ret_u32(0);
+    }
+}
+
+fn s_OSAtomicXor32(_env: &mut Environment, regs: &mut Regs) {
+    let mask = regs.arg_u32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        let next = cur ^ mask;
+        unsafe { crate::guest_write_u32(ptr, next) };
+        regs.set_ret_u32(next);
+    } else {
+        regs.set_ret_u32(mask);
+    }
+}
+
+fn s_OSAtomicXor32Orig(_env: &mut Environment, regs: &mut Regs) {
+    let mask = regs.arg_u32(0);
+    let ptr = regs.arg_int(1);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        unsafe { crate::guest_write_u32(ptr, cur ^ mask) };
+        regs.set_ret_u32(cur);
+    } else {
+        regs.set_ret_u32(0);
+    }
+}
+
+fn s_OSAtomicCompareAndSwap32(_env: &mut Environment, regs: &mut Regs) {
+    let old_val = regs.arg_u32(0);
+    let new_val = regs.arg_u32(1);
+    let ptr = regs.arg_int(2);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u32(ptr) };
+        if cur == old_val {
+            unsafe { crate::guest_write_u32(ptr, new_val) };
+            regs.set_ret_int(1);
+        } else {
+            regs.set_ret_int(0);
+        }
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+fn s_OSAtomicCompareAndSwap64(_env: &mut Environment, regs: &mut Regs) {
+    let old_val = regs.arg_int(0);
+    let new_val = regs.arg_int(1);
+    let ptr = regs.arg_int(2);
+    if ptr >= 0x1000 {
+        let cur = unsafe { crate::guest_read_u64(ptr) };
+        if cur == old_val {
+            unsafe { crate::guest_write_u64(ptr, new_val) };
+            regs.set_ret_int(1);
+        } else {
+            regs.set_ret_int(0);
+        }
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+fn s_OSAtomicTestAndSet(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_u32(0);
+    let addr = regs.arg_int(1);
+    if addr >= 0x1000 {
+        let byte_ptr = (addr + (n >> 3) as GuestUSize) as *mut u8;
+        let bit_mask = 0x80u8 >> (n & 7);
+        unsafe {
+            let old = *byte_ptr;
+            *byte_ptr = old | bit_mask;
+            regs.set_ret_int(((old & bit_mask) != 0) as u64);
+        }
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+fn s_OSAtomicTestAndClear(_env: &mut Environment, regs: &mut Regs) {
+    let n = regs.arg_u32(0);
+    let addr = regs.arg_int(1);
+    if addr >= 0x1000 {
+        let byte_ptr = (addr + (n >> 3) as GuestUSize) as *mut u8;
+        let bit_mask = 0x80u8 >> (n & 7);
+        unsafe {
+            let old = *byte_ptr;
+            *byte_ptr = old & !bit_mask;
+            regs.set_ret_int(((old & bit_mask) != 0) as u64);
+        }
+    } else {
+        regs.set_ret_int(0);
+    }
+}
+
+fn s_OSAtomicEnqueue(_env: &mut Environment, regs: &mut Regs) {
+    let list = regs.arg_int(0);
+    let new_elem = regs.arg_int(1);
+    let offset = regs.arg_int(2);
+    if list >= 0x1000 && new_elem >= 0x1000 {
+        unsafe {
+            let head = crate::guest_read_u64(list);
+            crate::guest_write_u64(new_elem + offset, head);
+            crate::guest_write_u64(list, new_elem);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_OSAtomicDequeue(_env: &mut Environment, regs: &mut Regs) {
+    let list = regs.arg_int(0);
+    let offset = regs.arg_int(1);
+    if list >= 0x1000 {
+        unsafe {
+            let head = crate::guest_read_u64(list);
+            if head >= 0x1000 {
+                let next = crate::guest_read_u64(head + offset);
+                crate::guest_write_u64(list, next);
+            }
+            regs.set_ret_int(head);
+        }
+    } else {
+        regs.set_ret_int(0);
+    }
 }
 
 /// `kern_return_t vm_read_overwrite(vm_map_t target_task, vm_address_t address, vm_size_t size, vm_address_t data, vm_size_t *outsize)`
@@ -9590,11 +10033,71 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("bcopy", s_memmove));
     table.push(("bcmp", s_memcmp));
     table.push(("host_page_size", s_host_page_size));
-    table.push(("host_statistics", s_task_info));
-    table.push(("host_statistics64", s_task_info));
-    table.push(("host_processor_info", s_asl_noop));
+    table.push(("host_info", s_host_info));
+    table.push(("host_statistics", s_host_statistics));
+    table.push(("host_statistics64", s_host_statistics));
+    table.push(("host_processor_info", s_host_processor_info));
+    table.push(("host_get_clock_service", s_host_get_clock_service));
+    table.push(("clock_get_time", s_clock_get_time));
+    table.push(("clock_get_attributes", s_asl_noop));
     table.push(("task_info", s_task_info));
     table.push(("thread_info", s_task_info));
+    table.push(("processor_info", s_task_info));
+    // <libkern/OSAtomic.h> & <os/lock.h>
+    table.push(("OSSpinLockLock", s_OSSpinLockLock));
+    table.push(("OSSpinLockTry", s_OSSpinLockTry));
+    table.push(("OSSpinLockUnlock", s_OSSpinLockUnlock));
+    table.push(("_OSSpinLockLockSlow", s_OSSpinLockLock));
+    table.push(("os_unfair_lock_lock", s_OSSpinLockLock));
+    table.push(("os_unfair_lock_lock_with_options", s_OSSpinLockLock));
+    table.push(("os_unfair_lock_trylock", s_OSSpinLockTry));
+    table.push(("os_unfair_lock_unlock", s_OSSpinLockUnlock));
+    table.push(("os_unfair_lock_assert_owner", s_asl_noop));
+    table.push(("os_unfair_lock_assert_not_owner", s_asl_noop));
+    table.push(("os_unfair_recursive_lock_lock_with_options", s_OSSpinLockLock));
+    table.push(("os_unfair_recursive_lock_trylock", s_OSSpinLockTry));
+    table.push(("os_unfair_recursive_lock_unlock", s_OSSpinLockUnlock));
+    table.push(("OSMemoryBarrier", s_OSMemoryBarrier));
+    table.push(("OSAtomicAdd32", s_OSAtomicAdd32));
+    table.push(("OSAtomicAdd32Barrier", s_OSAtomicAdd32));
+    table.push(("OSAtomicIncrement32", s_OSAtomicIncrement32));
+    table.push(("OSAtomicIncrement32Barrier", s_OSAtomicIncrement32));
+    table.push(("OSAtomicDecrement32", s_OSAtomicDecrement32));
+    table.push(("OSAtomicDecrement32Barrier", s_OSAtomicDecrement32));
+    table.push(("OSAtomicAdd64", s_OSAtomicAdd64));
+    table.push(("OSAtomicAdd64Barrier", s_OSAtomicAdd64));
+    table.push(("OSAtomicIncrement64", s_OSAtomicIncrement64));
+    table.push(("OSAtomicIncrement64Barrier", s_OSAtomicIncrement64));
+    table.push(("OSAtomicDecrement64", s_OSAtomicDecrement64));
+    table.push(("OSAtomicDecrement64Barrier", s_OSAtomicDecrement64));
+    table.push(("OSAtomicOr32", s_OSAtomicOr32));
+    table.push(("OSAtomicOr32Barrier", s_OSAtomicOr32));
+    table.push(("OSAtomicOr32Orig", s_OSAtomicOr32Orig));
+    table.push(("OSAtomicOr32OrigBarrier", s_OSAtomicOr32Orig));
+    table.push(("OSAtomicAnd32", s_OSAtomicAnd32));
+    table.push(("OSAtomicAnd32Barrier", s_OSAtomicAnd32));
+    table.push(("OSAtomicAnd32Orig", s_OSAtomicAnd32Orig));
+    table.push(("OSAtomicAnd32OrigBarrier", s_OSAtomicAnd32Orig));
+    table.push(("OSAtomicXor32", s_OSAtomicXor32));
+    table.push(("OSAtomicXor32Barrier", s_OSAtomicXor32));
+    table.push(("OSAtomicXor32Orig", s_OSAtomicXor32Orig));
+    table.push(("OSAtomicXor32OrigBarrier", s_OSAtomicXor32Orig));
+    table.push(("OSAtomicCompareAndSwap32", s_OSAtomicCompareAndSwap32));
+    table.push(("OSAtomicCompareAndSwap32Barrier", s_OSAtomicCompareAndSwap32));
+    table.push(("OSAtomicCompareAndSwapInt", s_OSAtomicCompareAndSwap32));
+    table.push(("OSAtomicCompareAndSwapIntBarrier", s_OSAtomicCompareAndSwap32));
+    table.push(("OSAtomicCompareAndSwap64", s_OSAtomicCompareAndSwap64));
+    table.push(("OSAtomicCompareAndSwap64Barrier", s_OSAtomicCompareAndSwap64));
+    table.push(("OSAtomicCompareAndSwapPtr", s_OSAtomicCompareAndSwap64));
+    table.push(("OSAtomicCompareAndSwapPtrBarrier", s_OSAtomicCompareAndSwap64));
+    table.push(("OSAtomicCompareAndSwapLong", s_OSAtomicCompareAndSwap64));
+    table.push(("OSAtomicCompareAndSwapLongBarrier", s_OSAtomicCompareAndSwap64));
+    table.push(("OSAtomicTestAndSet", s_OSAtomicTestAndSet));
+    table.push(("OSAtomicTestAndSetBarrier", s_OSAtomicTestAndSet));
+    table.push(("OSAtomicTestAndClear", s_OSAtomicTestAndClear));
+    table.push(("OSAtomicTestAndClearBarrier", s_OSAtomicTestAndClear));
+    table.push(("OSAtomicEnqueue", s_OSAtomicEnqueue));
+    table.push(("OSAtomicDequeue", s_OSAtomicDequeue));
     table.push(("thread_policy_set", s_asl_noop));
     table.push(("thread_policy_get", s_asl_noop));
     table.push(("task_threads", s_task_threads));

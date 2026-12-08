@@ -77,10 +77,7 @@ public final class EmulatorActivity extends Activity {
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (Build.VERSION.SDK_INT >= 21) {
-            getWindow().setStatusBarColor(0xFF090B10);
-            getWindow().setNavigationBarColor(0xFF090B10);
-        }
+        Ui.applyImmersiveFullscreen(getWindow());
         configureHighRefreshRateAndVsync();
 
         final String sourcePath = getIntent().getStringExtra(EXTRA_SOURCE_PATH);
@@ -370,8 +367,17 @@ public final class EmulatorActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Ui.applyImmersiveFullscreen(getWindow());
         if (glView != null) glView.onResume();
         handler.post(statsTicker);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            Ui.applyImmersiveFullscreen(getWindow());
+        }
     }
 
     @Override

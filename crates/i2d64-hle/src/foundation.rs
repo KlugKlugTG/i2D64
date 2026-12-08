@@ -1064,21 +1064,132 @@ fn hm_nsrunloop_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
     regs.set_ret_int(rl);
 }
 
-fn hm_nstimer_scheduled(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+fn hm_nsrunloop_run_mode(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    crate::libc::advance_virtual_time_ns(16_666_667);
+    if let Some(t) = crate::state(env).dispatch.main_queue_tasks.pop_front() {
+        if let Some(func) = t.func {
+            if func >= 0x10000 {
+                let mut cregs = Regs::new();
+                cregs.x[0] = t.block_or_ctx;
+                let stack_top = env.threads.current_stack_top();
+                let _ = i2d64_core::abi::call_guest_function(env, func, &mut cregs, &[], stack_top);
+            }
+        } else {
+            crate::dispatch_pthread::invoke_objc_block(env, t.block_or_ctx);
+        }
+    }
+    // Return NO (0) so `while ([[NSRunLoop currentRunLoop] runMode:... beforeDate:...])`
+    // exits immediately without spinning forever.
+    regs.set_ret_int(0);
+}
+
+fn hm_nsrunloop_add_timer(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    let timer = regs.x[2];
+    if timer != 0 {
+        let already = crate::state(env)
+            .foundation
+            .timers
+            .iter()
+            .any(|t| t.timer_obj == timer);
+        if !already {
+            let (target, sel_name, interval, repeats) = crate::state(env)
+                .objc
+                .objects
+                .get(&timer)
+                .map(|o| {
+                    let tgt = o.props.get("target").copied().unwrap_or(0);
+                    let sp = o.props.get("sel").copied().unwrap_or(0);
+                    let iv = f64::from_bits(o.props.get("interval").copied().unwrap_or(0));
+                    let rep = o.props.get("repeats").copied().unwrap_or(0) != 0;
+                    (tgt, sp, iv, rep)
+                })
+                .unwrap_or((0, 0, 0.016, false));
+            let sel_str = crate::state(env).objc.sel_name(sel_name);
+            if target != 0 && !sel_str.is_empty() {
+                crate::state(env).foundation.timers.push(RegisteredTimer {
+                    timer_obj: timer,
+                    target,
+                    selector: sel_str,
+                    interval,
+                    repeats,
+                });
+            }
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nstimer_scheduled(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let is_init_fire = sel.starts_with("initWithFireDate:");
     let interval = f64::from_bits(regs.v[0][0]);
-    let target = regs.x[2];
-    let sel_ptr = regs.x[3];
-    let repeats = regs.x[5] != 0;
+    let target = if is_init_fire { regs.x[3] } else { regs.x[2] };
+    let sel_ptr = if is_init_fire { regs.x[4] } else { regs.x[3] };
+    let user_info = if is_init_fire { regs.x[5] } else { regs.x[4] };
+    let repeats = if is_init_fire {
+        regs.x[6] != 0
+    } else {
+        regs.x[5] != 0
+    };
     let sel_name = crate::state(env).objc.sel_name(sel_ptr);
-    let timer = crate::state(env).objc.alloc_object("NSTimer");
-    crate::state(env).foundation.timers.push(RegisteredTimer {
-        timer_obj: timer,
-        target,
-        selector: sel_name,
-        interval,
-        repeats,
-    });
+    let timer = if is_init_fire && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSTimer")
+    };
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&timer) {
+        o.props.insert("target".to_string(), target);
+        o.props.insert("sel".to_string(), sel_ptr);
+        o.props.insert("userInfo".to_string(), user_info);
+        o.props.insert("interval".to_string(), interval.to_bits());
+        o.props.insert("repeats".to_string(), repeats as u64);
+        o.props.insert("valid".to_string(), 1);
+    }
+    if target != 0 && !sel_name.is_empty() {
+        crate::state(env).foundation.timers.push(RegisteredTimer {
+            timer_obj: timer,
+            target,
+            selector: sel_name,
+            interval,
+            repeats,
+        });
+    }
     regs.set_ret_int(timer);
+}
+
+fn hm_nstimer_invalidate(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    crate::state(env)
+        .foundation
+        .timers
+        .retain(|t| t.timer_obj != recv);
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
+        o.props.insert("valid".to_string(), 0);
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_nstimer_is_valid(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let valid = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("valid").copied())
+        .unwrap_or(1);
+    regs.set_ret_int(valid);
+}
+
+fn hm_nstimer_fire(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let found = crate::state(env)
+        .foundation
+        .timers
+        .iter()
+        .find(|t| t.timer_obj == recv)
+        .map(|t| (t.target, t.selector.clone()));
+    if let Some((target, sel)) = found {
+        if target != 0 && !sel.is_empty() {
+            let _ = msg_send_1(env, target, &sel, recv);
+        }
+    }
+    regs.set_ret_int(0);
 }
 
 fn hm_nsthread_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -1179,13 +1290,20 @@ pub fn s_NSTemporaryDirectory(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(ns);
 }
 
-pub fn s_CFAbsoluteTimeGetCurrent(_env: &mut Environment, regs: &mut Regs) {
+pub fn current_cfa_time() -> f64 {
+    // Advance virtual time slightly on each query so tight guest polling
+    // loops (`while (CFAbsoluteTimeGetCurrent() < deadline)`) always progress.
+    crate::libc::advance_virtual_time_ns(250_000);
+    let voff_secs = (crate::libc::virtual_time_offset_ns() as f64) * 1e-9;
     // Seconds between 1970-01-01 and 2001-01-01 = 978307200.0
-    let secs = SystemTime::now()
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() - 978_307_200.0)
-        .unwrap_or(750_000_000.0);
-    regs.set_ret_f64(secs);
+        .map(|d| d.as_secs_f64() - 978_307_200.0 + voff_secs)
+        .unwrap_or(750_000_000.0 + voff_secs)
+}
+
+pub fn s_CFAbsoluteTimeGetCurrent(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_f64(current_cfa_time());
 }
 
 pub fn s_CFStringCreateWithCString(env: &mut Environment, regs: &mut Regs) {
@@ -1277,9 +1395,23 @@ pub fn s_CFRunLoopGetMain(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(rl);
 }
 
-pub fn s_CFRunLoopRunInMode(_env: &mut Environment, regs: &mut Regs) {
-    // kCFRunLoopRunHandledSource = 4
-    regs.set_ret_int(4);
+pub fn s_CFRunLoopRunInMode(env: &mut Environment, regs: &mut Regs) {
+    crate::libc::advance_virtual_time_ns(16_666_667);
+    if let Some(t) = crate::state(env).dispatch.main_queue_tasks.pop_front() {
+        if let Some(func) = t.func {
+            if func >= 0x10000 {
+                let mut cregs = Regs::new();
+                cregs.x[0] = t.block_or_ctx;
+                let stack_top = env.threads.current_stack_top();
+                let _ = i2d64_core::abi::call_guest_function(env, func, &mut cregs, &[], stack_top);
+            }
+        } else {
+            crate::dispatch_pthread::invoke_objc_block(env, t.block_or_ctx);
+        }
+    }
+    // Return kCFRunLoopRunFinished (1) so `while (CFRunLoopRunInMode(...) == kCFRunLoopRunHandledSource (4))`
+    // and `while (CFRunLoopRunInMode(...) == kCFRunLoopRunTimedOut (3))` exit immediately without hanging.
+    regs.set_ret_int(1);
 }
 
 pub fn s_NSSetUncaughtExceptionHandler(_env: &mut Environment, regs: &mut Regs) {
@@ -1467,22 +1599,67 @@ fn hm_nslocale_obj_for_key(env: &mut Environment, regs: &mut Regs, _recv: GuestU
     regs.set_ret_int(ns);
 }
 
-fn hm_nsdate_new(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let d = crate::state(env).objc.alloc_object("NSDate");
+fn hm_nsdate_new(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let now = current_cfa_time();
+    let arg_dt = f64::from_bits(regs.v[0][0]);
+    let ts = if sel.contains("SinceNow:") {
+        now + arg_dt
+    } else if sel.contains("Since1970:") {
+        arg_dt - 978_307_200.0
+    } else if sel.contains("SinceReferenceDate:") {
+        arg_dt
+    } else if sel == "distantFuture" {
+        63_113_904_000.0
+    } else if sel == "distantPast" {
+        -63_114_076_800.0
+    } else if sel == "dateByAddingTimeInterval:" {
+        let base_ts = crate::state(env)
+            .objc
+            .objects
+            .get(&recv)
+            .and_then(|o| o.props.get("ts").copied())
+            .map(f64::from_bits)
+            .unwrap_or(now);
+        base_ts + arg_dt
+    } else {
+        now
+    };
+    let d = if sel.starts_with("init") && recv != 0 {
+        recv
+    } else {
+        crate::state(env).objc.alloc_object("NSDate")
+    };
+    if let Some(o) = crate::state(env).objc.objects.get_mut(&d) {
+        o.props.insert("ts".to_string(), ts.to_bits());
+    }
     regs.set_ret_int(d);
 }
 
-fn hm_nsdate_interval(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, sel: &str) {
+fn hm_nsdate_interval(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
+    let now = current_cfa_time();
+    let recv_ts = crate::state(env)
+        .objc
+        .objects
+        .get(&recv)
+        .and_then(|o| o.props.get("ts").copied())
+        .map(f64::from_bits)
+        .unwrap_or(now);
     if sel == "timeIntervalSinceNow" {
-        regs.set_ret_f64(0.0);
+        regs.set_ret_f64(recv_ts - now);
     } else if sel == "timeIntervalSince1970" {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(1_730_000_000.0);
-        regs.set_ret_f64(secs);
+        regs.set_ret_f64(recv_ts + 978_307_200.0);
+    } else if sel == "timeIntervalSinceDate:" {
+        let other = regs.x[2];
+        let other_ts = crate::state(env)
+            .objc
+            .objects
+            .get(&other)
+            .and_then(|o| o.props.get("ts").copied())
+            .map(f64::from_bits)
+            .unwrap_or(now - 0.016);
+        regs.set_ret_f64(recv_ts - other_ts);
     } else {
-        s_CFAbsoluteTimeGetCurrent(env, regs);
+        regs.set_ret_f64(recv_ts);
     }
 }
 
@@ -1538,7 +1715,10 @@ fn hm_nsprocessinfo_uptime(
     _recv: GuestUSize,
     _sel: &str,
 ) {
-    regs.set_ret_f64(3600.0);
+    static START_CFA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let now = current_cfa_time();
+    let base = *START_CFA.get_or_init(|| now);
+    regs.set_ret_f64(3600.0 + (now - base).max(0.0));
 }
 
 fn hm_nsstring_with_file(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, sel: &str) {
@@ -2734,6 +2914,11 @@ pub fn init(env: &mut Environment) {
     );
     objc.add_class_method(
         "NSBundle",
+        "bundleWithIdentifier:",
+        MethodImp::Host(hm_nsbundle_main),
+    );
+    objc.add_class_method(
+        "NSBundle",
         "bundleWithPath:",
         MethodImp::Host(hm_nsbundle_with_path),
     );
@@ -2879,10 +3064,53 @@ pub fn init(env: &mut Environment) {
         "currentRunLoop",
         MethodImp::Host(hm_nsrunloop_main),
     );
+    objc.add_instance_method(
+        "NSRunLoop",
+        "getCFRunLoop",
+        MethodImp::Host(hm_nsrunloop_main),
+    );
+    objc.add_instance_method(
+        "NSRunLoop",
+        "addTimer:forMode:",
+        MethodImp::Host(hm_nsrunloop_add_timer),
+    );
+    for sel in [
+        "runMode:beforeDate:",
+        "runUntilDate:",
+        "acceptInputForMode:beforeDate:",
+        "run",
+    ] {
+        objc.add_instance_method("NSRunLoop", sel, MethodImp::Host(hm_nsrunloop_run_mode));
+    }
     objc.add_class_method(
         "NSTimer",
         "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
         MethodImp::Host(hm_nstimer_scheduled),
+    );
+    objc.add_class_method(
+        "NSTimer",
+        "timerWithTimeInterval:target:selector:userInfo:repeats:",
+        MethodImp::Host(hm_nstimer_scheduled),
+    );
+    objc.add_instance_method(
+        "NSTimer",
+        "initWithFireDate:interval:target:selector:userInfo:repeats:",
+        MethodImp::Host(hm_nstimer_scheduled),
+    );
+    objc.add_instance_method(
+        "NSTimer",
+        "invalidate",
+        MethodImp::Host(hm_nstimer_invalidate),
+    );
+    objc.add_instance_method(
+        "NSTimer",
+        "isValid",
+        MethodImp::Host(hm_nstimer_is_valid),
+    );
+    objc.add_instance_method(
+        "NSTimer",
+        "fire",
+        MethodImp::Host(hm_nstimer_fire),
     );
     objc.add_class_method("NSThread", "mainThread", MethodImp::Host(hm_nsthread_main));
     objc.add_class_method(
@@ -2975,10 +3203,25 @@ pub fn init(env: &mut Environment) {
     ] {
         objc.add_class_method("NSDate", sel, MethodImp::Host(hm_nsdate_new));
     }
+    objc.add_class_method(
+        "NSDate",
+        "timeIntervalSinceReferenceDate",
+        MethodImp::Host(hm_nsdate_interval),
+    );
+    for sel in [
+        "init",
+        "initWithTimeIntervalSinceNow:",
+        "initWithTimeIntervalSince1970:",
+        "initWithTimeIntervalSinceReferenceDate:",
+        "dateByAddingTimeInterval:",
+    ] {
+        objc.add_instance_method("NSDate", sel, MethodImp::Host(hm_nsdate_new));
+    }
     for sel in [
         "timeIntervalSince1970",
         "timeIntervalSinceReferenceDate",
         "timeIntervalSinceNow",
+        "timeIntervalSinceDate:",
     ] {
         objc.add_instance_method("NSDate", sel, MethodImp::Host(hm_nsdate_interval));
     }

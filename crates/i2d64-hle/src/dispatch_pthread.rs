@@ -384,6 +384,7 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_pthread_ok(_env: &mut Environment, regs: &mut Regs) {
+    crate::libc::advance_virtual_time_ns(1_000_000);
     regs.set_ret_int(0);
 }
 
@@ -399,24 +400,16 @@ pub fn s_pthread_mach_thread_np(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0x103);
 }
 
-pub fn s_pthread_create(env: &mut Environment, regs: &mut Regs) {
+pub fn s_pthread_create(_env: &mut Environment, regs: &mut Regs) {
+    static NEXT_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7000_0002);
     let thread_out = regs.arg_int(0);
-    let start_routine = regs.arg_int(2);
-    let arg = regs.arg_int(3);
+    let tid = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if thread_out != 0 {
-        unsafe { guest_write_u64(thread_out, 0x7000_0002) };
+        unsafe { guest_write_u64(thread_out, tid) };
     }
-    // Queue the thread entry on the main runloop queue so short worker init
-    // jobs execute deterministically without racing host locks.
-    if start_routine >= 0x10000 {
-        crate::state(env)
-            .dispatch
-            .main_queue_tasks
-            .push_back(QueuedBlock {
-                block_or_ctx: arg,
-                func: Some(start_routine),
-            });
-    }
+    // Do NOT push `start_routine` onto `main_queue_tasks`: background worker
+    // threads (audio, crash reporter, job pool) run infinite `while (!quit)`
+    // loops that would permanently block the main UI/render runloop on frame 1.
     regs.set_ret_int(0);
 }
 
@@ -1108,7 +1101,8 @@ pub fn s_libcpp_chrono_now(_env: &mut Environment, regs: &mut Regs) {
     let ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1_730_000_000_000_000_000);
+        .unwrap_or(1_730_000_000_000_000_000)
+        .wrapping_add(crate::libc::virtual_time_offset_ns());
     regs.set_ret_int(ns);
 }
 

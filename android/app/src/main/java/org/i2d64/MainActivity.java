@@ -66,6 +66,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Ui.applyImmersiveFullscreen(getWindow());
         if (activeTab == 0) {
             LibraryScreen.refresh(this);
         }
@@ -76,6 +77,14 @@ public final class MainActivity extends Activity {
         if (crash != null && !crash.isEmpty()) {
             pendingCrashReport = null;
             showCrashHandlerDialog(this, crash);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            Ui.applyImmersiveFullscreen(getWindow());
         }
     }
 
@@ -202,16 +211,12 @@ public final class MainActivity extends Activity {
 
         box.addView(actions);
         d.setContentView(box);
+        Ui.applyImmersiveFullscreen(d.getWindow());
         d.show();
     }
 
     private void configureStatusBar() {
-        if (Build.VERSION.SDK_INT >= 21) {
-            Window w = getWindow();
-            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            w.setStatusBarColor(Ui.BG_PRIMARY);
-            w.setNavigationBarColor(Ui.BG_SURFACE);
-        }
+        Ui.applyImmersiveFullscreen(getWindow());
     }
 
     private View buildTopBar() {
