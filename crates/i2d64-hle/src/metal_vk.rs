@@ -1791,9 +1791,8 @@ pub fn s_glOrthof(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn read_gl_attrib_f32(
-    env: &Environment,
-    gfx: &GraphicsState,
-    attr: &GlVertexAttrib,
+    env: &mut Environment,
+    attr: GlVertexAttrib,
     vert_idx: usize,
 ) -> Option<[f32; 4]> {
     if !attr.enabled {
@@ -1815,6 +1814,7 @@ fn read_gl_attrib_f32(
 
     let mut raw = [0u8; 16];
     if attr.buffer != 0 && attr.ptr < 0x100000 {
+        let gfx = &crate::state(env).graphics;
         let buf = gfx.gl_buffers.get(&attr.buffer)?;
         let start = (attr.ptr as usize).saturating_add(byte_off);
         if start.saturating_add(total_need) > buf.len() {
@@ -1868,17 +1868,32 @@ fn read_gl_attrib_f32(
 }
 
 fn fetch_gl_vertex(
-    env: &Environment,
-    gfx: &GraphicsState,
+    env: &mut Environment,
     vert_idx: usize,
     fb_w: u32,
     fb_h: u32,
 ) -> Option<[f32; 8]> {
-    let pos_attr = &gfx.gl_attribs[gfx.gl_pos_attrib.min(7)];
-    let pos = read_gl_attrib_f32(env, gfx, pos_attr, vert_idx)?;
+    let (pos_attr, uv_attr, col_attr, pos_idx, uv_idx, col_idx, has_mvp, m, uc) = {
+        let gfx = &crate::state(env).graphics;
+        let p_idx = gfx.gl_pos_attrib.min(7);
+        let u_idx = gfx.gl_uv_attrib.min(7);
+        let c_idx = gfx.gl_color_attrib.min(7);
+        (
+            gfx.gl_attribs[p_idx],
+            gfx.gl_attribs[u_idx],
+            gfx.gl_attribs[c_idx],
+            p_idx,
+            u_idx,
+            c_idx,
+            gfx.has_gl_mvp,
+            gfx.gl_mvp,
+            gfx.gl_uniform_color,
+        )
+    };
+    let _ = pos_idx;
+    let pos = read_gl_attrib_f32(env, pos_attr, vert_idx)?;
     let (vx, vy, vz) = (pos[0], pos[1], pos[2]);
-    let (px, py) = if gfx.has_gl_mvp {
-        let m = &gfx.gl_mvp;
+    let (px, py) = if has_mvp {
         let cx = m[0] * vx + m[4] * vy + m[8] * vz + m[12];
         let cy = m[1] * vx + m[5] * vy + m[9] * vz + m[13];
         let cw = (m[3] * vx + m[7] * vy + m[11] * vz + m[15]).abs().max(1e-5);
@@ -1897,16 +1912,14 @@ fn fetch_gl_vertex(
         (vx, (fb_h as f32) - vy)
     };
 
-    let uv_attr = &gfx.gl_attribs[gfx.gl_uv_attrib.min(7)];
-    let (u, v) = if let Some(uv) = read_gl_attrib_f32(env, gfx, uv_attr, vert_idx) {
+    let (u, v) = if let Some(uv) = read_gl_attrib_f32(env, uv_attr, vert_idx) {
         (uv[0], uv[1])
     } else {
         (0.0, 0.0)
     };
 
-    let col_attr = &gfx.gl_attribs[gfx.gl_color_attrib.min(7)];
-    let (r, g, b, a) = if col_attr.enabled && gfx.gl_color_attrib != gfx.gl_uv_attrib {
-        if let Some(c) = read_gl_attrib_f32(env, gfx, col_attr, vert_idx) {
+    let (r, g, b, a) = if col_attr.enabled && col_idx != uv_idx {
+        if let Some(c) = read_gl_attrib_f32(env, col_attr, vert_idx) {
             let scale = if col_attr.ty == 0x1401 && !col_attr.normalized {
                 1.0
             } else {
@@ -1922,7 +1935,6 @@ fn fetch_gl_vertex(
             (255.0, 255.0, 255.0, 255.0)
         }
     } else {
-        let uc = gfx.gl_uniform_color;
         (uc[0] as f32, uc[1] as f32, uc[2] as f32, uc[3] as f32)
     };
 
@@ -1935,57 +1947,53 @@ fn rasterize_gl_indices(env: &mut Environment, mode: u32, indices: &[usize]) {
         .map(|fb| (fb.width, fb.height))
         .unwrap_or((393, 852));
 
-    let (tex_opt, tris) = {
+    let tex_opt = {
         let gfx = &crate::state(env).graphics;
-        let tex = gfx.gl_textures.get(&gfx.bound_gl_tex).cloned();
-        let mut tris: Vec<([f32; 8], [f32; 8], [f32; 8])> = Vec::new();
-        let max_tris = 1024usize;
-        match mode {
-            0x0004 => {
-                // GL_TRIANGLES
-                for chunk in indices.chunks_exact(3).take(max_tris) {
-                    if let (Some(v0), Some(v1), Some(v2)) = (
-                        fetch_gl_vertex(env, gfx, chunk[0], fb_w, fb_h),
-                        fetch_gl_vertex(env, gfx, chunk[1], fb_w, fb_h),
-                        fetch_gl_vertex(env, gfx, chunk[2], fb_w, fb_h),
-                    ) {
+        gfx.gl_textures.get(&gfx.bound_gl_tex).cloned()
+    };
+    let mut tris: Vec<([f32; 8], [f32; 8], [f32; 8])> = Vec::new();
+    let max_tris = 1024usize;
+    match mode {
+        0x0004 => {
+            // GL_TRIANGLES
+            for chunk in indices.chunks_exact(3).take(max_tris) {
+                let v0 = fetch_gl_vertex(env, chunk[0], fb_w, fb_h);
+                let v1 = fetch_gl_vertex(env, chunk[1], fb_w, fb_h);
+                let v2 = fetch_gl_vertex(env, chunk[2], fb_w, fb_h);
+                if let (Some(v0), Some(v1), Some(v2)) = (v0, v1, v2) {
+                    tris.push((v0, v1, v2));
+                }
+            }
+        }
+        0x0005 => {
+            // GL_TRIANGLE_STRIP
+            if indices.len() >= 3 {
+                for i in 0..(indices.len() - 2).min(max_tris) {
+                    let v0 = fetch_gl_vertex(env, indices[i], fb_w, fb_h);
+                    let v1 = fetch_gl_vertex(env, indices[i + 1], fb_w, fb_h);
+                    let v2 = fetch_gl_vertex(env, indices[i + 2], fb_w, fb_h);
+                    if let (Some(v0), Some(v1), Some(v2)) = (v0, v1, v2) {
                         tris.push((v0, v1, v2));
                     }
                 }
             }
-            0x0005 => {
-                // GL_TRIANGLE_STRIP
-                if indices.len() >= 3 {
-                    for i in 0..(indices.len() - 2).min(max_tris) {
-                        if let (Some(v0), Some(v1), Some(v2)) = (
-                            fetch_gl_vertex(env, gfx, indices[i], fb_w, fb_h),
-                            fetch_gl_vertex(env, gfx, indices[i + 1], fb_w, fb_h),
-                            fetch_gl_vertex(env, gfx, indices[i + 2], fb_w, fb_h),
-                        ) {
+        }
+        0x0006 => {
+            // GL_TRIANGLE_FAN
+            if indices.len() >= 3 {
+                if let Some(v0) = fetch_gl_vertex(env, indices[0], fb_w, fb_h) {
+                    for i in 1..(indices.len() - 1).min(max_tris) {
+                        let v1 = fetch_gl_vertex(env, indices[i], fb_w, fb_h);
+                        let v2 = fetch_gl_vertex(env, indices[i + 1], fb_w, fb_h);
+                        if let (Some(v1), Some(v2)) = (v1, v2) {
                             tris.push((v0, v1, v2));
                         }
                     }
                 }
             }
-            0x0006 => {
-                // GL_TRIANGLE_FAN
-                if indices.len() >= 3 {
-                    if let Some(v0) = fetch_gl_vertex(env, gfx, indices[0], fb_w, fb_h) {
-                        for i in 1..(indices.len() - 1).min(max_tris) {
-                            if let (Some(v1), Some(v2)) = (
-                                fetch_gl_vertex(env, gfx, indices[i], fb_w, fb_h),
-                                fetch_gl_vertex(env, gfx, indices[i + 1], fb_w, fb_h),
-                            ) {
-                                tris.push((v0, v1, v2));
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
-        (tex, tris)
-    };
+        _ => {}
+    }
 
     let gfx = &mut crate::state(env).graphics;
     gfx.draw_calls += 1;
@@ -3289,7 +3297,7 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 guest_write_u32(io_buf + 92, 2048);
                 guest_write_u64(io_buf + 96, io_buf + 128);
             }
-            let _ = crate::objc::call_guest_fn(
+            let _ = crate::libc::call_guest_fn(
                 env,
                 proc_ptr,
                 &[ref_con, io_buf + 64, io_buf, 0, 512, io_buf + 80],
@@ -4324,7 +4332,7 @@ fn hm_avaudioplayer_init_url(env: &mut Environment, regs: &mut Regs, recv: Guest
         String::new()
     };
     if let Some(o) = crate::state(env).objc.objects.get_mut(&player) {
-        o.str_val = resolved;
+        o.str_val = Some(resolved);
         o.props.insert("volume".to_string(), 1.0f64.to_bits());
         o.props.insert("loops".to_string(), 0);
         o.props.insert("playing".to_string(), 0);
@@ -4359,15 +4367,17 @@ fn hm_avaudioplayer_play(env: &mut Environment, regs: &mut Regs, recv: GuestUSiz
     let mut cmd_opt: Option<String> = None;
     if let Some(o) = crate::state(env).objc.objects.get_mut(&recv) {
         o.props.insert("playing".to_string(), 1);
-        if !o.str_val.is_empty() {
-            let loops = o.props.get("loops").copied().unwrap_or(0) as i64;
-            let vol = o
-                .props
-                .get("volume")
-                .copied()
-                .map(f64::from_bits)
-                .unwrap_or(1.0);
-            cmd_opt = Some(format!("PLAY\t{}\t{}\t{:.2}", o.str_val, loops, vol));
+        if let Some(ref path) = o.str_val {
+            if !path.is_empty() {
+                let loops = o.props.get("loops").copied().unwrap_or(0) as i64;
+                let vol = o
+                    .props
+                    .get("volume")
+                    .copied()
+                    .map(f64::from_bits)
+                    .unwrap_or(1.0);
+                cmd_opt = Some(format!("PLAY\t{}\t{}\t{:.2}", path, loops, vol));
+            }
         }
     }
     if let Some(cmd) = cmd_opt {

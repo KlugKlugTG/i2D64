@@ -828,11 +828,10 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
     }
 
     let super_name = if super_ptr != 0 {
-        crate::state(env)
-            .objc
-            .ptr_to_class
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
             .get(&super_ptr)
-            .or_else(|| crate::state(env).objc.ptr_to_class.get(&raw_super_ptr))
+            .or_else(|| objc.ptr_to_class.get(&raw_super_ptr))
             .map(|(n, _)| n.clone())
             .or_else(|| Some("NSObject".to_string()))
     } else {
@@ -1771,13 +1770,14 @@ pub fn s_objc_msgSendSuper(env: &mut Environment, regs: &mut Regs) {
         register_guest_objc_class(env, cls_ptr, 0);
     }
     let recv_is_class = crate::state(env).objc.ptr_to_class.contains_key(&receiver);
-    let (super_name, is_meta) = crate::state(env)
-        .objc
-        .ptr_to_class
-        .get(&cls_ptr)
-        .or_else(|| crate::state(env).objc.ptr_to_class.get(&raw_cls_ptr))
-        .cloned()
-        .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class));
+    let (super_name, is_meta) = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&cls_ptr)
+            .or_else(|| objc.ptr_to_class.get(&raw_cls_ptr))
+            .cloned()
+            .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class))
+    };
     dispatch_method(env, regs, receiver, &super_name, &sel_name, is_meta || recv_is_class);
 }
 
@@ -1809,13 +1809,14 @@ pub fn s_objc_msgSendSuper2(env: &mut Environment, regs: &mut Regs) {
         register_guest_objc_class(env, cls_ptr, 0);
     }
     let recv_is_class = crate::state(env).objc.ptr_to_class.contains_key(&receiver);
-    let (cur_name, is_meta) = crate::state(env)
-        .objc
-        .ptr_to_class
-        .get(&cls_ptr)
-        .or_else(|| crate::state(env).objc.ptr_to_class.get(&raw_cls_ptr))
-        .cloned()
-        .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class));
+    let (cur_name, is_meta) = {
+        let objc = &crate::state(env).objc;
+        objc.ptr_to_class
+            .get(&cls_ptr)
+            .or_else(|| objc.ptr_to_class.get(&raw_cls_ptr))
+            .cloned()
+            .unwrap_or_else(|| ("NSObject".to_string(), recv_is_class))
+    };
     let mut parent_name = crate::state(env)
         .objc
         .classes
