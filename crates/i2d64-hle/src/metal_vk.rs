@@ -3297,11 +3297,15 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 guest_write_u32(io_buf + 92, 2048);
                 guest_write_u64(io_buf + 96, io_buf + 128);
             }
-            let _ = crate::libc::call_guest_fn(
-                env,
-                proc_ptr,
-                &[ref_con, io_buf + 64, io_buf, 0, 512, io_buf + 80],
-            );
+            let mut regs = Regs::new();
+            regs.x[0] = ref_con;
+            regs.x[1] = io_buf + 64;
+            regs.x[2] = io_buf;
+            regs.x[3] = 0;
+            regs.x[4] = 512;
+            regs.x[5] = io_buf + 80;
+            let stack_top = env.threads.current_stack_top();
+            let _ = i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
         }
     }
 }
