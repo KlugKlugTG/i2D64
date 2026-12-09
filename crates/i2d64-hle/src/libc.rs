@@ -2607,7 +2607,7 @@ fn stdio_read_bytes(st: &mut LibcState, file_ptr: GuestUSize, want: usize) -> Ve
 }
 
 fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32> {
-    let (host_fd, append, data) = {
+    let (host_fd, guest_fd, append, data) = {
         let f = match st.stdio_files.get_mut(&file_ptr) {
             Some(f) => f,
             None => return Err(DARWIN_EBADF),
@@ -2619,8 +2619,11 @@ fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32>
             Some(&h) => h,
             None => return Err(DARWIN_EBADF),
         };
-        (host_fd, f.append, std::mem::take(&mut f.write_buf))
+        (host_fd, f.guest_fd, f.append, std::mem::take(&mut f.write_buf))
     };
+    if guest_fd == 2 {
+        log_guest_stderr(&data);
+    }
     if append {
         // SAFETY: host_fd is ours; SEEK_END positions for append write.
         unsafe { libc::lseek(host_fd, 0, libc::SEEK_END) };
@@ -4043,6 +4046,9 @@ fn s_vsnprintf(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn write_all_guest_fd(env: &mut Environment, guest_fd: i32, bytes: &[u8]) -> Result<usize, i32> {
+    if guest_fd == 2 {
+        log_guest_stderr(bytes);
+    }
     let s = state(env);
     let host_fd = s.libc.host_fd(guest_fd).ok_or(DARWIN_EBADF)?;
     let mut written = 0usize;
@@ -4843,6 +4849,23 @@ fn s_read(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(total as i64);
 }
 
+/// Mirror guest stderr into the HLE log.
+///
+/// Guests that print diagnostics before `abort()` (assertions, allocator
+/// complaints, C++ `std::terminate` banners) would otherwise disappear with
+/// the host's own stderr, which Android does not surface. Keeping the text in
+/// the log is what makes those aborts explainable after the fact.
+fn log_guest_stderr(data: &[u8]) {
+    const LIMIT: usize = 4096;
+    let slice = &data[..data.len().min(LIMIT)];
+    let text = String::from_utf8_lossy(slice);
+    let text = text.trim_end_matches(['\n', '\r']);
+    if text.is_empty() {
+        return;
+    }
+    i2d64_log::log_warn!("[guest stderr] {text}");
+}
+
 fn s_write(env: &mut Environment, regs: &mut Regs) {
     let guest_fd = regs.arg_i32(0);
     let buf = regs.arg_int(1);
@@ -4861,6 +4884,9 @@ fn s_write(env: &mut Environment, regs: &mut Regs) {
         let want = remaining.min(chunk.len());
         // SAFETY: guest buffer per write(2) contract.
         let data = unsafe { guest_read(buf + total as GuestUSize, want) };
+        if guest_fd == 2 {
+            log_guest_stderr(&data);
+        }
         match host_write_fd(host_fd, &data) {
             Ok(0) => break,
             Ok(n) => {

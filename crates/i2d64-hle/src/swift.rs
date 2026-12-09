@@ -57,6 +57,13 @@ impl SwiftState {
 
 /// Per-process hashing seed.
 ///
+/// A `Hasher` the guest handed us must be a writable 72-byte block; the
+/// per-thread allocator's blocks are not in the tracked region list, so this
+/// goes through `is_writable`, which accepts any valid guest pointer.
+fn hasher_writable(env: &Environment, hasher: GuestUSize) -> bool {
+    hasher != 0 && env.memory.is_writable(hasher, HASHER_SIZE)
+}
+
 /// The stdlib draws this from the platform RNG, or uses zeros when
 /// `SWIFT_DETERMINISTIC_HASHING=1` (the supported way to make `Hasher`
 /// repeatable, e.g. for reproducible tests). We honour the same switch, so a
@@ -209,7 +216,7 @@ fn tail_buffer_append(buffer: u64, bytes: u64) -> (u64, u64) {
 pub fn s_hasher_combine(env: &mut Environment, regs: &mut Regs) {
     let hasher = regs.x[0];
     let value = regs.arg_int(1);
-    if hasher == 0 || !env.memory.is_writable(hasher, HASHER_SIZE) {
+    if !hasher_writable(env, hasher) {
         i2d64_log::log_warn!(
             "[swift] Hasher.combine called without a writable hasher ({hasher:#x})"
         );
@@ -230,6 +237,34 @@ pub fn s_hasher_combine(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
+/// `Swift.Hasher.finalize() -> Int`.
+///
+/// finalize is just as frozen as `combine`: the buffered tail and the total
+/// byte count are compressed one last time, the domain-separation byte is
+/// folded in, three more rounds run, and the four state words are xored.
+pub fn s_hasher_finalize(env: &mut Environment, regs: &mut Regs) {
+    let hasher = regs.x[0];
+    if !hasher_writable(env, hasher) {
+        i2d64_log::log_warn!(
+            "[swift] Hasher.finalize called without a readable hasher ({hasher:#x})"
+        );
+        regs.set_ret_int(0);
+        return;
+    }
+    let mut state = [0u64; 8];
+    for (index, word) in state.iter_mut().enumerate() {
+        *word = unsafe { crate::guest_read_u64(hasher + 8 + index as GuestUSize * 8) };
+    }
+    let buffer = unsafe { crate::guest_read_u64(hasher) };
+    compress(&mut state, buffer);
+    state[2] ^= 0xff;
+    for _ in 0..3 {
+        sip_round(&mut state);
+    }
+    let hash = state[0] ^ state[1] ^ state[2] ^ state[3];
+    regs.set_ret_int(hash);
+}
+
 /// Register the Swift stdlib entry points this HLE implements.
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.init()`.
@@ -239,6 +274,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("$ss6HasherV5_seedABSi_tcfC", s_hasher_init_seed));
     // `(extension in Swift): Swift.Hasher.combine(Swift.UInt) -> ()`.
     table.push(("$ss6HasherV8_combineyySuF", s_hasher_combine));
+    table.push(("$ss6HasherV9_finalizeSiyF", s_hasher_finalize));
 }
 
 #[cfg(test)]
@@ -246,6 +282,51 @@ mod tests {
     use super::*;
     use i2d64_core::memory::{guest_malloc, PROT_NONE};
     use i2d64_core::settings::Settings;
+
+    /// Reference values from an independent SipHash-1-3 implementation
+    /// (`compress` the tail-and-count word, `v2 ^= 0xff`, three final rounds).
+    #[test]
+    fn finalize_of_a_fresh_hasher_matches_siphash_1_3() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        crate::state(&mut env).swift.execution_seed = (3, 4);
+        let hasher = guest_malloc(HASHER_SIZE).to_bits();
+        for (index, word) in hasher_state((3, 4), None).iter().enumerate() {
+            unsafe { crate::guest_write_u64(hasher + 8 + index as GuestUSize * 8, *word) };
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = hasher;
+        s_hasher_finalize(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0xe26d_4708_ece5_8da5);
+    }
+
+    #[test]
+    fn finalize_after_one_combined_word_matches_siphash_1_3() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        crate::state(&mut env).swift.execution_seed = (3, 4);
+        let hasher = guest_malloc(HASHER_SIZE).to_bits();
+        for (index, word) in hasher_state((3, 4), None).iter().enumerate() {
+            unsafe { crate::guest_write_u64(hasher + 8 + index as GuestUSize * 8, *word) };
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = hasher;
+        regs.x[1] = 1;
+        s_hasher_combine(&mut env, &mut regs);
+        regs.x[0] = hasher;
+        s_hasher_finalize(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0xd0b1_0525_aa5e_7773);
+    }
+
+    #[test]
+    fn finalize_of_a_null_hasher_returns_zero() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        s_hasher_finalize(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
 
     #[test]
     fn seeded_state_mixes_only_the_first_execution_seed_word() {

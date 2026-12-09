@@ -40,6 +40,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the size a block was requested with instead of a flat zero: the `malloc` family
   now keeps a pointer -> size table for every block it hands out, so heap gauges
   in Firebase Performance see real numbers (reported with Hill Climb Racing).
+- `Hasher.finalize()` completes the SipHash-1-3 pass (`compress` with the
+  tail-and-count word, `v2 ^= 0xff`, three closing rounds) and returns the packed
+  hash, so Swift hashing used by FirebaseSessions stops at the final symbol instead
+  of the first one (reported with Minion Rush).
+- A libxml2 subset in `crates/i2d64-hle/src/xml.rs` (`xmlNewDoc`, `xmlNewNode`,
+  `xmlNewChild`, `xmlNewProp`, `xmlDocSetRootElement`, `xmlDocDumpMemory` and the
+  `xmlFree*` family) builds documents in guest memory and serialises them, so ad
+  SDKs that assemble XML payloads no longer stop on `xmlNewDoc`
+  (reported with Hill Climb Racing).
+- Guest `stderr` is mirrored into the i2D64 log as `[guest stderr] …`, so the
+  assertion or allocator message printed just before `abort()` survives in the
+  crash report instead of vanishing with Android's own stderr.
 
 ### Fixed
 

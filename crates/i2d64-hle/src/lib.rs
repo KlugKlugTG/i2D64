@@ -44,6 +44,7 @@ mod android_gles;
 pub mod metal_vk;
 pub mod objc;
 pub mod swift;
+pub mod xml;
 
 /// All HLE state for one guest run. Stored in
 /// [Environment::hle_state]; the environment lock serializes access.
@@ -313,6 +314,7 @@ pub fn register_all(env: &mut Environment) {
     foundation::register(&mut tables);
     metal_vk::register(&mut tables);
     swift::register(&mut tables);
+    xml::register(&mut tables);
     #[cfg(target_os = "android")]
     android_gles::register(&mut tables);
     env.dyld.register_all(&tables);
