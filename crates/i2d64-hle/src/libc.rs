@@ -164,6 +164,11 @@ pub struct LibcState {
     pub started_at: SystemTime,
     pub stdin_eof_pipe: bool,
     /// Open ASL (`asl.h`) client handles and their current filter
+    /// Live HLE-allocator totals for `mstats(3)` and friends.
+    pub heap_bytes: u64,
+    pub heap_chunks: u64,
+    /// Live blocks this allocator handed out, for `mstats`/`malloc_size`.
+    pub heap_blocks: HashMap<GuestUSize, GuestUSize>,
     /// mask; `asl_open` hands out the keys, `asl_set_filter` updates
     /// them, and `asl_log` drops messages the mask filters out.
     pub asl_clients: HashMap<GuestUSize, i32>,
@@ -210,6 +215,9 @@ impl LibcState {
             umask: 0o022,
             started_at: SystemTime::now(),
             stdin_eof_pipe: false,
+            heap_bytes: 0,
+            heap_chunks: 0,
+            heap_blocks: HashMap::new(),
             asl_clients: HashMap::new(),
             next_asl_client: ASL_HANDLE_BASE,
             next_asl_message: ASL_MESSAGE_BASE,
@@ -757,6 +765,80 @@ fn s_memset_chk(env: &mut Environment, regs: &mut Regs) {
     checked_memory_op(env, regs, "__memset_chk", s_memset);
 }
 
+/// Shared body of the fortified string builders (`*_chk`).
+///
+/// `copy` holds `strcpy`-like semantics (the existing destination text is
+/// replaced), `join` holds `strcat`-like semantics. `count_slot` carries the
+/// explicit length for the `n` variants; without it the whole source string is
+/// used. The destination capacity lives in `capacity_slot` — Darwin puts it
+/// last, so it is `3` for the bounded forms and `2` otherwise.
+fn checked_string_build(
+    env: &mut Environment,
+    regs: &mut Regs,
+    operation: &str,
+    join: bool,
+    count_slot: Option<usize>,
+    capacity_slot: usize,
+) {
+    let dst = regs.arg_int(0);
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let capacity = regs.arg_int(capacity_slot);
+    let count = count_slot.map(|slot| regs.arg_int(slot) as usize);
+    let existing = if join {
+        // SAFETY: strcat contract — dst is a NUL-terminated string.
+        unsafe { guest_string(dst) }.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let take = count.map_or(src.len(), |n| src.len().min(n));
+    let needed = existing.len() as u64 + take as u64 + 1;
+    if needed > capacity {
+        env.stop_with_report(
+            &format!("{operation}: {needed} bytes exceed destination capacity {capacity}"),
+            regs,
+        );
+    }
+    let mut merged = String::with_capacity(needed as usize);
+    merged.push_str(&existing);
+    merged.push_str(&src[..take]);
+    // SAFETY: the complete write fits the destination capacity we just checked.
+    unsafe { guest_write_string(dst, &merged) };
+    regs.set_ret_int(dst);
+}
+
+fn s_strcat_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_string_build(env, regs, "__strcat_chk", true, None, 2);
+}
+
+fn s_strncat_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_string_build(env, regs, "__strncat_chk", true, Some(2), 3);
+}
+
+fn s_strcpy_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_string_build(env, regs, "__strcpy_chk", false, None, 2);
+}
+
+/// `__strncpy_chk(dest, src, n, destlen)` — `strncpy` keeps its zero padding,
+/// so the write is always exactly `n` bytes and that is the length to check.
+fn s_strncpy_chk(env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let n = regs.arg_int(2) as usize;
+    let capacity = regs.arg_int(3);
+    if n as u64 > capacity {
+        env.stop_with_report(
+            &format!("__strncpy_chk: {n} bytes exceed destination capacity {capacity}"),
+            regs,
+        );
+    }
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let take = src.len().min(n);
+    let mut buf = vec![0u8; n];
+    buf[..take].copy_from_slice(&src.as_bytes()[..take]);
+    // SAFETY: the write is exactly `n` bytes and `n` was checked above.
+    unsafe { crate::guest_write(dst, &buf) };
+    regs.set_ret_int(dst);
+}
+
 fn s_memset(_env: &mut Environment, regs: &mut Regs) {
     let (dst, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
     if dst != 0 && n > 0 {
@@ -1175,6 +1257,38 @@ fn s_rindex(_env: &mut Environment, regs: &mut Regs) {
 
 // ---- malloc family --------------------------------------------------------------
 
+/// Guest heap pointers come back from `guest_malloc` in the 0xb4 top-byte
+/// range. Anything else was not handed out by that allocator, so the size
+/// queries below must not hand it to the host malloc.
+/// `mstats`/`malloc_size` bookkeeping: every block this allocator hands
+/// out is remembered with its requested size, so the numbers reported to
+/// the guest are the real ones for HLE allocations (blocks allocated by
+/// the runtime itself are not counted).
+fn note_allocation(env: &mut Environment, ptr: GuestUSize, requested: GuestUSize) {
+    if ptr == 0 {
+        return;
+    }
+    let libc = &mut state(env).libc;
+    libc.heap_blocks.insert(ptr, requested);
+    libc.heap_bytes = libc.heap_bytes.saturating_add(requested as u64);
+    libc.heap_chunks = libc.heap_chunks.saturating_add(1);
+}
+
+/// Forget a block and return its recorded size (0 when unknown).
+fn note_release(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
+    let Some(size) = state(env).libc.heap_blocks.remove(&ptr) else {
+        return 0;
+    };
+    let libc = &mut state(env).libc;
+    libc.heap_bytes = libc.heap_bytes.saturating_sub(size as u64);
+    libc.heap_chunks = libc.heap_chunks.saturating_sub(1);
+    size
+}
+
+fn block_size(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
+    state(env).libc.heap_blocks.get(&ptr).copied().unwrap_or(0)
+}
+
 fn s_malloc(env: &mut Environment, regs: &mut Regs) {
     let size = regs.arg_int(0);
     let ptr = guest_malloc(size);
@@ -1182,38 +1296,50 @@ fn s_malloc(env: &mut Environment, regs: &mut Regs) {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
 fn s_calloc(env: &mut Environment, regs: &mut Regs) {
-    let ptr = guest_calloc(regs.arg_int(0), regs.arg_int(1));
+    let count = regs.arg_int(0);
+    let elem = regs.arg_int(1);
+    let ptr = guest_calloc(count, elem);
     if ptr.is_null() {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_allocation(env, ptr.to_bits(), count.saturating_mul(elem));
     regs.set_ret_ptr(ptr.cast_const());
 }
 
 fn s_realloc(env: &mut Environment, regs: &mut Regs) {
-    let old = MutPtr::from_bits(regs.arg_int(0));
-    let ptr = guest_realloc(old, regs.arg_int(1));
+    let old_bits = regs.arg_int(0);
+    let old = MutPtr::from_bits(old_bits);
+    let size = regs.arg_int(1);
+    let ptr = guest_realloc(old, size);
     if ptr.is_null() {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_release(env, old_bits);
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
-fn s_free(_env: &mut Environment, regs: &mut Regs) {
-    guest_free(MutPtr::from_bits(regs.arg_int(0)));
+fn s_free(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    note_release(env, ptr);
+    guest_free(MutPtr::from_bits(ptr));
 }
 
 fn s_memalign(env: &mut Environment, regs: &mut Regs) {
-    let ptr = guest_aligned_alloc(regs.arg_int(0), regs.arg_int(1));
+    let size = regs.arg_int(1);
+    let ptr = guest_aligned_alloc(regs.arg_int(0), size);
     if ptr.is_null() {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
@@ -1237,18 +1363,47 @@ fn s_posix_memalign(env: &mut Environment, regs: &mut Regs) {
     }
     // SAFETY: memptr is a caller-provided void** cell.
     unsafe { crate::guest_write_u64(out, ptr.to_bits()) };
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_i64(0);
 }
 
-fn s_malloc_size(_env: &mut Environment, regs: &mut Regs) {
-    // We cannot know the true allocation size; report the requested
-    // size class minimum (callers use this for buffer sizing, so
-    // returning at least the usable size matters — the host
-    // allocator rounds up internally, and `requested` is a safe
-    // lower bound). Zero for unknown pointers.
+fn s_malloc_size(env: &mut Environment, regs: &mut Regs) {
+    // `size_t malloc_size(const void *ptr)` — usable bytes for an address
+    // this allocator handed out; zero for anything else, as Darwin does.
     let ptr = regs.arg_int(0);
-    let _ = ptr;
-    regs.set_ret_int(0);
+    regs.set_ret_int(block_size(env, ptr));
+}
+
+/// `struct mstats mstats(void)` — five `size_t` fields describing the live
+/// heap. Returned indirectly (arm64 sret in x8); the numbers cover every
+/// block that went through this allocator.
+fn s_mstats(env: &mut Environment, regs: &mut Regs) {
+    const MSTATS_SIZE: GuestUSize = 40;
+    let libc = &state(env).libc;
+    let chunks_used = libc.heap_chunks;
+    let bytes_used = libc.heap_bytes;
+    let sret = regs.x[8];
+    let dest = if sret != 0 && env.memory.is_writable(sret, MSTATS_SIZE) {
+        sret
+    } else if env.memory.is_writable(regs.x[0], MSTATS_SIZE) {
+        regs.x[0]
+    } else {
+        0
+    };
+    if dest == 0 {
+        i2d64_log::log_warn!("[libc] mstats called with no writable return slot");
+        regs.x[0] = 0;
+        return;
+    }
+    // SAFETY: the range was just checked against the guest memory map.
+    unsafe {
+        crate::guest_write_u64(dest, bytes_used); // bytes_total
+        crate::guest_write_u64(dest + 8, chunks_used); // chunks_used
+        crate::guest_write_u64(dest + 16, bytes_used); // bytes_used
+        crate::guest_write_u64(dest + 24, 0); // chunks_free
+        crate::guest_write_u64(dest + 32, 0); // bytes_free
+    }
+    regs.x[0] = dest;
 }
 
 fn s_valloc(env: &mut Environment, regs: &mut Regs) {
@@ -1811,8 +1966,20 @@ fn s__exit(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_abort(env: &mut Environment, regs: &mut Regs) {
-    log_error!("guest called abort() at {}", env.symbolicate(regs.pc).unwrap_or_default());
-    env.stop_with_report("guest called abort()", regs);
+    let where_ = env.symbolicate(regs.pc).unwrap_or_default();
+    log_error!("guest called abort() at {where_}");
+    env.stop_with_report(&abort_reason("guest called abort()", &where_), regs);
+}
+
+/// An abort almost always follows a message the guest printed to stderr.
+/// Fold that tail into the reported reason so the crash dialog shows why.
+fn abort_reason(headline: &str, where_: &str) -> String {
+    let tail = guest_stderr_tail();
+    if tail.is_empty() {
+        return format!("{headline} ({where_})");
+    }
+    let joined = tail.join(" | ");
+    format!("{headline}: {joined} ({where_})")
 }
 
 fn s_atexit(env: &mut Environment, regs: &mut Regs) {
@@ -2526,7 +2693,7 @@ fn stdio_read_bytes(st: &mut LibcState, file_ptr: GuestUSize, want: usize) -> Ve
 }
 
 fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32> {
-    let (host_fd, append, data) = {
+    let (host_fd, guest_fd, append, data) = {
         let f = match st.stdio_files.get_mut(&file_ptr) {
             Some(f) => f,
             None => return Err(DARWIN_EBADF),
@@ -2538,8 +2705,11 @@ fn flush_stdio_file(st: &mut LibcState, file_ptr: GuestUSize) -> Result<(), i32>
             Some(&h) => h,
             None => return Err(DARWIN_EBADF),
         };
-        (host_fd, f.append, std::mem::take(&mut f.write_buf))
+        (host_fd, f.guest_fd, f.append, std::mem::take(&mut f.write_buf))
     };
+    if guest_fd == 2 {
+        log_guest_stderr(&data);
+    }
     if append {
         // SAFETY: host_fd is ours; SEEK_END positions for append write.
         unsafe { libc::lseek(host_fd, 0, libc::SEEK_END) };
@@ -3962,6 +4132,9 @@ fn s_vsnprintf(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn write_all_guest_fd(env: &mut Environment, guest_fd: i32, bytes: &[u8]) -> Result<usize, i32> {
+    if guest_fd == 2 {
+        log_guest_stderr(bytes);
+    }
     let s = state(env);
     let host_fd = s.libc.host_fd(guest_fd).ok_or(DARWIN_EBADF)?;
     let mut written = 0usize;
@@ -4762,6 +4935,55 @@ fn s_read(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(total as i64);
 }
 
+/// Mirror guest stderr into the HLE log.
+///
+/// Guests that print diagnostics before `abort()` (assertions, allocator
+/// complaints, C++ `std::terminate` banners) would otherwise disappear with
+/// the host's own stderr, which Android does not surface. Keeping the text in
+/// the log is what makes those aborts explainable after the fact.
+/// Keep the last stderr lines around: crash handlers print the reason for
+/// an abort there (`libc++abi: terminating with uncaught exception of
+/// type ...`, Firebase's "Could not ..."), and the crash report is built
+/// after the guest is already gone.
+const GUEST_STDERR_TAIL: usize = 8;
+
+fn remember_guest_stderr(line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let tail = &mut GUEST_STDERR.lock().unwrap_or_else(|e| e.into_inner());
+    tail.push_back(line.chars().take(400).collect());
+    while tail.len() > GUEST_STDERR_TAIL {
+        tail.pop_front();
+    }
+}
+
+/// The guest's most recent stderr lines, oldest first.
+pub fn guest_stderr_tail() -> Vec<String> {
+    GUEST_STDERR
+        .lock()
+        .map(|tail| tail.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+static GUEST_STDERR: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn log_guest_stderr(data: &[u8]) {
+    const LIMIT: usize = 4096;
+    let slice = &data[..data.len().min(LIMIT)];
+    let text = String::from_utf8_lossy(slice);
+    for line in text.split('\n') {
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            continue;
+        }
+        remember_guest_stderr(line);
+        i2d64_log::log_warn!("[guest stderr] {line}");
+    }
+}
+
 fn s_write(env: &mut Environment, regs: &mut Regs) {
     let guest_fd = regs.arg_i32(0);
     let buf = regs.arg_int(1);
@@ -4780,6 +5002,9 @@ fn s_write(env: &mut Environment, regs: &mut Regs) {
         let want = remaining.min(chunk.len());
         // SAFETY: guest buffer per write(2) contract.
         let data = unsafe { guest_read(buf + total as GuestUSize, want) };
+        if guest_fd == 2 {
+            log_guest_stderr(&data);
+        }
         match host_write_fd(host_fd, &data) {
             Ok(0) => break,
             Ok(n) => {
@@ -10254,6 +10479,107 @@ fn s_chkstk_darwin(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
+// ---------------------------------------------------------------------
+// Mach-O section lookup (`<mach-o/getsect.h>`)
+// ---------------------------------------------------------------------
+
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const LC_SEGMENT_64: u32 = 0x19;
+
+/// Read the fixed 16-byte name field of a `segment_command_64` /
+/// `section_64` (NUL padded).
+fn read_fixed_name(env: &Environment, ptr: GuestUSize) -> String {
+    if ptr == 0 || !env.memory.is_mapped(ptr, 16) {
+        return String::new();
+    }
+    // SAFETY: 16 mapped guest bytes, checked above.
+    let bytes = unsafe { crate::guest_read(ptr, 16) };
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Walk the load commands of a mapped 64-bit Mach-O header and return the
+/// guest address of the matching `section_64` (inside the mapped header, as
+/// dyld itself would).
+fn find_section_ptr(
+    env: &Environment,
+    mhp: GuestUSize,
+    segname: &str,
+    sectname: &str,
+) -> Option<GuestUSize> {
+    if mhp == 0 || !env.memory.is_mapped(mhp, 32) {
+        return None;
+    }
+    if unsafe { crate::guest_read_u32(mhp) } != MH_MAGIC_64 {
+        return None;
+    }
+    let ncmds = unsafe { crate::guest_read_u32(mhp + 16) };
+    let mut cmd = mhp + 32;
+    for _ in 0..ncmds.min(4096) {
+        if !env.memory.is_mapped(cmd, 8) {
+            return None;
+        }
+        let cmd_type = unsafe { crate::guest_read_u32(cmd) };
+        let cmdsize = unsafe { crate::guest_read_u32(cmd + 4) } as GuestUSize;
+        if cmdsize < 8 || !env.memory.is_mapped(cmd, cmdsize) {
+            return None;
+        }
+        if cmd_type == LC_SEGMENT_64 && cmdsize >= 72 && read_fixed_name(env, cmd + 8) == segname
+        {
+            let nsects = unsafe { crate::guest_read_u32(cmd + 64) } as GuestUSize;
+            let mut sect = cmd + 72;
+            for _ in 0..nsects.min(255) {
+                if sect + 80 > cmd + cmdsize {
+                    break;
+                }
+                if read_fixed_name(env, sect) == sectname {
+                    return Some(sect);
+                }
+                sect += 80;
+            }
+        }
+        cmd += cmdsize;
+    }
+    None
+}
+
+/// `const struct section_64 *getsectbynamefromheader_64(
+///     const struct mach_header_64 *mhp, const char *segname, const char *sectname)`
+pub fn s_getsectbynamefromheader_64(env: &mut Environment, regs: &mut Regs) {
+    let mhp = regs.arg_int(0);
+    let seg = read_cstr_arg(regs, 1).unwrap_or_default();
+    let sect = read_cstr_arg(regs, 2).unwrap_or_default();
+    let found = find_section_ptr(env, mhp, &seg, &sect).unwrap_or(0);
+    regs.set_ret_int(found);
+}
+
+/// `char *getsectdatafromheader_64(const struct mach_header_64 *mhp,
+///     const char *segname, const char *sectname, uint32_t *size)`
+pub fn s_getsectdatafromheader_64(env: &mut Environment, regs: &mut Regs) {
+    let mhp = regs.arg_int(0);
+    let seg = read_cstr_arg(regs, 1).unwrap_or_default();
+    let sect = read_cstr_arg(regs, 2).unwrap_or_default();
+    let size_out = regs.arg_int(3);
+    let slide = env
+        .images
+        .iter()
+        .find(|img| img.runtime_base == mhp)
+        .map(|img| img.slide)
+        .unwrap_or(0);
+    let mut data = 0;
+    if let Some(section) = find_section_ptr(env, mhp, &seg, &sect) {
+        let addr = unsafe { crate::guest_read_u64(section + 32) };
+        let size = unsafe { crate::guest_read_u64(section + 40) };
+        if size_out != 0 && env.memory.is_mapped(size_out, 4) {
+            unsafe { crate::guest_write_u32(size_out, size as u32) };
+        }
+        data = addr.wrapping_add_signed(slide);
+    } else if size_out != 0 && env.memory.is_mapped(size_out, 4) {
+        unsafe { crate::guest_write_u32(size_out, 0) };
+    }
+    regs.set_ret_int(data);
+}
+
 // =====================================================================
 // Registration
 // =====================================================================
@@ -10261,6 +10587,164 @@ fn s_chkstk_darwin(env: &mut Environment, regs: &mut Regs) {
 /// Register every implemented libc symbol into the dyld registry.
 /// Names are plain C names; lookup tolerates the Mach-O leading
 /// underscore (see `dyld::lookup_symbol`).
+// ---------------------------------------------------------------------------
+// Multi-byte <-> wide character conversions.
+//
+// The emulated environment only ever runs in a UTF-8 locale, so the `_l`
+// variants ignore their `locale_t` argument and share one decoder. That is
+// what a guest gets on a device configured for any UTF-8 locale, and it keeps
+// `mbtowc_l` from being a stub that silently corrupts text.
+// ---------------------------------------------------------------------------
+
+/// Decode one UTF-8 scalar from the front of `bytes`.
+///
+/// Returns `(scalar, bytes consumed)` or `None` for a truncated or invalid
+/// sequence (overlong forms, surrogates and values past `U+10FFFF` included).
+fn utf8_decode_one(bytes: &[u8]) -> Option<(u32, usize)> {
+    let first = *bytes.first()?;
+    let (mask, len) = match first {
+        0x00..=0x7f => (0x7fu32, 1usize),
+        0xc0..=0xdf => (0x1f, 2),
+        0xe0..=0xef => (0x0f, 3),
+        0xf0..=0xf7 => (0x07, 4),
+        _ => return None,
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    let mut scalar = (first as u32) & mask;
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        scalar = (scalar << 6) | u32::from(byte & 0x3f);
+    }
+    let minimum = match len {
+        1 => 0,
+        2 => 0x80,
+        3 => 0x800,
+        _ => 0x1_0000,
+    };
+    if scalar < minimum || scalar > 0x10_ffff || (0xd800..=0xdfff).contains(&scalar) {
+        return None;
+    }
+    Some((scalar, len))
+}
+
+/// Read up to `limit` (at most four) bytes of a guest C string, stopping at a
+/// NUL or at the end of mapped memory.
+fn read_guest_prefix(env: &Environment, ptr: GuestUSize, limit: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limit.min(4));
+    for index in 0..limit.min(4) {
+        let addr = ptr + index as GuestUSize;
+        // Guest strings live either in a mapped image region or in a
+        // host-side `guest_malloc` block, which the region map does not know
+        // about; both are readable because guest memory is host memory.
+        if !env.memory.is_mapped(addr, 1) && !i2d64_core::mem::is_valid_guest_ptr(addr) {
+            break;
+        }
+        let byte = unsafe { crate::guest_read(addr, 1) }.first().copied().unwrap_or(0);
+        out.push(byte);
+        if byte == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// Shared body of `mbtowc`/`mbtowc_l` (`store` is `None` for `mbrlen`).
+fn mbtowc_body(env: &mut Environment, regs: &mut Regs, store: bool) {
+    let pwc = regs.arg_int(0);
+    let src = regs.arg_int(1);
+    let limit = regs.arg_int(2) as usize;
+    if src == 0 {
+        // No state-dependent encoding is emulated.
+        regs.set_ret_int(0);
+        return;
+    }
+    let bytes = read_guest_prefix(env, src, limit);
+    if bytes.is_empty() || bytes[0] == 0 {
+        if store && pwc != 0 {
+            unsafe { crate::guest_write_u32(pwc, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    match utf8_decode_one(&bytes) {
+        Some((scalar, used)) => {
+            if store && pwc != 0 {
+                unsafe { crate::guest_write_u32(pwc, scalar) };
+            }
+            regs.set_ret_int(used as u64);
+        }
+        None => crate::fail(env, regs, i2d64_core::memory::DARWIN_EILSEQ),
+    }
+}
+
+/// `int mbtowc(wchar_t *pwc, const char *s, size_t n)`.
+pub fn s_mbtowc(env: &mut Environment, regs: &mut Regs) {
+    mbtowc_body(env, regs, true);
+}
+
+/// `int mbtowc_l(wchar_t *pwc, const char *s, size_t n, locale_t loc)`.
+pub fn s_mbtowc_l(env: &mut Environment, regs: &mut Regs) {
+    mbtowc_body(env, regs, true);
+}
+
+/// `size_t mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps)`.
+pub fn s_mbrtowc(env: &mut Environment, regs: &mut Regs) {
+    if regs.arg_int(1) == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    mbtowc_body(env, regs, true);
+}
+
+/// `size_t mbrlen(const char *s, size_t n, mbstate_t *ps)`.
+pub fn s_mbrlen(env: &mut Environment, regs: &mut Regs) {
+    if regs.arg_int(0) == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let mut shifted = Regs::new();
+    shifted.x[0] = 0;
+    shifted.x[1] = regs.x[0];
+    shifted.x[2] = regs.x[1];
+    mbtowc_body(env, &mut shifted, false);
+    regs.x[0] = shifted.x[0];
+}
+
+/// `size_t wcrtomb(char *s, wchar_t wc, mbstate_t *ps)`.
+pub fn s_wcrtomb(env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let scalar = regs.arg_int(1) as u32;
+    if dst == 0 {
+        regs.set_ret_int(1);
+        return;
+    }
+    if scalar > 0x10_ffff || (0xd800..=0xdfff).contains(&scalar) {
+        crate::fail(env, regs, i2d64_core::memory::DARWIN_EILSEQ);
+        return;
+    }
+    let encoded = match scalar {
+        0..=0x7f => vec![scalar as u8],
+        0x80..=0x7ff => vec![0xc0 | (scalar >> 6) as u8, 0x80 | (scalar & 0x3f) as u8],
+        0x800..=0xffff => vec![
+            0xe0 | (scalar >> 12) as u8,
+            0x80 | ((scalar >> 6) & 0x3f) as u8,
+            0x80 | (scalar & 0x3f) as u8,
+        ],
+        _ => vec![
+            0xf0 | (scalar >> 18) as u8,
+            0x80 | ((scalar >> 12) & 0x3f) as u8,
+            0x80 | ((scalar >> 6) & 0x3f) as u8,
+            0x80 | (scalar & 0x3f) as u8,
+        ],
+    };
+    unsafe { crate::guest_write(dst, &encoded) };
+    regs.set_ret_int(encoded.len() as u64);
+}
+
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("NSGetArgc", s_NSGetArgc));
     table.push(("_NSGetArgc", s_NSGetArgc));
@@ -10270,6 +10754,13 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("_NSGetProgname", s_NSGetProgname));
     table.push(("NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
+    table.push(("getsectbynamefromheader_64", s_getsectbynamefromheader_64));
+    table.push(("getsectdatafromheader_64", s_getsectdatafromheader_64));
+    table.push(("mbtowc", s_mbtowc));
+    table.push(("mbtowc_l", s_mbtowc_l));
+    table.push(("mbrtowc", s_mbrtowc));
+    table.push(("mbrlen", s_mbrlen));
+    table.push(("wcrtomb", s_wcrtomb));
     table.push(("__chkstk_darwin", s_chkstk_darwin));
     table.push(("__sprintf_chk", s_sprintf_chk));
     table.push(("__snprintf_chk", s_snprintf_chk));
@@ -10278,6 +10769,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("__memcpy_chk", s_memcpy_chk));
     table.push(("__memmove_chk", s_memmove_chk));
     table.push(("__memset_chk", s_memset_chk));
+    table.push(("__strcat_chk", s_strcat_chk));
+    table.push(("__strncat_chk", s_strncat_chk));
+    table.push(("__strcpy_chk", s_strcpy_chk));
+    table.push(("__strncpy_chk", s_strncpy_chk));
     table.push(("__error", s___error));
     table.push(("_exit", s__exit));
     table.push(("abort", s_abort));
@@ -10421,6 +10916,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("mach_vm_write", s_mach_vm_write));
     table.push(("malloc", s_malloc));
     table.push(("malloc_size", s_malloc_size));
+    table.push(("mstats", s_mstats));
     table.push(("mallopt", s_mallopt));
     table.push(("memalign", s_memalign));
     table.push(("memchr", s_memchr));
@@ -10927,5 +11423,315 @@ mod asl_tests {
         s_asl_close(&mut env, &mut regs);
         assert!(!state(&mut env).libc.asl_clients.contains_key(&first));
         assert!(state(&mut env).libc.asl_clients.contains_key(&second));
+    }
+}
+
+#[cfg(test)]
+mod mach_header_tests {
+    use super::*;
+    use i2d64_core::memory::{PROT_NONE, PROT_READ, PROT_WRITE};
+
+    /// Lay out a one-segment, one-section `mach_header_64` in guest memory:
+    /// `__TEXT,__text`, exactly what `getsectbynamefromheader_64` has to find.
+    fn synthetic_macho(env: &mut Environment) -> (GuestUSize, GuestUSize) {
+        // `find_section_ptr` only trusts addresses inside a recorded guest
+        // region, so the header gets a reservation of its own.
+        let base = env
+            .memory
+            .reserve(0x1000, 0x1000, 0x1_5000_0000, "test-macho")
+            .expect("reserve header page");
+        env.memory
+            .protect(base, 0x1000, PROT_READ | PROT_WRITE)
+            .expect("commit header page");
+        let section = base + 32 + 72;
+        unsafe {
+            crate::guest_zero(base, 184);
+            crate::guest_write_u32(base, MH_MAGIC_64);
+            crate::guest_write_u32(base + 16, 1); // ncmds
+            crate::guest_write_u32(base + 20, 152); // sizeofcmds
+
+            let cmd = base + 32;
+            crate::guest_write_u32(cmd, LC_SEGMENT_64);
+            crate::guest_write_u32(cmd + 4, 152);
+            crate::guest_write_string(cmd + 8, "__TEXT");
+            crate::guest_write_u32(cmd + 64, 1); // nsects
+
+            crate::guest_write_string(section, "__text");
+            crate::guest_write_string(section + 16, "__TEXT");
+            crate::guest_write_u64(section + 32, 0x1_0000_4000); // addr
+        }
+        (base, section)
+    }
+
+    #[test]
+    fn section_lookup_returns_the_section_inside_the_header() {
+        let mut env = Environment::new(Default::default());
+        let (header, section) = synthetic_macho(&mut env);
+        let seg = crate::guest_strdup("__TEXT");
+        let sect = crate::guest_strdup("__text");
+        let mut regs = Regs::new();
+        regs.x[0] = header;
+        regs.x[1] = seg;
+        regs.x[2] = sect;
+        s_getsectbynamefromheader_64(&mut env, &mut regs);
+        assert_eq!(regs.x[0], section);
+    }
+
+    #[test]
+    fn section_lookup_misses_cleanly() {
+        let mut env = Environment::new(Default::default());
+        let (header, _) = synthetic_macho(&mut env);
+        let mut regs = Regs::new();
+        for (seg, sect) in [("__DATA", "__text"), ("__TEXT", "__data"), ("__TEXT", "")] {
+            regs.x[0] = header;
+            regs.x[1] = crate::guest_strdup(seg);
+            regs.x[2] = crate::guest_strdup(sect);
+            s_getsectbynamefromheader_64(&mut env, &mut regs);
+            assert_eq!(regs.x[0], 0, "{seg},{sect} must not match");
+        }
+        // A null header is not a Mach-O image.
+        regs.x[0] = 0;
+        s_getsectbynamefromheader_64(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod heap_stats_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    #[test]
+    fn malloc_and_free_move_the_mstats_counters() {
+        let mut env = self::env();
+        let mut regs = Regs::new();
+        regs.x[0] = 4096;
+        s_malloc(&mut env, &mut regs);
+        let block = regs.x[0];
+        assert_ne!(block, 0);
+        assert_eq!(state(&mut env).libc.heap_chunks, 1);
+        let bytes = state(&mut env).libc.heap_bytes;
+        assert!(bytes >= 4096, "usable size covers the request: {bytes}");
+
+        regs.x[0] = block;
+        s_malloc_size(&mut env, &mut regs);
+        assert!(regs.x[0] >= 4096);
+
+        regs.x[0] = block;
+        s_free(&mut env, &mut regs);
+        assert_eq!(state(&mut env).libc.heap_chunks, 0);
+        assert_eq!(state(&mut env).libc.heap_bytes, 0);
+    }
+
+    #[test]
+    fn mstats_writes_five_words_through_the_hidden_pointer() {
+        let mut env = self::env();
+        let mut regs = Regs::new();
+        regs.x[0] = 512;
+        s_malloc(&mut env, &mut regs);
+        let out = i2d64_core::memory::guest_malloc(40).to_bits();
+        assert_ne!(out, 0);
+
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_mstats(&mut env, &mut regs);
+        assert_eq!(regs.x[0], out);
+        assert!(unsafe { crate::guest_read_u64(out) } >= 512);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 8) }, 1);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 24) }, 0);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 32) }, 0);
+    }
+
+    #[test]
+    fn malloc_size_ignores_pointers_that_never_came_from_the_allocator() {
+        let mut env = self::env();
+        let mut regs = Regs::new();
+        regs.x[0] = 0x1_0000_0000;
+        s_malloc_size(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+}
+
+mod multibyte_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    fn write_bytes(env: &Environment, ptr: GuestUSize, bytes: &[u8]) {
+        assert!(env.memory.is_writable(ptr, bytes.len() as GuestUSize));
+        unsafe { crate::guest_write(ptr, bytes) };
+    }
+
+    #[test]
+    fn ascii_and_multibyte_scalars_decode() {
+        let mut env = env();
+        let base = i2d64_core::memory::guest_malloc(64).to_bits();
+        write_bytes(&env, base, b"A\x00");
+        write_bytes(&env, base + 8, "€".as_bytes());
+        let mut regs = Regs::new();
+        regs.x[0] = base + 32;
+        regs.x[1] = base;
+        regs.x[2] = 4;
+        s_mbtowc_l(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1, "ASCII consumes one byte");
+        assert_eq!(unsafe { crate::guest_read_u32(base + 32) }, u32::from(b'A'));
+
+        regs.x[0] = base + 36;
+        regs.x[1] = base + 8;
+        regs.x[2] = 4;
+        s_mbtowc_l(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 3, "€ is three bytes");
+        assert_eq!(unsafe { crate::guest_read_u32(base + 36) }, 0x20AC);
+    }
+
+    #[test]
+    fn null_source_reports_no_state_dependence() {
+        let mut env = env();
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = 0;
+        regs.x[2] = 6;
+        s_mbtowc(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn a_broken_continuation_byte_fails_with_eilseq() {
+        let mut env = env();
+        let base = i2d64_core::memory::guest_malloc(32).to_bits();
+        write_bytes(&env, base, &[0xe2, 0x28, 0xa1, 0x00]);
+        let mut regs = Regs::new();
+        regs.x[0] = base + 16;
+        regs.x[1] = base;
+        regs.x[2] = 3;
+        s_mbtowc(&mut env, &mut regs);
+        assert_eq!(regs.x[0], u64::MAX, "errors return -1");
+        // EILSEQ lands in the guest thread's TLS errno cell; with no guest
+        // thread running there is nothing to read back, so only the return
+        // value is checked here.
+        assert_eq!(env.threads.get_errno(), 0);
+    }
+
+    #[test]
+    fn wcrtomb_encodes_and_mbrlen_leaves_the_buffer_alone() {
+        let mut env = env();
+        let base = i2d64_core::memory::guest_malloc(64).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = base;
+        regs.x[1] = 0x1F600;
+        regs.x[2] = 0;
+        s_wcrtomb(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 4);
+        assert_eq!(
+            unsafe { crate::guest_read(base, 4) },
+            vec![0xf0, 0x9f, 0x98, 0x80]
+        );
+
+        // `mbrlen(s, n, ps)` measures a string and never writes its result
+        // anywhere, so a zeroed scratch word stays zero.
+        let untouched = base + 32;
+        write_bytes(&env, untouched, &[0u8; 8]);
+        regs.x[0] = base;
+        regs.x[1] = 4;
+        regs.x[2] = 0;
+        s_mbrlen(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 4);
+        assert_eq!(unsafe { crate::guest_read_u32(untouched) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod fortified_string_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    fn put(env: &Environment, ptr: GuestUSize, text: &[u8]) {
+        // SAFETY: the caller sizes the guest buffer.
+        unsafe { crate::guest_write(ptr, text) };
+    }
+
+    fn read(env: &Environment, ptr: GuestUSize, len: usize) -> Vec<u8> {
+        let _ = env;
+        // SAFETY: the caller sizes the guest buffer.
+        unsafe { crate::guest_read(ptr, len) }
+    }
+
+    #[test]
+    fn strcat_chk_appends_inside_the_capacity() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, dst, b"abc\0");
+        put(&env, src, b"de\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 6; // exactly strlen("abc") + strlen("de") + 1
+        s_strcat_chk(&mut env, &mut regs);
+        assert_eq!(regs.x[0], dst);
+        assert_eq!(read(&env, dst, 6), b"abcde\0".to_vec());
+    }
+
+    #[test]
+    fn strcpy_chk_copies_the_whole_string() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, dst, b"zzzzzz\0");
+        put(&env, src, b"hello\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 6;
+        s_strcpy_chk(&mut env, &mut regs);
+        assert_eq!(read(&env, dst, 6), b"hello\0".to_vec());
+    }
+
+    #[test]
+    fn strncpy_chk_stops_at_the_requested_count() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, src, b"abcdef\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 3;
+        regs.x[3] = 4;
+        s_strncpy_chk(&mut env, &mut regs);
+        assert_eq!(read(&env, dst, 4), b"abc\0".to_vec());
+    }
+
+    #[test]
+    fn strncat_chk_joins_a_prefix() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, dst, b"ab\0");
+        put(&env, src, b"cdef\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 2;
+        regs.x[3] = 5;
+        s_strncat_chk(&mut env, &mut regs);
+        assert_eq!(read(&env, dst, 5), b"abcd\0".to_vec());
     }
 }

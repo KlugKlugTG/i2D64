@@ -27,9 +27,18 @@ clearly — nothing silently fakes success (unless the opt-in
   `Settings::ios_version`; the OS build string stays a fixed placeholder.
 - `NSException` cannot unwind: `raise` logs the exception name and
   formatted reason and returns to the caller.
+- libxml2 is a builder-only subset (`crates/i2d64-hle/src/xml.rs`). Documents
+  created by `xmlNewDoc` are opaque to the guest, parsing entry points
+  (`xmlReadMemory`, XPath, `xmlTextReader*`) stay unimplemented.
 - `pthread` functions are not yet registered (the pthread module
   lands with threading support). Guest code calling them hits the
   unimplemented path.
+- `libxml2` is a builder-only subset (`crates/i2d64-hle/src/xml.rs`):
+  `xmlNewDoc`, `xmlNewNode`, `xmlNewChild`, `xmlAddChild`, the property
+  setters, the content setters, `xmlNodeDump` and `xmlDocDumpMemory*`.
+  Documents the guest builds get serialised back to text; parsing
+  (`xmlReadMemory`, XPath, schemas) is not implemented, and `xmlDocDumpMemory`
+  always emits UTF-8 regardless of the requested encoding.
 
 ## Processes & signals
 
@@ -41,6 +50,24 @@ clearly — nothing silently fakes success (unless the opt-in
   `128 + signo` (SIGABRT writes a crash report instead).
 - Byte-range record locking (`F_GETLK`/`F_SETLK`) returns ENOSYS.
 - `sigsuspend` returns EINTR immediately (no signal can wake it).
+
+## Swift
+
+- `libswiftCore` and `libswift_Concurrency` are routed to HLE, so only the
+  non-inlinable stdlib entry points can be answered. `Hasher.init()` and
+  `Hasher.init(_seed:)` are implemented (`crates/i2d64-hle/src/swift.rs`) and
+  write the frozen 72-byte `Hasher` layout that the app's inlined `combine` /
+  `finalize` code reads. The execution seed is our own random value (zeros when
+  `SWIFT_DETERMINISTIC_HASHING=1`), so hash values are stable within a run but do
+  not match Apple's.
+- `Hasher.combine(_:)` and `Hasher.finalize()` are implemented too, so a hasher
+  can be driven entirely through HLE. Hashes are computed exactly like the
+  stdlib (SipHash-1-3 over the tail-and-byte-count word), so they still differ
+  from Apple's only through the execution seed.
+- `Hasher.finalize()` and `Hasher.combine(_:)` follow the stdlib schedule, but
+  `String.append` of more than seven bytes hits the multi-byte `_TailBuffer`
+  path, which is not modelled; shorter appends are.
+- Any other `$s...` symbol still stops the run as unimplemented.
 
 ## C++ runtime
 

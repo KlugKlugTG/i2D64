@@ -2242,13 +2242,26 @@ fn hm_nsobject_conforms_to_protocol(
 }
 
 /// `format` plus its variadic arguments, the way the guest passed them.
+/// Text of an `NSString` argument (literals, HLE-allocated strings) or,
+/// failing that, of a plain C string. Exception names and formats are
+/// object pointers, so treating them as `char *` would print garbage.
+fn nsstring_or_cstring(env: &mut Environment, ptr: GuestUSize) -> Option<String> {
+    if ptr < 0x10000 {
+        return None;
+    }
+    if let Some(text) = crate::state(env).objc.read_nsstring(ptr) {
+        return Some(text);
+    }
+    crate::guest_cstring(env, ptr)
+}
+
 fn format_guest_message(
     env: &mut Environment,
     regs: &Regs,
     fmt_ptr: GuestUSize,
     extra_named_slots: usize,
 ) -> String {
-    let Some(fmt) = crate::guest_string_checked(env, fmt_ptr) else {
+    let Some(fmt) = nsstring_or_cstring(env, fmt_ptr) else {
         return String::new();
     };
     let mut va = i2d64_core::abi::VariadicArgs::after_named(regs, extra_named_slots);
@@ -2265,7 +2278,7 @@ fn hm_nsexception_raise_format(
     _receiver: GuestUSize,
     _sel: &str,
 ) {
-    let name = crate::guest_string_checked(env, regs.x[2])
+    let name = nsstring_or_cstring(env, regs.x[2])
         .unwrap_or_else(|| "NSException".to_string());
     let reason = format_guest_message(env, regs, regs.x[3], 0);
     log_warn!("[objc] guest raised {name}: {reason} (no unwinder; returning to the caller)");
@@ -2280,9 +2293,9 @@ fn hm_nsexception_raise_format_arguments(
     _receiver: GuestUSize,
     _sel: &str,
 ) {
-    let name = crate::guest_string_checked(env, regs.x[2])
+    let name = nsstring_or_cstring(env, regs.x[2])
         .unwrap_or_else(|| "NSException".to_string());
-    let fmt = crate::guest_string_checked(env, regs.x[3]).unwrap_or_default();
+    let fmt = nsstring_or_cstring(env, regs.x[3]).unwrap_or_default();
     let mut va = i2d64_core::abi::VariadicArgs::from_pointer(regs.x[4]);
     let bytes = crate::libc::format_bytes(fmt.as_bytes(), &mut va);
     let reason = String::from_utf8_lossy(&bytes);
@@ -2314,16 +2327,22 @@ fn hm_nsexception_raise(
     receiver: GuestUSize,
     _sel: &str,
 ) {
-    let (name, reason) = match crate::state(env).objc.objects.get(&receiver) {
-        Some(entry) => (
+    let is_exception = crate::state(env)
+        .objc
+        .objects
+        .get(&receiver)
+        .is_some_and(|entry| entry.class_name == "NSException");
+    let (name, reason) = if is_exception {
+        let entry = &crate::state(env).objc.objects[&receiver];
+        (
             entry.props.get("name").copied().unwrap_or(0),
             entry.props.get("reason").copied().unwrap_or(0),
-        ),
-        None => (0, 0),
+        )
+    } else {
+        (0, 0)
     };
-    let name = crate::guest_string_checked(env, name)
-        .unwrap_or_else(|| "NSException".to_string());
-    let reason = crate::guest_string_checked(env, reason).unwrap_or_default();
+    let name = nsstring_or_cstring(env, name).unwrap_or_else(|| "NSException".to_string());
+    let reason = nsstring_or_cstring(env, reason).unwrap_or_default();
     log_warn!("[objc] guest raised {name}: {reason} (no unwinder; returning to the caller)");
     regs.set_ret_int(0);
 }

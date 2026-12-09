@@ -257,6 +257,9 @@ pub const DARWIN_EACCES: i32 = 13;
 /// Darwin `EINTR`.
 pub const DARWIN_EINTR: i32 = 4;
 
+/// Darwin `EILSEQ` — invalid multi-byte sequence.
+pub const DARWIN_EILSEQ: i32 = 92;
+
 /// Guest `malloc` (host allocator; see module docs).
 /// Uses `calloc` so uninitialized struct fields in C++/ObjC guest heap
 /// objects never read recycled Android Scudo heap garbage.
@@ -466,6 +469,25 @@ impl MemoryManager {
         self.regions
             .iter()
             .any(|r| r.contains(addr, len) || r.contains(untagged, len))
+    }
+
+    /// True when `[addr, addr + len)` is mapped *and* writable.
+    ///
+    /// A reservation (`MAP_NORESERVE`, no permissions) is address space
+    /// only: touching it would fault, so callers that write to a
+    /// guest-supplied buffer must ask this instead of `is_mapped`.
+    pub fn is_writable(&self, addr: GuestUSize, len: GuestUSize) -> bool {
+        let untagged = addr & 0x0000_ffff_ffff_ffff;
+        match self.region_containing(addr) {
+            Some(region) => {
+                region.prot & PROT_WRITE != 0
+                    && (region.contains(addr, len) || region.contains(untagged, len))
+            }
+            // HLE allocations (`guest_malloc`) live in host memory that is
+            // not part of the guest region map; fall back to the pointer
+            // sanity check the write helpers use.
+            None => crate::mem::is_valid_guest_ptr(addr),
+        }
     }
 
     fn record(&mut self, base: GuestUSize, size: GuestUSize, prot: i32, label: &str) {

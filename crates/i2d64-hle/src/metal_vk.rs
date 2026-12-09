@@ -17,7 +17,7 @@ use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
-use i2d64_log::log_info;
+use i2d64_log::{log_info, log_warn};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1294,6 +1294,10 @@ fn hm_eaglcontext_init(env: &mut Environment, regs: &mut Regs, recv: GuestUSize,
             regs.set_ret_int(recv);
             return;
         }
+        log_info!(
+            "EAGLContext initWithAPI:{api} -> software rasterizer (ES3 would use the native GLES bridge)",
+            api = regs.x[2]
+        );
     }
     graphics.current_eagl_ctx = recv;
     regs.set_ret_int(recv);
@@ -1361,8 +1365,17 @@ fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestU
         if let Some(context) = graphics.android_gles.get_mut(&_recv) {
             let stored = graphics.current_eagl_ctx == _recv
                 && context.allocate_drawable(regs.x[2] as u32, scale);
+            log_info!(
+                "renderbufferStorage:fromDrawable: layer={:#x} scale={scale} -> {stored}",
+                regs.x[2]
+            );
             regs.set_ret_int(u64::from(stored));
             return;
+        }
+        if regs.x[2] == 0 {
+            log_warn!(
+                "renderbufferStorage:fromDrawable: got a null drawable, so the software rasterizer keeps its fixed size"
+            );
         }
     }
     regs.set_ret_int(1);
@@ -1389,8 +1402,26 @@ fn hm_eaglcontext_present(env: &mut Environment, regs: &mut Regs, _recv: GuestUS
             fb.present_frame();
         }
     }
+    let frame = SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed) + 1;
     SESSION_GUEST_PRESENTED.store(true, Ordering::Release);
-    SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
+    if frame == 1 || frame % 300 == 0 {
+        let (drawn, size) = {
+            let gfx = &crate::state(env).graphics;
+            (
+                gfx.draw_calls,
+                display_buffer()
+                    .lock()
+                    .map(|fb| (fb.width, fb.height))
+                    .unwrap_or((0, 0)),
+            )
+        };
+        log_info!(
+            "presentRenderbuffer: frame {frame} ({} draw calls so far, framebuffer {}x{})",
+            drawn,
+            size.0,
+            size.1
+        );
+    }
     regs.set_ret_int(1);
 }
 

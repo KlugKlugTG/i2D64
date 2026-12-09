@@ -14,8 +14,67 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a live Logs tab, and an About tab with native-core info.
 - Rust-gear launcher icon (adaptive icon + legacy densities).
 - JNI bridge (`NativeBridge`) exposing scan/inspect/settings/logs to the UI.
+- Full GCD queue surface: `dispatch_set_target_queue`, `dispatch_queue_create_with_target`,
+  `dispatch_queue_get_label`, `dispatch_queue_set_specific`/`dispatch_get_specific`,
+  barriers, `dispatch_apply`, `dispatch_activate` and the queue assertions. Everything
+  async still drains on the serialized main queue, so ordering is unchanged.
+- Guarded C-string reads (`guest_cstring`) that also accept host-side allocations, so
+  queue labels and exception names coming from plain `malloc` memory are read correctly.
+- Stable dev signing key (`android/keystore/i2d64-dev.jks`) plus a rising `versionCode`
+  from CI, so a freshly downloaded APK installs over the previous build and keeps data.
+- Swift stdlib coverage in `crates/i2d64-hle/src/swift.rs`: `Hasher.init()` and
+  `Hasher.init(_seed:)` fill the frozen 72-byte hasher state (SipHash-1-3 keyed by the
+  execution seed), so Swift code that hashes stops crashing on a missing
+  `$ss6HasherV…` symbol (reported with Minion Rush / FirebaseSessions).
+- `getsectbynamefromheader_64` / `getsectdatafromheader_64` walk the Mach-O header in
+  guest memory and return the matching `section_64` (or its loaded address and size),
+  and `pthread_mutexattr_setprotocol` is accepted, so Unity and TQUIC startup no
+  longer stops on those symbols.
+- `Hasher.combine(_ value: UInt)` now folds words into the `Hasher` block with the
+  real SipHash-1-3 schedule (`_TailBuffer.append` + `_State.compress`), so a hasher
+  that is partly updated by inlined guest code and partly through HLE produces the
+  same state either way (reported with Minion Rush / Bad Piggies).
+- UTF-8 multibyte conversions (`mbtowc`, `mbtowc_l`, `mbrtowc`, `mbrlen`, `wcrtomb`)
+  for the single emulated UTF-8 locale (reported with My Talking Tom / TQUIC).
+- `mstats(3)` reports the HLE allocator's live totals, and `malloc_size(3)` returns
+  the size a block was requested with instead of a flat zero: the `malloc` family
+  now keeps a pointer -> size table for every block it hands out, so heap gauges
+  in Firebase Performance see real numbers (reported with Hill Climb Racing).
+- `Hasher.finalize()` completes the SipHash-1-3 pass (`compress` with the
+  tail-and-count word, `v2 ^= 0xff`, three closing rounds) and returns the packed
+  hash, so Swift hashing used by FirebaseSessions stops at the final symbol instead
+  of the first one (reported with Minion Rush).
+- A libxml2 subset in `crates/i2d64-hle/src/xml.rs` (`xmlNewDoc`, `xmlNewNode`,
+  `xmlNewChild`, `xmlNewProp`, `xmlDocSetRootElement`, `xmlDocDumpMemory` and the
+  `xmlFree*` family) builds documents in guest memory and serialises them, so ad
+  SDKs that assemble XML payloads no longer stop on `xmlNewDoc`
+  (reported with Hill Climb Racing).
+- A session log file (`<sandbox root>/logs/last-session.log`) mirrors every log
+  line to disk. The game runs in its own `:game` process, which Android kills when
+  you return to the library, so the in-memory ring used to vanish and the Logs tab
+  showed nothing at all after a black screen. The Logs tab now falls back to the
+  previous session's file and says so.
+- Frame-loop tracing at INFO: `EAGLContext initWithAPI:` reports whether the
+  request went to the native GLES bridge or the software rasterizer,
+  `renderbufferStorage:fromDrawable:` reports the drawable scale and result, and
+  the first and every 300th `presentRenderbuffer:` reports the draw-call count and
+  framebuffer size — enough to tell "never drew" from "drew black".
+- Guest `stderr` is mirrored into the i2D64 log as `[guest stderr] …`, so the
+  assertion or allocator message printed just before `abort()` survives in the
+  crash report instead of vanishing with Android's own stderr.
+- The fortified string family (`__strcat_chk`, `__strncat_chk`, `__strcpy_chk`,
+  `__strncpy_chk`), which Geometry Dash World reaches through `__strcat_chk`.
+  Each one compares the finished length against the caller's `destlen` and stops
+  with a capacity report instead of scribbling past the buffer.
 
 ### Fixed
+
+- `abort()` now explains itself: the guest's last stderr lines are folded into
+  the crash report, and `__cxa_throw` stops the run with the thrown
+  `typeinfo`/object addresses instead of returning as if the throw had
+  succeeded. Every game that aborted (Talking Tom, Hill Climb Racing, Bad
+  Piggies, Minion Rush) reaches `abort()` right after printing the reason on
+  stderr; that message was being thrown away.
 
 - `_availability_version_check` and the compiler-rt entry points that call it
   (`__isPlatformVersionAtLeast`, `__isOSVersionAtLeast`,

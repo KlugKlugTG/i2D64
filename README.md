@@ -61,6 +61,14 @@ Grab the current dev build — a single APK, no zip:
    the app's `apps` folder shown on that screen, then tap **Scan**.
 3. Tap an app for details, **Launch check** readiness, and the full Mach-O inspection.
 
+### Updating to a newer dev build
+
+Every CI build is signed with the same committed dev key (`android/keystore/i2d64-dev.jks`)
+and carries a rising `versionCode`, so the latest APK installs **over** the previous build —
+your imported games and sandbox data survive. Just download and install; no uninstall step.
+Builds published before the stable key was introduced were signed with throwaway CI keys,
+so uninstall once if you are coming from one of those.
+
 > Decrypted (dumped) IPAs work best. FairPlay-encrypted binaries are detected and
 > listed, but they cannot run until decrypted.
 

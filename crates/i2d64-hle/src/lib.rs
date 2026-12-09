@@ -43,6 +43,8 @@ mod legacy_nib;
 mod android_gles;
 pub mod metal_vk;
 pub mod objc;
+pub mod swift;
+pub mod xml;
 
 /// All HLE state for one guest run. Stored in
 /// [Environment::hle_state]; the environment lock serializes access.
@@ -52,6 +54,7 @@ pub struct State {
     pub dispatch: dispatch_pthread::DispatchPthreadState,
     pub foundation: foundation::FoundationState,
     pub graphics: metal_vk::GraphicsState,
+    pub swift: swift::SwiftState,
 }
 
 impl State {
@@ -62,6 +65,7 @@ impl State {
             dispatch: dispatch_pthread::DispatchPthreadState::new(),
             foundation: foundation::FoundationState::new(),
             graphics: metal_vk::GraphicsState::new(),
+            swift: swift::SwiftState::new(),
         }
     }
 }
@@ -143,6 +147,30 @@ pub fn guest_string_checked(env: &Environment, ptr: GuestUSize) -> Option<String
         let nul = slice.iter().position(|&b| b == 0)?;
         Some(String::from_utf8_lossy(&slice[..nul]).into_owned())
     }
+}
+
+/// Read a NUL-terminated string from any plausible guest pointer.
+///
+/// `guest_string_checked` only accepts addresses inside tracked
+/// regions, but guests also hand us strings on memory they got from
+/// `malloc`/`calloc` (queue labels, format strings, file paths), which
+/// live in host allocations. Fall back to a guarded raw read for
+/// canonical user-space addresses.
+pub fn guest_cstring(env: &Environment, ptr: GuestUSize) -> Option<String> {
+    if let Some(text) = guest_string_checked(env, ptr) {
+        return Some(text);
+    }
+    if ptr < 0x10000 {
+        return None;
+    }
+    let top_byte = ptr >> 56;
+    let untagged = ptr & 0x00ff_ffff_ffff_ffff;
+    if (top_byte != 0 && top_byte != 0xb4) || untagged >= (1u64 << 48) {
+        return None;
+    }
+    // SAFETY: canonical user-space address inside the guest's 48-bit
+    // address space; read_string stops at NUL or MAX_C_STRING bytes.
+    unsafe { guest_string(ptr) }
 }
 
 /// Read raw guest bytes.
@@ -285,6 +313,8 @@ pub fn register_all(env: &mut Environment) {
     dispatch_pthread::native::register(&mut tables);
     foundation::register(&mut tables);
     metal_vk::register(&mut tables);
+    swift::register(&mut tables);
+    xml::register(&mut tables);
     #[cfg(target_os = "android")]
     android_gles::register(&mut tables);
     env.dyld.register_all(&tables);
