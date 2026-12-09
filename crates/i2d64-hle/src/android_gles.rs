@@ -24,6 +24,7 @@ const EGL_OPENGL_ES_API: u32 = 0x30a0;
 const GL_RENDERBUFFER: u32 = 0x8d41;
 const GL_RENDERBUFFER_BINDING: u32 = 0x8ca7;
 const GL_RENDERBUFFER_WIDTH: u32 = 0x8d42;
+const GL_MAX_RENDERBUFFER_SIZE: u32 = 0x84e8;
 const GL_RENDERBUFFER_HEIGHT: u32 = 0x8d43;
 const GL_READ_FRAMEBUFFER: u32 = 0x8ca8;
 const GL_DRAW_FRAMEBUFFER: u32 = 0x8ca9;
@@ -175,11 +176,17 @@ impl Context {
             if target != GL_RENDERBUFFER || integer(GL_RENDERBUFFER_BINDING) == 0 {
                 return false;
             }
+            let max = integer(GL_MAX_RENDERBUFFER_SIZE);
+            if width <= 0 || height <= 0 || width > max || height > max {
+                log_info!("Android GLES: drawable {width}x{height} exceeds device limits (maximum {max}); lower Scalehack");
+                return false;
+            }
             driver::glRenderbufferStorage(target, GL_RGBA8, width, height);
             if renderbuffer_size() != (width, height) {
                 return false;
             }
         }
+        log_info!("Android GLES: drawable {width}x{height} at {scale}x content scale");
         self.display_size = display_size;
         true
     }

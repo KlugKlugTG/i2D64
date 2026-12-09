@@ -114,10 +114,10 @@ public final class NativeBridge {
         }
     }
 
-    public static String applySettings(String deviceId, boolean autoStub, boolean traceHle, String logLevel) {
+    public static String applySettings(String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale) {
         if (!LOADED) return "";
         try {
-            return nativeApplySettings(deviceId, autoStub, traceHle, logLevel);
+            return nativeApplySettings(deviceId, autoStub, traceHle, logLevel, renderScale);
         } catch (Throwable t) {
             return "";
         }
@@ -130,10 +130,10 @@ public final class NativeBridge {
         } catch (Throwable ignored) {}
     }
 
-    public static String startGame(String path, String extractRoot) {
+    public static String startGame(String path, String extractRoot, String sandboxRoot) {
         if (!LOADED) return "";
         try {
-            return nativeStartGame(path, extractRoot);
+            return nativeStartGame(path, extractRoot, sandboxRoot);
         } catch (Throwable t) {
             return "";
         }
@@ -236,11 +236,11 @@ public final class NativeBridge {
     public static native String nativeCurrentSettings();
 
     public static native String nativeApplySettings(
-            String deviceId, boolean autoStub, boolean traceHle, String logLevel);
+            String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale);
 
     public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
 
-    public static native String nativeStartGame(String path, String extractRoot);
+    public static native String nativeStartGame(String path, String extractRoot, String sandboxRoot);
 
     public static native void nativeStopGame();
 

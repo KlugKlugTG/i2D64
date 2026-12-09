@@ -18,6 +18,10 @@ use i2d64_log::log_dbg;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+#[cfg(target_os = "android")]
+#[path = "pthread_native.rs"]
+pub(super) mod native;
+
 pub struct QueuedBlock {
     pub block_or_ctx: GuestUSize,
     pub func: Option<GuestUSize>,
@@ -25,7 +29,9 @@ pub struct QueuedBlock {
 
 pub struct DispatchPthreadState {
     pub next_tls_key: u64,
-    pub tls_values: HashMap<u64, u64>,
+    pub tls_values: HashMap<(u64, u64), u64>,
+    #[cfg(target_os = "android")]
+    native: native::Pthreads,
     pub main_queue_ptr: GuestUSize,
     pub global_queue_ptr: GuestUSize,
     pub main_queue_tasks: VecDeque<QueuedBlock>,
@@ -41,6 +47,8 @@ impl DispatchPthreadState {
         Self {
             next_tls_key: 1,
             tls_values: HashMap::new(),
+            #[cfg(target_os = "android")]
+            native: native::Pthreads::default(),
             main_queue_ptr: 0,
             global_queue_ptr: 0,
             main_queue_tasks: VecDeque::new(),
@@ -330,12 +338,17 @@ const MAIN_PTHREAD: u64 = 0x7000_0001;
 const DEFAULT_PRIORITY: i32 = 31;
 const DARWIN_SCHED_OTHER: i32 = 1;
 
-pub fn s_pthread_self(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(MAIN_PTHREAD);
+fn pthread_handle(env: &Environment) -> u64 {
+    env.threads.current().map(|thread| thread.pthread_ptr)
+        .filter(|handle| *handle != 0).unwrap_or(MAIN_PTHREAD)
 }
 
-pub fn s_pthread_main_np(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(1);
+pub fn s_pthread_self(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(pthread_handle(env));
+}
+
+pub fn s_pthread_main_np(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_bool(pthread_handle(env) == MAIN_PTHREAD);
 }
 
 pub fn s_pthread_equal(_env: &mut Environment, regs: &mut Regs) {
@@ -349,12 +362,17 @@ pub fn s_pthread_once(env: &mut Environment, regs: &mut Regs) {
     let init_routine = regs.arg_int(1);
     if once_control != 0 {
         let state = unsafe { guest_read_u32(once_control) };
-        if state != 0x30b1_bcba && state != 1 {
+        // Darwin's PTHREAD_ONCE_INIT contains this signature before the callback runs.
+        const DARWIN_ONCE_INIT: u32 = 0x30b1_bcba;
+        if state == DARWIN_ONCE_INIT || state == 0 {
             unsafe { guest_write_u32(once_control, 1) };
             if init_routine >= 0x10000 {
                 let mut call_regs = Regs::new();
                 let stack_top = env.threads.current_stack_top();
-                let _ = abi::call_guest_function(env, init_routine, &mut call_regs, &[], stack_top);
+                if let Err(err) = abi::call_guest_function(env, init_routine, &mut call_regs, &[], stack_top) {
+                    unsafe { guest_write_u32(once_control, state) };
+                    env.stop_with_report(&format!("pthread_once initializer failed: {err}"), regs);
+                }
             }
         }
     }
@@ -374,23 +392,25 @@ pub fn s_pthread_key_create(env: &mut Environment, regs: &mut Regs) {
 
 pub fn s_pthread_key_delete(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
-    crate::state(env).dispatch.tls_values.remove(&key);
+    crate::state(env).dispatch.tls_values.retain(|&(_, stored_key), _| stored_key != key);
     regs.set_ret_int(0);
 }
 
 pub fn s_pthread_setspecific(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
     let val = regs.arg_int(1);
-    crate::state(env).dispatch.tls_values.insert(key, val);
+    let thread = pthread_handle(env);
+    crate::state(env).dispatch.tls_values.insert((thread, key), val);
     regs.set_ret_int(0);
 }
 
 pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
     let key = regs.arg_int(0);
+    let thread = pthread_handle(env);
     let val = crate::state(env)
         .dispatch
         .tls_values
-        .get(&key)
+        .get(&(thread, key))
         .copied()
         .unwrap_or(0);
     regs.set_ret_int(val);
@@ -464,6 +484,11 @@ pub fn s_pthread_create(env: &mut Environment, regs: &mut Regs) {
     static NEXT_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7000_0002);
     let thread_out = regs.arg_int(0);
     let tid = NEXT_TID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_os = "android")]
+    if let Some(session) = env.worker_session() {
+        native::create(env, regs, session, tid);
+        return;
+    }
     crate::state(env).dispatch.thread_priorities.insert(tid, DEFAULT_PRIORITY);
     if thread_out != 0 {
         unsafe { guest_write_u64(thread_out, tid) };
@@ -671,6 +696,23 @@ pub fn s_dlerror(_env: &mut Environment, regs: &mut Regs) {
 // ---------------------------------------------------------------------------
 // C++ ABI (libc++ / libc++abi) & Swift runtime stubs
 // ---------------------------------------------------------------------------
+
+fn s_libcpp_sort_u64(env: &mut Environment, regs: &mut Regs) {
+    let (first, last) = (regs.x[0], regs.x[1]);
+    if first == last {
+        return;
+    }
+    let Some(bytes) = last.checked_sub(first) else {
+        env.stop_with_report("libc++ sort received a reversed range", regs);
+    };
+    if first == 0 || first % 8 != 0 || bytes % 8 != 0 || bytes > isize::MAX as u64 {
+        env.stop_with_report("libc++ sort received an invalid uint64 range", regs);
+    }
+    // SAFETY: libc++ passes a contiguous writable range and a stateless
+    // std::__less<unsigned long long> comparator.
+    let values = unsafe { std::slice::from_raw_parts_mut(first as *mut u64, (bytes / 8) as usize) };
+    values.sort_unstable();
+}
 
 pub fn s_cpp_new(_env: &mut Environment, regs: &mut Regs) {
     let size = regs.arg_int(0).max(16);
@@ -1770,7 +1812,8 @@ const IOS_BUFFER: u64 = 40;
 const IOS_LOCALE: u64 = 48;
 const IOS_SKIPWS: u32 = 0x1000;
 const IOS_BAD: u32 = 1;
-const IOS_END_AND_FAIL: u32 = 2 | 4;
+const IOS_FAIL: u32 = 4;
+const IOS_END_AND_FAIL: u32 = 2 | IOS_FAIL;
 const STREAM_CURRENT: u64 = 24;
 const STREAM_END: u64 = 32;
 
@@ -1899,8 +1942,15 @@ fn s_istream_sentry(env: &mut Environment, regs: &mut Regs) {
     let ios = stream.wrapping_add(offset);
     let state = unsafe { guest_read_u32(ios + IOS_STATE) };
     let buffer = unsafe { guest_read_u64(ios + IOS_BUFFER) };
-    let mut ok = state == 0 && buffer != 0;
-    if ok && !regs.arg_bool(2) && unsafe { guest_read_u32(ios + IOS_FMTFLAGS) } & IOS_SKIPWS != 0 {
+    if state != 0 || buffer == 0 {
+        // A second extraction after a successful final line changes EOF-only
+        // to failure. Callers such as while (getline(...)) test failbit.
+        clear_ios_state(env, regs, ios, state | IOS_FAIL);
+        unsafe { (sentry as *mut u8).write(0) };
+        return;
+    }
+    let mut ok = true;
+    if !regs.arg_bool(2) && unsafe { guest_read_u32(ios + IOS_FMTFLAGS) } & IOS_SKIPWS != 0 {
         loop {
             let current = unsafe { guest_read_u64(buffer + STREAM_CURRENT) };
             let end = unsafe { guest_read_u64(buffer + STREAM_END) };
@@ -1927,6 +1977,29 @@ fn s_istream_sentry(env: &mut Environment, regs: &mut Regs) {
         }
     }
     unsafe { (sentry as *mut u8).write(u8::from(ok)) };
+}
+
+#[cfg(test)]
+#[test]
+fn istream_sentry_sets_failbit_after_eof() {
+    let mut env = Environment::new(i2d64_core::settings::Settings::default());
+    let vtable = [16u64, 0, 0, 0];
+    let mut stream = [0u64; 9];
+    stream[0] = unsafe { vtable.as_ptr().add(3) } as u64;
+    let addr = stream.as_mut_ptr() as u64;
+    let ios = addr + 16;
+    unsafe {
+        guest_write_u32(ios + IOS_STATE, 2);
+        guest_write_u64(ios + IOS_BUFFER, 1);
+    }
+    let mut ok = 1u8;
+    let mut regs = Regs::new();
+    regs.x[0] = &mut ok as *mut u8 as u64;
+    regs.x[1] = addr;
+    regs.x[2] = 1;
+    s_istream_sentry(&mut env, &mut regs);
+    assert_eq!(ok, 0);
+    assert_eq!(unsafe { guest_read_u32(ios + IOS_STATE) }, IOS_END_AND_FAIL);
 }
 
 pub fn s_libcpp_stream_self(_env: &mut Environment, regs: &mut Regs) {
@@ -2095,6 +2168,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_pure_virtual", s_pthread_ok),
         ("_Znwm", s_cpp_new),
         ("_Znam", s_cpp_new),
+        ("_ZNSt3__16__sortIRNS_6__lessIyyEEPyEEvT0_S5_T_", s_libcpp_sort_u64),
         ("_ZnwmSt11align_val_t", s_cpp_new_aligned),
         ("_ZnamSt11align_val_t", s_cpp_new_aligned),
         ("_ZnwmSt11align_val_tRKSt9nothrow_t", s_cpp_new_aligned_nothrow),

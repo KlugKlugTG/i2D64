@@ -550,6 +550,44 @@ pub fn call_guest_function(
     }
 }
 
+/// Enter an already registered worker without an exclusive Rust environment
+/// borrow across guest execution. Each HLE call acquires the session lock.
+///
+/// # Safety
+/// The caller owns the session and has registered the stack and entry address.
+pub unsafe fn run_guest_worker(
+    env: *mut Environment, entry: u64, argument: u64, stack: u64,
+) -> Result<u64, String> {
+    #[cfg(all(target_arch = "aarch64", unix))]
+    {
+        let mut regs = Regs::new();
+        regs.x[0] = argument;
+        ensure_signal_handlers_installed();
+        set_current_env(env);
+        clear_pending_signal_crash();
+        unsafe { i2d64_call_guest_asm(env.cast(), entry, &mut regs, stack) };
+        set_current_env(std::ptr::null_mut());
+        if let Some(crash) = take_pending_signal_crash() {
+            unsafe { (*env).force_unlock_current_thread() };
+            return Err(format!("guest worker received signal {} at {:#x}", crash.sig, crash.pc));
+        }
+        if let Some(stop) = unsafe { (*env).take_pending_stop() } {
+            return stop.exit_code.map(|code| code as u64).ok_or(stop.reason);
+        }
+        Ok(regs.x[0])
+    }
+    #[cfg(not(all(target_arch = "aarch64", unix)))]
+    {
+        let _ = (env, entry, argument, stack);
+        Err("guest workers require an AArch64 host".to_string())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+std::thread_local! {
+    static THREAD_ENV: std::cell::Cell<*mut Environment> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
 /// The currently running guest environment, for the assembly entry
 /// points. One guest app runs per process, so a single slot suffices;
 /// set by the loader before any guest code runs.
@@ -561,12 +599,18 @@ pub static I2D64_CURRENT_ENV: std::sync::atomic::AtomicPtr<Environment> =
 /// loader runs). Host worker threads (GCD queues, pthread start
 /// routines) use this to re-enter HLE code.
 pub fn current_env_ptr() -> *mut Environment {
-    I2D64_CURRENT_ENV.load(std::sync::atomic::Ordering::SeqCst)
+    #[cfg(target_os = "macos")]
+    return I2D64_CURRENT_ENV.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(target_os = "macos"))]
+    THREAD_ENV.with(|current| current.get())
 }
 
 /// Set the environment the trampolines should dispatch into.
 pub fn set_current_env(env: *mut Environment) {
+    #[cfg(target_os = "macos")]
     I2D64_CURRENT_ENV.store(env, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(target_os = "macos"))]
+    THREAD_ENV.with(|current| current.set(env));
 }
 
 /// Address of the host-entry assembly (call path), for trampoline
@@ -1172,8 +1216,7 @@ core::arch::global_asm!(
     .hidden i2d64_host_entry_patch
     .hidden i2d64_call_guest_asm
     .hidden i2d64_guest_abort
-    .hidden I2D64_HOST_X18
-    .hidden I2D64_LAST_HOST_SP
+
 
     .globl i2d64_host_entry_call
     .type i2d64_host_entry_call, %function
@@ -1204,8 +1247,7 @@ i2d64_host_entry_call:
     str x9, [sp, #384]
     str x30, [sp, #392]
     str x30, [sp, #400]
-    adrp x9, I2D64_HOST_X18
-    ldr x18, [x9, :lo12:I2D64_HOST_X18]
+    // x18 is reserved by both Darwin and Android.
     mov x0, xzr
     mov x1, x16
     mov x2, sp
@@ -1272,8 +1314,7 @@ i2d64_host_entry_patch:
     str x30, [sp, #392]
     ldr x9, [sp, #432]
     str x9, [sp, #400]
-    adrp x9, I2D64_HOST_X18
-    ldr x18, [x9, :lo12:I2D64_HOST_X18]
+    // x18 is reserved by both Darwin and Android.
     mov x0, xzr
     mov x1, x16
     mov x2, sp
@@ -1317,18 +1358,11 @@ i2d64_call_guest_asm:
     stp x23, x24, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x19, x20, [sp, #-16]!
-    adrp x11, I2D64_LAST_HOST_SP
-    ldr x12, [x11, :lo12:I2D64_LAST_HOST_SP]
-    stp x2, x12, [sp, #-16]!
-    adrp x9, I2D64_HOST_X18
-    ldr x10, [x9, :lo12:I2D64_HOST_X18]
-    stp x18, x10, [sp, #-16]!
-    str x18, [x9, :lo12:I2D64_HOST_X18]
+    stp x18, x2, [sp, #-16]!
     mov x19, x2
     mov x20, x1
     mov x21, x3
     mov x22, sp
-    str x22, [x11, :lo12:I2D64_LAST_HOST_SP]
     mov x0, sp
     bl i2d64_push_host_sp
     ldp x0, x1, [x19, #0]
@@ -1344,22 +1378,16 @@ i2d64_call_guest_asm:
     adr x30, i2d64_guest_return
     br x20
 i2d64_guest_return:
-    adrp x11, I2D64_LAST_HOST_SP
-    ldr x22, [x11, :lo12:I2D64_LAST_HOST_SP]
+    // x22 is callee-saved across the guest call.
     mov sp, x22
-    ldr x19, [sp, #16]
+    ldr x19, [sp, #8]
     stp x0, x1, [x19, #0]
     stp q0, q1, [x19, #256]
     stp q2, q3, [x19, #288]
     ldr x18, [sp]
     bl i2d64_pop_host_sp
 i2d64_guest_abort_restore:
-    ldp x18, x10, [sp], #16
-    ldp x19, x12, [sp], #16
-    adrp x9, I2D64_HOST_X18
-    str x10, [x9, :lo12:I2D64_HOST_X18]
-    adrp x11, I2D64_LAST_HOST_SP
-    str x12, [x11, :lo12:I2D64_LAST_HOST_SP]
+    ldr x18, [sp], #16
     ldp x19, x20, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x23, x24, [sp], #16
