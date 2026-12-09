@@ -70,12 +70,12 @@ jobs:
           cp target/aarch64-linux-android/release/libi2d64_android.so android/app/src/main/jniLibs/arm64-v8a/
 
       - name: Build APK
-        env:
-          # Same signed identity every run + rising versionCode, so a new
-          # APK installs over the previous one without uninstalling.
-          I2D64_VERSION_CODE: ${{ 1000 + github.run_number }}
-          I2D64_VERSION_NAME: 0.1.0-dev.${{ github.run_number }}
         run: |
+          # Same signed identity every run + rising versionCode, so a new APK
+          # installs over the previous one without uninstalling. The math runs
+          # in the shell because GitHub expressions have no arithmetic.
+          echo "I2D64_VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "I2D64_VERSION_NAME=0.1.0-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           cd android
           gradle wrapper --gradle-version 8.10.2 --distribution-type bin
           bash ../.github/scripts/cargo-annotated.sh ./gradlew assembleDebug --parallel --build-cache --stacktrace
@@ -104,7 +104,7 @@ jobs:
 
           Sideload \`i2d64-debug.apk\` on an ARM64 Android 8.0+ device, then add \`.ipa\` files from the **Library** tab.
 
-          **Updating:** every build is signed with the same committed dev key and ships a higher \`versionCode\` (\`${{ 1000 + github.run_number }}\`, version \`0.1.0-dev.${{ github.run_number }}\`), so a new APK installs straight over the old one — installed games stay put. Builds published before this change used throwaway CI keys, so uninstall once if you are coming from one of those.
+          **Updating:** every build is signed with the same committed dev key and ships a higher \`versionCode\` (\`1000 + run number\`, version \`0.1.0-dev.${GITHUB_RUN_NUMBER}\`), so a new APK installs straight over the old one — installed games stay put. Builds published before this change used throwaway CI keys, so uninstall once if you are coming from one of those.
 
           Built by GitHub Actions run \`${GITHUB_RUN_ID}\`."
           git tag -f dev-latest "${GITHUB_SHA}"
