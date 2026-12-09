@@ -1403,7 +1403,6 @@ fn hm_nsrunloop_main(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, 
 }
 
 fn hm_nsrunloop_run_mode(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    crate::libc::advance_virtual_time_ns(16_666_667);
     if let Some(t) = crate::state(env).dispatch.main_queue_tasks.pop_front() {
         if let Some(func) = t.func {
             if func >= 0x10000 {
@@ -1629,15 +1628,23 @@ pub fn s_NSTemporaryDirectory(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn current_cfa_time() -> f64 {
-    // Advance virtual time slightly on each query so tight guest polling
-    // loops (`while (CFAbsoluteTimeGetCurrent() < deadline)`) always progress.
-    crate::libc::advance_virtual_time_ns(250_000);
-    let voff_secs = (crate::libc::virtual_time_offset_ns() as f64) * 1e-9;
     // Seconds between 1970-01-01 and 2001-01-01 = 978307200.0
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() - 978_307_200.0 + voff_secs)
-        .unwrap_or(750_000_000.0 + voff_secs)
+        .map(|d| d.as_secs_f64() - 978_307_200.0)
+        .unwrap_or(750_000_000.0)
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_guest_clock_reads_stay_within_host_elapsed_time() {
+    let start = current_cfa_time();
+    let host_start = std::time::Instant::now();
+    for _ in 0..512 {
+        std::hint::black_box(current_cfa_time());
+    }
+    let elapsed = current_cfa_time() - start;
+    assert!(elapsed <= host_start.elapsed().as_secs_f64() + 0.02);
 }
 
 pub fn s_CFAbsoluteTimeGetCurrent(_env: &mut Environment, regs: &mut Regs) {
@@ -1734,7 +1741,6 @@ pub fn s_CFRunLoopGetMain(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_CFRunLoopRunInMode(env: &mut Environment, regs: &mut Regs) {
-    crate::libc::advance_virtual_time_ns(16_666_667);
     if let Some(t) = crate::state(env).dispatch.main_queue_tasks.pop_front() {
         if let Some(func) = t.func {
             if func >= 0x10000 {

@@ -661,26 +661,9 @@ fn read_tm(src: GuestUSize) -> TmParts {
     }
 }
 
-/// Virtual time offset (in nanoseconds) accumulated when guest code calls
-/// `sleep`, `usleep`, `nanosleep`, or `sched_yield` so guest time-wait loops
-/// (`while (now < deadline) { usleep(...); }`) advance immediately without
-/// stalling the main emulation thread.
-static VIRTUAL_TIME_OFFSET_NS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-pub fn advance_virtual_time_ns(delta_ns: u64) {
-    VIRTUAL_TIME_OFFSET_NS.fetch_add(delta_ns, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn virtual_time_offset_ns() -> u64 {
-    VIRTUAL_TIME_OFFSET_NS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Current time as (unix secs, nanos).
 fn now_unix() -> (i64, i64) {
-    let voff = virtual_time_offset_ns();
-    let now = SystemTime::now() + Duration::from_nanos(voff);
-    match now.duration_since(UNIX_EPOCH) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos() as i64),
         Err(e) => {
             let d = e.duration();
@@ -1948,7 +1931,7 @@ fn s_clock_gettime(_env: &mut Environment, regs: &mut Regs) {
     let clk = regs.arg_i32(0);
     let out = regs.arg_int(1);
     // SAFETY: host clock_gettime into a stack timespec.
-    let (mut sec, mut nsec) = unsafe {
+    let (sec, nsec) = unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         let host_clk = match clk {
             0 => libc::CLOCK_REALTIME,
@@ -1964,13 +1947,6 @@ fn s_clock_gettime(_env: &mut Environment, regs: &mut Regs) {
         }
         (ts.tv_sec as i64, ts.tv_nsec as i64)
     };
-    let voff = virtual_time_offset_ns();
-    sec += (voff / 1_000_000_000) as i64;
-    nsec += (voff % 1_000_000_000) as i64;
-    if nsec >= 1_000_000_000 {
-        sec += 1;
-        nsec -= 1_000_000_000;
-    }
     write_timespec(out, sec, nsec);
     regs.set_ret_i64(0);
 }
@@ -1988,7 +1964,7 @@ fn s_clock_gettime_nsec_np(_env: &mut Environment, regs: &mut Regs) {
         }
         (ts.tv_sec as u64, ts.tv_nsec as u64)
     };
-    let total = (sec * 1_000_000_000 + nsec).wrapping_add(virtual_time_offset_ns());
+    let total = sec * 1_000_000_000 + nsec;
     regs.set_ret_int(total);
 }
 
@@ -2312,51 +2288,69 @@ fn s_tzset(_env: &mut Environment, _regs: &mut Regs) {
     // The host timezone does not change under the guest; nothing to do.
 }
 
-fn s_sleep(_env: &mut Environment, regs: &mut Regs) {
-    let secs = regs.arg_u32(0) as u64;
-    if secs > 0 {
-        advance_virtual_time_ns(secs.saturating_mul(1_000_000_000));
-        std::thread::sleep(Duration::from_micros(50));
-    }
-    regs.set_ret_u32(0);
-}
-fn s_usleep(_env: &mut Environment, regs: &mut Regs) {
-    let usec = regs.arg_u32(0) as u64;
-    if usec > 0 {
-        advance_virtual_time_ns(usec.saturating_mul(1_000));
-        std::thread::sleep(Duration::from_micros(usec.min(50)));
-    }
-    regs.set_ret_i64(0);
-}
-fn s_nanosleep(_env: &mut Environment, regs: &mut Regs) {
-    let req = regs.arg_int(0);
-    let rem = regs.arg_int(1);
-    let (sec, nsec) = read_timespec(req);
-    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
-        fail(_env, regs, DARWIN_EINVAL);
-        return;
-    }
-    let total_ns = (sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(nsec as u64);
-    if total_ns > 0 {
-        advance_virtual_time_ns(total_ns);
-        std::thread::sleep(Duration::from_nanos(total_ns.min(50_000)));
-    }
-    if rem != 0 {
-        write_timespec(rem, 0, 0);
-    }
-    regs.set_ret_i64(0);
+// A guest can sleep while another thread enters HLE and signals it.
+fn sleep_unlocked<T>(env: &Environment, sleep: impl FnOnce() -> T) -> T {
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let result = sleep();
+    lock.reacquire(depth);
+    result
 }
 
-fn s_mach_absolute_time(_env: &mut Environment, regs: &mut Regs) {
+fn s_sleep(env: &mut Environment, regs: &mut Regs) {
+    let seconds = regs.arg_u32(0);
+    regs.set_ret_u32(sleep_unlocked(env, || unsafe { libc::sleep(seconds) }));
+}
+
+fn s_usleep(env: &mut Environment, regs: &mut Regs) {
+    let microseconds = regs.arg_u32(0);
+    let error = sleep_unlocked(env, || unsafe {
+        if libc::usleep(microseconds) == 0 { 0 } else { host_errno_darwin() }
+    });
+    if error != 0 {
+        fail(env, regs, error);
+    } else {
+        regs.set_ret_i32(0);
+    }
+}
+
+fn s_nanosleep(env: &mut Environment, regs: &mut Regs) {
+    let (request, remaining) = (regs.x[0], regs.x[1]);
+    if request == 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let (seconds, nanoseconds) = read_timespec(request);
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanoseconds) {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let duration = libc::timespec {
+        tv_sec: seconds as libc::time_t,
+        tv_nsec: nanoseconds as libc::c_long,
+    };
+    let mut rem: libc::timespec = unsafe { std::mem::zeroed() };
+    let error = sleep_unlocked(env, || unsafe {
+        if libc::nanosleep(&duration, &mut rem) == 0 { 0 } else { host_errno_darwin() }
+    });
+    if error != 0 {
+        if error == DARWIN_EINTR && remaining != 0 {
+            write_timespec(remaining, rem.tv_sec as i64, rem.tv_nsec as i64);
+        }
+        fail(env, regs, error);
+    } else {
+        regs.set_ret_i32(0);
+    }
+}
+
+pub(crate) fn s_mach_absolute_time(_env: &mut Environment, regs: &mut Regs) {
     // SAFETY: host clock_gettime(CLOCK_MONOTONIC).
     let (sec, nsec) = unsafe {
         let mut ts: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
         (ts.tv_sec as u64, ts.tv_nsec as u64)
     };
-    let total = (sec * 1_000_000_000 + nsec).wrapping_add(virtual_time_offset_ns());
+    let total = sec * 1_000_000_000 + nsec;
     regs.set_ret_int(total);
 }
 
