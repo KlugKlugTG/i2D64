@@ -1768,6 +1768,49 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativePollAudioCommand(
     to_jstring(&mut env, &cmd)
 }
 
+/// Copy rendered guest PCM (interleaved stereo s16, 44.1 kHz) into the Java
+/// `short[]` buffer. Silent samples are zero-filled so the AudioTrack sees a
+/// continuous stream. Returns the number of samples written.
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativePullAudio(
+    mut env: JNIEnv,
+    _class: JClass,
+    dst: jni::sys::jshortArray,
+    max_samples: jint,
+) -> jint {
+    use jni::objects::JShortArray;
+    if dst.is_null() || max_samples <= 0 {
+        return 0;
+    }
+    let n = (max_samples as usize).min(16_384);
+    let mut samples = vec![0i16; n];
+    i2d64_hle::metal_vk::pull_audio_pcm(&mut samples);
+    let arr = unsafe { JShortArray::from_raw(dst) };
+    if env.set_short_array_region(&arr, 0, &samples).is_err() {
+        return 0;
+    }
+    n as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeKeyboardInput(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) {
+    let text = from_jstring(&mut env, &text);
+    i2d64_hle::metal_vk::keyboard_input(&text);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeKeyboardBackspace(
+    _env: JNIEnv,
+    _class: JClass,
+    count: jint,
+) {
+    i2d64_hle::metal_vk::keyboard_backspace(count.max(0) as u32);
+}
+
 pub fn default_library_dir(base: PathBuf) -> PathBuf {
     base.join("apps")
 }

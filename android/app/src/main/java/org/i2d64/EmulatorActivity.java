@@ -9,6 +9,9 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.MediaPlayer;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
@@ -17,12 +20,17 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.TextWatcher;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -63,6 +71,12 @@ public final class EmulatorActivity extends Activity {
     private int guestWidth = 390;
     private int guestHeight = 844;
     private MediaPlayer bgmPlayer;
+    private AudioTrack audioTrack;
+    private Thread audioThread;
+    private volatile boolean audioRunning = false;
+    private EditText hiddenInput;
+    private InputMethodManager imm;
+    private String lastInputText = "";
     private String appTitle = "Game";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final SessionWatchdog watchdog = new SessionWatchdog();
@@ -112,6 +126,10 @@ public final class EmulatorActivity extends Activity {
                 }
             } else if ("STOP".equals(cmd)) {
                 stopAudioPlayer();
+            } else if ("KBSHOW".equals(cmd)) {
+                showSoftKeyboard();
+            } else if ("KBHIDE".equals(cmd)) {
+                hideSoftKeyboard();
             }
         }
     }
@@ -147,6 +165,126 @@ public final class EmulatorActivity extends Activity {
             } catch (Throwable ignored) {}
             bgmPlayer = null;
         }
+    }
+
+    /** Continuous AudioTrack stream of the guest's rendered PCM (44.1 kHz stereo s16). */
+    private void startAudioStream() {
+        if (audioRunning) return;
+        try {
+            int rate = 44100;
+            int minBuf = AudioTrack.getMinBufferSize(
+                    rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            audioTrack = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(rate)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build())
+                    .setBufferSizeInBytes(Math.max(minBuf, 8192) * 2)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build();
+            audioTrack.play();
+            audioRunning = true;
+            audioThread = new Thread(() -> {
+                short[] buf = new short[4096]; // 2048 frames ≈ 46 ms
+                while (audioRunning) {
+                    int n = NativeBridge.pullAudio(buf);
+                    if (n > 0 && audioTrack != null) {
+                        try {
+                            audioTrack.write(buf, 0, n);
+                        } catch (Throwable ignored) {}
+                    } else {
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException e) {
+                            break;
+                        }
+                    }
+                }
+            }, "i2d64-audio");
+            audioThread.start();
+        } catch (Throwable ignored) {}
+    }
+
+    private void stopAudioStream() {
+        audioRunning = false;
+        if (audioThread != null) {
+            try {
+                audioThread.join(300);
+            } catch (InterruptedException ignored) {}
+            audioThread = null;
+        }
+        if (audioTrack != null) {
+            try {
+                audioTrack.stop();
+            } catch (Throwable ignored) {}
+            try {
+                audioTrack.release();
+            } catch (Throwable ignored) {}
+            audioTrack = null;
+        }
+    }
+
+    /** Invisible text field that hosts the soft keyboard for guest input. */
+    private void setupHiddenInput(FrameLayout root) {
+        hiddenInput = new EditText(this);
+        hiddenInput.setBackgroundColor(0);
+        hiddenInput.setTextColor(0);
+        hiddenInput.setCursorVisible(false);
+        hiddenInput.setSingleLine(true);
+        hiddenInput.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(2, 2);
+        lp.gravity = Gravity.TOP | Gravity.START;
+        root.addView(hiddenInput, lp);
+        hiddenInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                String now = s.toString();
+                if (now.equals(lastInputText)) return;
+                if (now.length() > lastInputText.length() && now.startsWith(lastInputText)) {
+                    NativeBridge.keyboardInput(now.substring(lastInputText.length()));
+                } else if (now.length() < lastInputText.length() && lastInputText.startsWith(now)) {
+                    NativeBridge.keyboardBackspace(lastInputText.length() - now.length());
+                } else {
+                    // IME composition committed (or wholesale replacement).
+                    NativeBridge.keyboardInput(now);
+                }
+                lastInputText = now;
+                if (now.length() > 256) {
+                    lastInputText = "";
+                    s.clear();
+                }
+            }
+        });
+        imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+    }
+
+    private void showSoftKeyboard() {
+        runOnUiThread(() -> {
+            if (hiddenInput == null) return;
+            hiddenInput.requestFocus();
+            if (imm != null) imm.showSoftInput(hiddenInput, InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+
+    private void hideSoftKeyboard() {
+        runOnUiThread(() -> {
+            if (hiddenInput == null) return;
+            lastInputText = "";
+            hiddenInput.setText("");
+            hiddenInput.clearFocus();
+            if (imm != null) imm.hideSoftInputFromWindow(hiddenInput.getWindowToken(), 0);
+        });
     }
 
     private boolean checkCrashAndReturnToMenu() {
@@ -229,6 +367,8 @@ public final class EmulatorActivity extends Activity {
         root.addView(glView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+
+        setupHiddenInput(root);
 
         // Compact floating mini-HUD pill in top-right corner
         final LinearLayout hud = new LinearLayout(this);
@@ -496,6 +636,7 @@ public final class EmulatorActivity extends Activity {
         super.onResume();
         Ui.applyImmersiveFullscreen(getWindow());
         if (glView != null) glView.onResume();
+        startAudioStream();
         handler.post(statsTicker);
     }
 
@@ -511,6 +652,8 @@ public final class EmulatorActivity extends Activity {
     protected void onPause() {
         handler.removeCallbacks(statsTicker);
         watchdog.reset();
+        stopAudioStream();
+        hideSoftKeyboard();
         if (glView != null) glView.onPause();
         super.onPause();
     }
@@ -525,6 +668,7 @@ public final class EmulatorActivity extends Activity {
     protected void onDestroy() {
         handler.removeCallbacks(statsTicker);
         stopAudioPlayer();
+        stopAudioStream();
         super.onDestroy();
         if (isFinishing()) {
             // This activity runs in :game. Finish delivers the result to the library

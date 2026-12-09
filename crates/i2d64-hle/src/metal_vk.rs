@@ -57,6 +57,14 @@ pub struct DisplayBuffer {
     pub status_line: String,
     pub touches: VecDeque<TouchInput>,
     pub audio_commands: VecDeque<String>,
+    /// Interleaved stereo s16 samples rendered by the guest AudioUnit
+    /// callbacks (44.1 kHz), drained by the Android AudioTrack thread.
+    pub audio_pcm: VecDeque<i16>,
+    /// Soft-keyboard show/hide commands for the Android UI.
+    pub keyboard_commands: VecDeque<String>,
+    /// Characters typed on the soft keyboard ('\u{08}' = backspace),
+    /// delivered to the guest first responder on the next frame.
+    pub keyboard_text: VecDeque<char>,
 }
 
 impl DisplayBuffer {
@@ -77,6 +85,9 @@ impl DisplayBuffer {
             status_line: "Initializing...".to_string(),
             touches: VecDeque::new(),
             audio_commands: VecDeque::new(),
+            audio_pcm: VecDeque::new(),
+            keyboard_commands: VecDeque::new(),
+            keyboard_text: VecDeque::new(),
         }
     }
 
@@ -500,6 +511,10 @@ pub struct GraphicsState {
     pub active_touches: HashMap<u32, GuestUSize>,
     pub audio_render_callbacks: Vec<(GuestUSize, GuestUSize)>,
     pub audio_io_buf: GuestUSize,
+    /// Object that currently owns the soft keyboard (`becomeFirstResponder`).
+    pub first_responder: GuestUSize,
+    /// Text stored by emulated `UITextField`/`UITextView` instances.
+    pub uitext_fields: HashMap<GuestUSize, String>,
 }
 
 impl GraphicsState {
@@ -563,6 +578,8 @@ impl GraphicsState {
             active_touches: HashMap::new(),
             audio_render_callbacks: Vec::new(),
             audio_io_buf: 0,
+            first_responder: 0,
+            uitext_fields: HashMap::new(),
         }
     }
 }
@@ -3481,6 +3498,9 @@ pub fn run_interactive_loop(env: &mut Environment) {
         //     don't stall waiting for output buffer consumption.
         tick_audio_callbacks(env);
 
+        // 3d. Deliver soft-keyboard input to the guest first responder.
+        dispatch_keyboard_input(env);
+
         // 4. Composite UIWindow / UIView hierarchy + telemetry HUD into DisplayBuffer.
         composite_frame(env);
         SESSION_FRAME_PROGRESS.fetch_add(1, Ordering::Relaxed);
@@ -3553,6 +3573,84 @@ fn tick_audio_callbacks(env: &mut Environment) {
             regs.x[5] = io_buf + 80;
             let stack_top = env.threads.current_stack_top();
             let _ = i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
+        }
+    }
+    // Ship the rendered PCM (512 stereo frames, s16le) to the Android
+    // AudioTrack. Only the final callback's buffer is used; the ring is
+    // capped at ~0.5 s so stale audio never builds up latency.
+    if let Ok(mut fb) = display_buffer().try_lock() {
+        const RING_CAP: usize = 44_100;
+        for i in 0..512u64 {
+            if fb.audio_pcm.len() + 2 > RING_CAP {
+                break;
+            }
+            let word = unsafe { crate::guest_read_u32(io_buf + 128 + i * 4) };
+            fb.audio_pcm.push_back(word as u16 as i16);
+            fb.audio_pcm.push_back((word >> 16) as u16 as i16);
+        }
+    }
+}
+
+/// Drain up to `out.len()` interleaved s16 samples of rendered guest audio
+/// into `out`; returns how many samples were written (the rest stays
+/// untouched for the caller to zero-fill).
+pub fn pull_audio_pcm(out: &mut [i16]) -> usize {
+    let Ok(mut fb) = display_buffer().try_lock() else {
+        return 0;
+    };
+    let n = out.len().min(fb.audio_pcm.len());
+    for sample in out.iter_mut().take(n) {
+        *sample = fb.audio_pcm.pop_front().unwrap_or(0);
+    }
+    n
+}
+
+/// Characters typed on the Android soft keyboard. `'\u{08}'` requests one
+/// backspace on the guest first responder.
+pub fn keyboard_input(text: &str) {
+    if let Ok(mut fb) = display_buffer().try_lock() {
+        for ch in text.chars() {
+            if fb.keyboard_text.len() < 512 {
+                fb.keyboard_text.push_back(ch);
+            }
+        }
+    }
+}
+
+pub fn keyboard_backspace(count: u32) {
+    if let Ok(mut fb) = display_buffer().try_lock() {
+        for _ in 0..count.min(64) {
+            if fb.keyboard_text.len() < 512 {
+                fb.keyboard_text.push_back('\u{08}');
+            }
+        }
+    }
+}
+
+/// Deliver queued soft-keyboard input to the guest first responder
+/// (`UIKeyInput`: `insertText:` / `deleteBackward`).
+fn dispatch_keyboard_input(env: &mut Environment) {
+    let events: Vec<char> = {
+        let Ok(mut fb) = display_buffer().try_lock() else {
+            return;
+        };
+        fb.keyboard_text.drain(..).collect()
+    };
+    if events.is_empty() {
+        return;
+    }
+    let target = crate::state(env).graphics.first_responder;
+    if target < 0x10000 {
+        return;
+    }
+    for ch in events {
+        if ch == '\u{08}' {
+            crate::objc::msg_send_0(env, target, "deleteBackward");
+        } else {
+            let mut text = String::new();
+            text.push(ch);
+            let ns = crate::state(env).objc.alloc_nsstring(&text);
+            crate::objc::msg_send_1(env, target, "insertText:", ns);
         }
     }
 }
@@ -5406,6 +5504,85 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
     tables.extend_from_slice(entries);
 }
 
+// --- UIKit first responder & soft keyboard (UIKeyInput) -----------------------
+
+fn hm_uiview_can_become_first(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(1);
+}
+
+fn hm_uiview_become_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    crate::state(env).graphics.first_responder = recv;
+    if let Ok(mut fb) = display_buffer().try_lock() {
+        fb.keyboard_commands.push_back("KBSHOW".to_string());
+    }
+    regs.set_ret_int(1); // BOOL YES
+}
+
+fn hm_uiview_resign_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    if crate::state(env).graphics.first_responder == recv {
+        crate::state(env).graphics.first_responder = 0;
+        if let Ok(mut fb) = display_buffer().try_lock() {
+            fb.keyboard_commands.push_back("KBHIDE".to_string());
+        }
+    }
+    regs.set_ret_int(1);
+}
+
+fn hm_uiview_is_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int((crate::state(env).graphics.first_responder == recv) as u64);
+}
+
+fn hm_uikeyinput_insert_text(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let text = crate::objc::nsstring_or_cstring(env, regs.x[2]).unwrap_or_default();
+    crate::state(env)
+        .graphics
+        .uitext_fields
+        .entry(recv)
+        .or_default()
+        .push_str(&text);
+    regs.set_ret_int(0);
+}
+
+fn hm_uikeyinput_delete_backward(
+    env: &mut Environment,
+    regs: &mut Regs,
+    recv: GuestUSize,
+    _sel: &str,
+) {
+    if let Some(text) = crate::state(env).graphics.uitext_fields.get_mut(&recv) {
+        text.pop();
+    }
+    regs.set_ret_int(0);
+}
+
+fn hm_uikeyinput_has_text(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    regs.set_ret_int(
+        crate::state(env)
+            .graphics
+            .uitext_fields
+            .get(&recv)
+            .map(|s| !s.is_empty())
+            .unwrap_or(false) as u64,
+    );
+}
+
+fn hm_uitextfield_text(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let text = crate::state(env)
+        .graphics
+        .uitext_fields
+        .get(&recv)
+        .cloned()
+        .unwrap_or_default();
+    let ns = crate::state(env).objc.alloc_nsstring(&text);
+    regs.set_ret_int(ns);
+}
+
+fn hm_uitextfield_set_text(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
+    let text = crate::objc::nsstring_or_cstring(env, regs.x[2]).unwrap_or_default();
+    crate::state(env).graphics.uitext_fields.insert(recv, text);
+    regs.set_ret_int(0);
+}
+
 pub fn init(env: &mut Environment) {
     let classes = [
         "MTLDevice",
@@ -6298,6 +6475,46 @@ pub fn init(env: &mut Environment) {
         "timestamp",
         MethodImp::Host(hm_uitouch_timestamp),
     );
+    // UIKit first responder & soft keyboard (UIKeyInput). A game view that
+    // takes first responder makes the Android soft keyboard appear; typed
+    // characters are delivered back through `insertText:`/`deleteBackward`.
+    for class in ["UIView", "UITextField", "UITextView", "UIControl"] {
+        objc.add_instance_method(
+            class,
+            "canBecomeFirstResponder",
+            MethodImp::Host(hm_uiview_can_become_first),
+        );
+        objc.add_instance_method(
+            class,
+            "becomeFirstResponder",
+            MethodImp::Host(hm_uiview_become_first),
+        );
+        objc.add_instance_method(
+            class,
+            "resignFirstResponder",
+            MethodImp::Host(hm_uiview_resign_first),
+        );
+        objc.add_instance_method(
+            class,
+            "isFirstResponder",
+            MethodImp::Host(hm_uiview_is_first),
+        );
+    }
+    for class in ["UITextField", "UITextView"] {
+        objc.add_instance_method(
+            class,
+            "insertText:",
+            MethodImp::Host(hm_uikeyinput_insert_text),
+        );
+        objc.add_instance_method(
+            class,
+            "deleteBackward",
+            MethodImp::Host(hm_uikeyinput_delete_backward),
+        );
+        objc.add_instance_method(class, "hasText", MethodImp::Host(hm_uikeyinput_has_text));
+        objc.add_instance_method(class, "text", MethodImp::Host(hm_uitextfield_text));
+        objc.add_instance_method(class, "setText:", MethodImp::Host(hm_uitextfield_set_text));
+    }
     objc.add_instance_method(
         "UIEvent",
         "allTouches",
@@ -6468,3 +6685,72 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod audio_keyboard_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    #[test]
+    fn pull_audio_pcm_drains_ring_and_caps() {
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            fb.audio_pcm.clear();
+            for i in 0..10i16 {
+                fb.audio_pcm.push_back(i);
+            }
+        }
+        let mut out = [0i16; 4];
+        assert_eq!(pull_audio_pcm(&mut out), 4);
+        assert_eq!(out, [0, 1, 2, 3]);
+        let mut tail = [0i16; 16];
+        assert_eq!(pull_audio_pcm(&mut tail), 6);
+        assert_eq!(&tail[..6], &[4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn keyboard_input_queues_chars_and_backspaces() {
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            fb.keyboard_text.clear();
+        }
+        keyboard_input("hi");
+        keyboard_backspace(1);
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            assert_eq!(
+                fb.keyboard_text.iter().copied().collect::<Vec<_>>(),
+                vec!['h', 'i', '\u{08}']
+            );
+            fb.keyboard_text.clear();
+        }
+    }
+
+    #[test]
+    fn become_first_responder_records_target_and_commands() {
+        let mut env = Environment::new(Settings::default());
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            fb.keyboard_commands.clear();
+        }
+        let mut regs = Regs::new();
+        hm_uiview_become_first(&mut env, &mut regs, 0x1234, "becomeFirstResponder");
+        assert_eq!(regs.x[0], 1);
+        assert_eq!(crate::state(&mut env).graphics.first_responder, 0x1234);
+        hm_uiview_is_first(&mut env, &mut regs, 0x1234, "isFirstResponder");
+        assert_eq!(regs.x[0], 1);
+        hm_uiview_is_first(&mut env, &mut regs, 0x9999, "isFirstResponder");
+        assert_eq!(regs.x[0], 0);
+        {
+            let mut fb = display_buffer().lock().unwrap();
+            assert!(fb.keyboard_commands.iter().any(|c| c == "KBSHOW"));
+            fb.keyboard_commands.clear();
+        }
+        hm_uiview_resign_first(&mut env, &mut regs, 0x1234, "resignFirstResponder");
+        assert_eq!(crate::state(&mut env).graphics.first_responder, 0);
+        {
+            let fb = display_buffer().lock().unwrap();
+            assert!(fb.keyboard_commands.iter().any(|c| c == "KBHIDE"));
+        }
+    }
+}
