@@ -5,7 +5,7 @@
  */
 //! Load-time code patching.
 //!
-//! Two instruction shapes in guest code cannot run as-is on a Linux /
+//! Three instruction shapes in guest code cannot run as-is on a Linux /
 //! Android host:
 //!
 //! * `svc #0` with the Darwin syscall number in `x16`. On the host this
@@ -15,6 +15,13 @@
 //! * `mrs xN, tpidrro_el0` (and `tpidr_el0`), which read the guest TLS
 //!   base. Replaced the same way; the dispatcher fills `xN` with the
 //!   current guest thread's TLS pointer.
+//! * `mrs xN, cntpct_el0` / `cntvct_el0` / `cntfrq_el0`, which read the
+//!   ARM64 system counters. Many hosts trap EL0 counter access (the
+//!   guest sees `SIGILL`), and the counter frequency varies by device,
+//!   so the reads are emulated instead: `cntfrq_el0` reports
+//!   [COUNTER_FREQ_HZ] and the counters report monotonic nanoseconds
+//!   ([emulated_counter_value]), a consistent pair that matches the
+//!   `mach_absolute_time` HLE (nanoseconds, 1/1 timebase).
 //!
 //! Trampoline stubs live in a pool mapped near the guest image (within
 //! ±128MB so the `b` patch reaches). Stubs load the host entry address
@@ -58,6 +65,12 @@ pub fn svc_imm(insn: u32) -> u32 {
 pub const MRS_TPIDRRO_EL0: u32 = 0xd53b_d060;
 /// `mrs xN, tpidr_el0` base encoding.
 pub const MRS_TPIDR_EL0: u32 = 0xd53b_d040;
+/// `mrs xN, cntfrq_el0` base encoding (counter frequency).
+pub const MRS_CNTFRQ_EL0: u32 = 0xd53b_e000;
+/// `mrs xN, cntpct_el0` base encoding (physical count).
+pub const MRS_CNTPCT_EL0: u32 = 0xd53b_e020;
+/// `mrs xN, cntvct_el0` base encoding (virtual count).
+pub const MRS_CNTVCT_EL0: u32 = 0xd53b_e040;
 
 pub fn mrs_tls_dest(insn: u32) -> Option<u32> {
     if insn & 0xffff_ffe0 == MRS_TPIDRRO_EL0 || insn & 0xffff_ffe0 == MRS_TPIDR_EL0 {
@@ -65,6 +78,88 @@ pub fn mrs_tls_dest(insn: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Which emulated system counter a [`PatchKind::CounterRead`] site reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CounterReg {
+    /// `cntfrq_el0`: counter frequency in ticks per second.
+    Freq,
+    /// `cntpct_el0` / `cntvct_el0`: counter value.
+    Count,
+}
+
+/// Destination register and counter kind for `mrs xN, cnt*_el0`
+/// (Rt in the low 5 bits).
+pub fn mrs_counter_dest(insn: u32) -> Option<(u32, CounterReg)> {
+    let reg = match insn & 0xffff_ffe0 {
+        MRS_CNTFRQ_EL0 => CounterReg::Freq,
+        MRS_CNTPCT_EL0 | MRS_CNTVCT_EL0 => CounterReg::Count,
+        _ => return None,
+    };
+    Some((insn & 0x1f, reg))
+}
+
+/// Emulated `cntfrq_el0`: 1 GHz, so emulated counter ticks are
+/// nanoseconds — the same convention as the `mach_absolute_time` HLE.
+pub const COUNTER_FREQ_HZ: u64 = 1_000_000_000;
+
+/// Value the emulated system counter registers report: `cntfrq_el0`
+/// returns [COUNTER_FREQ_HZ]; `cntpct_el0` / `cntvct_el0` return
+/// `CLOCK_MONOTONIC` nanoseconds.
+///
+/// Async-signal-safe (plain `clock_gettime`), so the SIGILL recovery in
+/// `abi` can call it too. On non-Unix hosts (where guest code never
+/// runs) the counter reads 0.
+pub fn emulated_counter_value(reg: CounterReg) -> u64 {
+    match reg {
+        CounterReg::Freq => COUNTER_FREQ_HZ,
+        CounterReg::Count => monotonic_nanos(),
+    }
+}
+
+/// `CLOCK_MONOTONIC` value per platform (Rust's `std::time` exposes no
+/// absolute monotonic reading).
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+const CLOCK_MONOTONIC: i32 = 1;
+#[cfg(all(unix, target_os = "macos"))]
+const CLOCK_MONOTONIC: i32 = 6;
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+))]
+const CLOCK_MONOTONIC: i32 = 1; // best-effort for other hosts
+
+#[cfg(unix)]
+#[repr(C)]
+struct HostTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(unix)]
+fn monotonic_nanos() -> u64 {
+    // SAFETY: `clock_gettime` is async-signal-safe and fills the
+    // stack-local timespec; the clock id is the platform's
+    // `CLOCK_MONOTONIC` and the struct layout matches the host's.
+    unsafe {
+        extern "C" {
+            fn clock_gettime(clk: i32, ts: *mut HostTimespec) -> i32;
+        }
+        let mut ts = HostTimespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if clock_gettime(CLOCK_MONOTONIC, &mut ts) != 0 {
+            return 0;
+        }
+        (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+    }
+}
+
+#[cfg(not(unix))]
+fn monotonic_nanos() -> u64 {
+    0
 }
 
 /// Encode `b target` at `pc`, or `None` if out of range.
@@ -179,6 +274,10 @@ pub enum PatchKind {
     Syscall,
     /// TLS base read (`mrs xN, tpidrro_el0`); fill register `rt`.
     TlsRead { rt: u32 },
+    /// System counter read (`mrs xN, cntfrq_el0` / `cntpct_el0` /
+    /// `cntvct_el0`); fill register `rt` with
+    /// [emulated_counter_value] of `reg`.
+    CounterRead { rt: u32, reg: CounterReg },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,6 +311,11 @@ pub fn scan_sites(code: &[u8], code_addr: GuestUSize) -> Vec<PatchSite> {
             sites.push(PatchSite {
                 addr: code_addr + off as GuestUSize,
                 kind: PatchKind::TlsRead { rt },
+            });
+        } else if let Some((rt, reg)) = mrs_counter_dest(insn) {
+            sites.push(PatchSite {
+                addr: code_addr + off as GuestUSize,
+                kind: PatchKind::CounterRead { rt, reg },
             });
         }
         off += 4;
@@ -394,18 +498,58 @@ mod tests {
     }
 
     #[test]
+    fn mrs_counter_detection() {
+        // The Minecraft 1.17 crash instruction: `mrs x0, cntpct_el0`.
+        assert_eq!(
+            mrs_counter_dest(0xd53b_e020),
+            Some((0, CounterReg::Count))
+        );
+        assert_eq!(
+            mrs_counter_dest(0xd53b_e025),
+            Some((5, CounterReg::Count))
+        ); // mrs x5, cntpct_el0
+        assert_eq!(
+            mrs_counter_dest(0xd53b_e041),
+            Some((1, CounterReg::Count))
+        ); // mrs x1, cntvct_el0
+        assert_eq!(
+            mrs_counter_dest(0xd53b_e008),
+            Some((8, CounterReg::Freq))
+        ); // mrs x8, cntfrq_el0
+        assert_eq!(mrs_counter_dest(0xd53b_d060), None); // tpidrro is not a counter
+        assert_eq!(mrs_counter_dest(0xd53b_d040), None);
+        assert_eq!(mrs_counter_dest(0xd65f_03c0), None); // ret
+    }
+
+    #[test]
+    fn counter_values_are_consistent() {
+        assert_eq!(emulated_counter_value(CounterReg::Freq), COUNTER_FREQ_HZ);
+        let a = emulated_counter_value(CounterReg::Count);
+        let b = emulated_counter_value(CounterReg::Count);
+        assert!(b >= a, "counter must not go backwards");
+    }
+
+    #[test]
     fn scan_finds_sites() {
         let mut code = Vec::new();
         let push = |code: &mut Vec<u8>, insn: u32| code.extend_from_slice(&insn.to_le_bytes());
         push(&mut code, 0xd280_0020); // mov x0, #1
         push(&mut code, 0xd400_0001); // svc
         push(&mut code, 0xd53b_d061); // mrs x1, tpidrro_el0
+        push(&mut code, 0xd53b_e020); // mrs x0, cntpct_el0
         push(&mut code, 0xd65f_03c0); // ret
         let sites = scan_sites(&code, 0x1000_4000);
-        assert_eq!(sites.len(), 2);
+        assert_eq!(sites.len(), 3);
         assert_eq!(sites[0].addr, 0x1000_4004);
         assert_eq!(sites[0].kind, PatchKind::Syscall);
         assert_eq!(sites[1].kind, PatchKind::TlsRead { rt: 1 });
+        assert_eq!(
+            sites[2].kind,
+            PatchKind::CounterRead {
+                rt: 0,
+                reg: CounterReg::Count
+            }
+        );
     }
 
     #[test]

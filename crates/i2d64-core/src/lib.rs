@@ -18,8 +18,9 @@
 //!   used for guest `malloc`.
 //! * [loader] — maps images at their preferred addresses (with a slide
 //!   when the preferred range is busy) and applies fixups.
-//! * [patcher] — rewrites `svc` and `mrs xN, tpidrro_el0` in guest code
-//!   into branches to host trampolines.
+//! * [patcher] — rewrites `svc`, `mrs xN, tpidrro_el0` and system
+//!   counter reads (`mrs xN, cnt*_el0`) in guest code into branches to
+//!   host trampolines.
 //! * [abi] — the Darwin ARM64 register/stack convention: [abi::Regs],
 //!   the guest->host dispatcher and host->guest calls.
 //! * [dyld] — the HLE symbol registry that binds resolve against.

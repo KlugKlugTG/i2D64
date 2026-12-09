@@ -839,6 +839,22 @@ mod signal_guard {
                 }
                 return;
             }
+            // Fast recovery for unpatched system counter reads (`mrs xRt,
+            // cntfrq_el0` / `cntpct_el0` / `cntvct_el0`): many hosts trap
+            // EL0 counter access (SIGILL), so emulate the read with the
+            // same values the patch dispatcher fills in.
+            if let Some((rt, reg)) = crate::patcher::mrs_counter_dest(insn) {
+                let value = crate::patcher::emulated_counter_value(reg);
+                if (rt as usize) < 31 {
+                    unsafe {
+                        *regs_ptr.add(rt as usize) = value;
+                    }
+                }
+                unsafe {
+                    *pc_ptr = pc.wrapping_add(4);
+                }
+                return;
+            }
         }
 
         // Fast recovery for `SEGV_ACCERR` (`si_code == 2`) when writing to a read-only

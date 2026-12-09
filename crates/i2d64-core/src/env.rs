@@ -558,6 +558,11 @@ impl Environment {
                     regs.x[rt as usize] = tls;
                 }
             }
+            PatchKind::CounterRead { rt, reg } => {
+                if (rt as usize) < 31 {
+                    regs.x[rt as usize] = crate::patcher::emulated_counter_value(reg);
+                }
+            }
         }
     }
 
