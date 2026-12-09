@@ -78,6 +78,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ftime(3)` fills `struct timeb` (`time`, `millitm`, minutes-west `timezone`,
   zero `dstflag`), reported with Geometry Jump stopping on the missing `_ftime`
   symbol.
+- The `std::__1::locale` bundle around `name()`: `locale::classic()` returns the
+  shared classic-locale object, `locale::global()` installs nothing and returns
+  the previous global locale through `x8` sret, the `locale(const char*)` and
+  `locale(const locale&, const char*, int)` constructors are accepted, and
+  `operator==`/`operator!=` compare every emulated locale as the classic locale.
+- Real GCD and POSIX counting semaphores: `dispatch_semaphore_create`/`_wait`/
+  `_signal` and `dispatch_group_enter`/`_leave`/`_wait`/`_notify` block and wake
+  through a proper counter + condvar (with the guest-wide lock released while
+  waiting), and the POSIX `sem_init`/`sem_destroy`/`sem_wait`/`sem_trywait`/
+  `sem_timedwait`/`sem_post`/`sem_getvalue` family is implemented over the same
+  primitive (`sem_t` is a pointer on Darwin).
+- Android-side `pthread_rwlock_*` (real bionic read-write locks) and
+  `pthread_cond_timedwait_relative_np` (relative-deadline condvar waits).
 
 ### Fixed
 
@@ -141,6 +154,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `-userInfo` are implemented: since the HLE has no Objective-C unwinder, a
   raise is reported through the log with its formatted reason instead of
   silently returning 0.
+- `std::__1::locale::name()` (missing `__ZNKSt3__16locale4nameEv`, reported with
+  Minecraft 1.17) now returns the classic-locale name `"C"` through the `x8`
+  sret `std::string`. The auto-stub faked a 0 return and never wrote the sret
+  slot, so the caller read a garbage string and failed its archive check with
+  `Unrecognized compressed archive: {0}`.
+- `dispatch_semaphore_wait`/`_signal` and `dispatch_group_wait` were no-ops that
+  returned success immediately: games waiting for a render/audio thread on a GCD
+  semaphore spun at full speed around an empty queue (stuck at 0 fps with 0 draw
+  calls while still "running"). POSIX `sem_*` was missing entirely and got the
+  same busy-loop from the auto-stub. They now block properly.
+- `dispatch_time` resolves `DISPATCH_TIME_NOW` against the monotonic clock
+  instead of adding to zero, so relative timer deadlines are real absolute
+  deadlines and semaphore/group waits expire at the right time.
+- The `numpunct<char>` member symbols were registered with wrong Itanium length
+  prefixes (`11decimal_point`, `12thousands_sep`, `7grouping`, `8falsename`);
+  they now use the correct manglings.
 
 ### Changed
 

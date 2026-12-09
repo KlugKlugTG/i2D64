@@ -13,10 +13,12 @@ use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::dyld::lookup_symbol;
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
-use i2d64_core::memory::{guest_aligned_alloc, guest_free, guest_malloc};
+use i2d64_core::memory::{guest_aligned_alloc, guest_free, guest_malloc, DARWIN_EINTR, DARWIN_EINVAL};
 use i2d64_log::log_dbg;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "android")]
 #[path = "pthread_native.rs"]
@@ -52,6 +54,11 @@ pub struct DispatchPthreadState {
     num_get: GuestUSize,
     numpunct: GuestUSize,
     fallback_facet: GuestUSize,
+    locale_classic: GuestUSize,
+    /// Counting primitives behind `dispatch_semaphore`, `dispatch_group`
+    /// and POSIX `sem_t`, keyed by the guest object address.
+    sems: HashMap<u64, Arc<Latch>>,
+    groups: HashMap<u64, Arc<GroupState>>,
     thread_priorities: HashMap<u64, i32>,
     cancellation_state: i32,
 }
@@ -76,6 +83,9 @@ impl DispatchPthreadState {
             num_get: 0,
             numpunct: 0,
             fallback_facet: 0,
+            locale_classic: 0,
+            sems: HashMap::new(),
+            groups: HashMap::new(),
             thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
             cancellation_state: 0,
         }
@@ -430,21 +440,295 @@ pub fn s_dispatch_after_f(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
+/// A counting primitive behind GCD semaphores, GCD groups and POSIX
+/// `sem_t`. Guest addresses key the instances; blocking waits release the
+/// emulator-wide guest lock so other guest threads can make progress.
+struct Latch {
+    count: Mutex<i64>,
+    cond: Condvar,
+}
+
+enum Wait {
+    Try,
+    Forever,
+    Until(Instant),
+}
+
+impl Latch {
+    fn new(count: i64) -> Self {
+        Self {
+            count: Mutex::new(count),
+            cond: Condvar::new(),
+        }
+    }
+
+    /// Semaphore wait: block until the count is positive, then take one.
+    fn take(&self, wait: Wait) -> bool {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *count > 0 {
+                *count -= 1;
+                return true;
+            }
+            match wait {
+                Wait::Try => return false,
+                Wait::Forever => {
+                    count = self.cond.wait(count).unwrap_or_else(|e| e.into_inner());
+                }
+                Wait::Until(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let (guard, _) = self
+                        .cond
+                        .wait_timeout(count, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    count = guard;
+                }
+            }
+        }
+    }
+
+    /// Semaphore post: increment and wake one waiter. Returns the
+    /// previous count like `dispatch_semaphore_signal`.
+    fn give(&self) -> i64 {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = *count;
+        *count += 1;
+        self.cond.notify_one();
+        previous
+    }
+
+    fn enter(&self) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
+    /// Group leave: decrement and report whether the count reached zero.
+    fn leave(&self) -> bool {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count <= 0 {
+            *count = 0;
+            self.cond.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) == 0
+    }
+
+    fn current(&self) -> i64 {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Group wait: block until the count reaches zero.
+    fn wait_zero(&self, wait: Wait) -> bool {
+        let mut count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if *count == 0 {
+                return true;
+            }
+            match wait {
+                Wait::Try => return false,
+                Wait::Forever => {
+                    count = self.cond.wait(count).unwrap_or_else(|e| e.into_inner());
+                }
+                Wait::Until(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let (guard, _) = self
+                        .cond
+                        .wait_timeout(count, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    count = guard;
+                }
+            }
+        }
+    }
+
+    fn set(&self, value: i64) {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) = value;
+        self.cond.notify_all();
+    }
+}
+
+struct GroupState {
+    latch: Latch,
+    notifies: Mutex<Vec<u64>>,
+}
+
+// --- POSIX unnamed semaphores (`sem_t` is a pointer on Darwin) ----------------
+
+fn posix_sem(env: &mut Environment, address: u64) -> Option<Arc<Latch>> {
+    crate::state(env).dispatch.sems.get(&address).cloned()
+}
+
+fn s_sem_init(env: &mut Environment, regs: &mut Regs) {
+    let (slot, _pshared, value) = (regs.x[0], regs.x[1], regs.x[2]);
+    if slot == 0 {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let object = guest_malloc(16).to_bits();
+    if object == 0 {
+        crate::fail(env, regs, 12); // ENOMEM
+        return;
+    }
+    crate::state(env)
+        .dispatch
+        .sems
+        .insert(object, Arc::new(Latch::new(value as i64)));
+    unsafe { guest_write_u64(slot, object) };
+    regs.set_ret_i32(0);
+}
+
+fn s_sem_destroy(env: &mut Environment, regs: &mut Regs) {
+    crate::state(env).dispatch.sems.remove(&regs.x[0]);
+    regs.set_ret_i32(0);
+}
+
+fn s_sem_wait(env: &mut Environment, regs: &mut Regs) {
+    let Some(latch) = posix_sem(env, regs.x[0]) else {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let acquired = latch.take(Wait::Forever);
+    lock.reacquire(depth);
+    if acquired {
+        regs.set_ret_i32(0);
+    } else {
+        crate::fail(env, regs, DARWIN_EINTR);
+    }
+}
+
+fn s_sem_trywait(env: &mut Environment, regs: &mut Regs) {
+    let Some(latch) = posix_sem(env, regs.x[0]) else {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    if latch.take(Wait::Try) {
+        regs.set_ret_i32(0);
+    } else {
+        crate::fail(env, regs, 35); // EAGAIN
+    }
+}
+
+fn s_sem_timedwait(env: &mut Environment, regs: &mut Regs) {
+    let (sem, abstime) = (regs.x[0], regs.x[1]);
+    let Some(latch) = posix_sem(env, sem) else {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    if abstime == 0 {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    let seconds = unsafe { guest_read_u64(abstime) } as i64;
+    let nanos = unsafe { guest_read_u64(abstime + 8) } as i64;
+    // `sem_timedwait` deadlines are CLOCK_REALTIME-absolute.
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let deadline_ns = seconds as i128 * 1_000_000_000 + nanos as i128;
+    let now_ns = now_secs.as_nanos() as i128;
+    let wait = if deadline_ns <= now_ns {
+        Wait::Try
+    } else {
+        Wait::Until(Instant::now() + Duration::from_nanos((deadline_ns - now_ns) as u64))
+    };
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let acquired = latch.take(wait);
+    lock.reacquire(depth);
+    if acquired {
+        regs.set_ret_i32(0);
+    } else {
+        crate::fail(env, regs, 60); // ETIMEDOUT
+    }
+}
+
+fn s_sem_post(env: &mut Environment, regs: &mut Regs) {
+    let Some(latch) = posix_sem(env, regs.x[0]) else {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    latch.give();
+    regs.set_ret_i32(0);
+}
+
+fn s_sem_getvalue(env: &mut Environment, regs: &mut Regs) {
+    let (sem, out) = (regs.x[0], regs.x[1]);
+    let Some(latch) = posix_sem(env, sem) else {
+        crate::fail(env, regs, DARWIN_EINVAL);
+        return;
+    };
+    if out != 0 {
+        unsafe { guest_write_u64(out, latch.current() as u64) };
+    }
+    regs.set_ret_i32(0);
+}
+
 pub fn s_dispatch_semaphore_create(env: &mut Environment, regs: &mut Regs) {
+    let value = regs.arg_int(1) as i64;
     let s = crate::state(env).objc.alloc_object("OS_dispatch_semaphore");
+    crate::state(env)
+        .dispatch
+        .sems
+        .insert(s, Arc::new(Latch::new(value)));
     regs.set_ret_int(s);
 }
 
-pub fn s_dispatch_semaphore_wait(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0);
+pub fn s_dispatch_semaphore_wait(env: &mut Environment, regs: &mut Regs) {
+    let sem = regs.arg_int(0);
+    let timeout = regs.arg_int(1);
+    let Some(latch) = crate::state(env).dispatch.sems.get(&sem).cloned() else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let wait = dispatch_wait_kind(timeout);
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let acquired = latch.take(wait);
+    lock.reacquire(depth);
+    // 0 = acquired; non-zero = timed out (DISPATCH_TIME_NOW try-waits must
+    // stay distinguishable from success).
+    regs.set_ret_int(if acquired {
+        0
+    } else if timeout == 0 {
+        1
+    } else {
+        timeout
+    });
 }
 
-pub fn s_dispatch_semaphore_signal(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0);
+pub fn s_dispatch_semaphore_signal(env: &mut Environment, regs: &mut Regs) {
+    let sem = regs.arg_int(0);
+    let previous = crate::state(env)
+        .dispatch
+        .sems
+        .get(&sem)
+        .map(|latch| latch.give())
+        .unwrap_or(0);
+    regs.set_ret_int(previous as u64);
 }
 
 pub fn s_dispatch_group_create(env: &mut Environment, regs: &mut Regs) {
     let g = crate::state(env).objc.alloc_object("OS_dispatch_group");
+    crate::state(env).dispatch.groups.insert(
+        g,
+        Arc::new(GroupState {
+            latch: Latch::new(0),
+            notifies: Mutex::new(Vec::new()),
+        }),
+    );
     regs.set_ret_int(g);
 }
 
@@ -454,34 +738,130 @@ pub fn s_dispatch_group_async(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(0);
 }
 
-pub fn s_dispatch_group_enter(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_dispatch_group_enter(env: &mut Environment, regs: &mut Regs) {
+    let g = regs.arg_int(0);
+    if let Some(group) = crate::state(env).dispatch.groups.get(&g) {
+        group.latch.enter();
+    }
     regs.set_ret_int(0);
 }
 
-pub fn s_dispatch_group_leave(_env: &mut Environment, regs: &mut Regs) {
+pub fn s_dispatch_group_leave(env: &mut Environment, regs: &mut Regs) {
+    let g = regs.arg_int(0);
+    let drained = crate::state(env)
+        .dispatch
+        .groups
+        .get(&g)
+        .map(|group| {
+            if group.latch.leave() {
+                std::mem::take(&mut *group.notifies.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                Vec::new()
+            }
+        })
+        .unwrap_or_default();
+    for block in drained {
+        crate::state(env)
+            .dispatch
+            .main_queue_tasks
+            .push_back(QueuedBlock {
+                block_or_ctx: block,
+                func: None,
+            });
+    }
     regs.set_ret_int(0);
 }
 
 pub fn s_dispatch_group_notify(env: &mut Environment, regs: &mut Regs) {
+    let g = regs.arg_int(0);
     let block = regs.arg_int(2);
-    crate::state(env)
-        .dispatch
-        .main_queue_tasks
-        .push_back(QueuedBlock {
-            block_or_ctx: block,
-            func: None,
-        });
+    let ready = match crate::state(env).dispatch.groups.get(&g) {
+        Some(group) => {
+            if group.latch.is_zero() {
+                true
+            } else {
+                group
+                    .notifies
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(block);
+                false
+            }
+        }
+        None => true,
+    };
+    if ready {
+        crate::state(env)
+            .dispatch
+            .main_queue_tasks
+            .push_back(QueuedBlock {
+                block_or_ctx: block,
+                func: None,
+            });
+    }
     regs.set_ret_int(0);
 }
 
-pub fn s_dispatch_group_wait(_env: &mut Environment, regs: &mut Regs) {
-    regs.set_ret_int(0);
+pub fn s_dispatch_group_wait(env: &mut Environment, regs: &mut Regs) {
+    let g = regs.arg_int(0);
+    let timeout = regs.arg_int(1);
+    let Some(group) = crate::state(env).dispatch.groups.get(&g).cloned() else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let wait = dispatch_wait_kind(timeout);
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    let done = group.latch.wait_zero(wait);
+    lock.reacquire(depth);
+    regs.set_ret_int(if done {
+        0
+    } else if timeout == 0 {
+        1
+    } else {
+        timeout
+    });
+}
+
+/// `dispatch_time_t` values: 0 = `DISPATCH_TIME_NOW`, `~0` =
+/// `DISPATCH_TIME_FOREVER`, otherwise an absolute deadline in
+/// `mach_absolute_time` nanoseconds (which the emulation reports as
+/// `CLOCK_MONOTONIC` nanoseconds).
+fn dispatch_wait_kind(timeout: u64) -> Wait {
+    if timeout == u64::MAX {
+        Wait::Forever
+    } else if timeout == 0 {
+        Wait::Try
+    } else {
+        let now = monotonic_ns();
+        if timeout <= now {
+            Wait::Try
+        } else {
+            Wait::Until(Instant::now() + Duration::from_nanos(timeout - now))
+        }
+    }
+}
+
+fn monotonic_ns() -> u64 {
+    // SAFETY: plain clock read into a stack timespec.
+    unsafe {
+        let mut ts: libc::timespec = std::mem::zeroed();
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) != 0 {
+            return 0;
+        }
+        ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
 }
 
 pub fn s_dispatch_time(_env: &mut Environment, regs: &mut Regs) {
     let when = regs.arg_int(0);
-    let delta = regs.arg_int(1);
-    regs.set_ret_int(when.wrapping_add(delta));
+    let delta = regs.arg_i64(1);
+    if when == u64::MAX {
+        regs.set_ret_int(u64::MAX);
+        return;
+    }
+    let base = if when == 0 { monotonic_ns() } else { when };
+    regs.set_ret_int(base.wrapping_add(delta as u64));
 }
 
 pub fn s_dispatch_source_create(env: &mut Environment, regs: &mut Regs) {
@@ -2024,6 +2404,43 @@ fn s_libcpp_has_facet(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_bool(char_facet(env, regs.x[1]).is_some());
 }
 
+/// `std::__1::locale::name()` — the emulation only has the classic "C"
+/// locale (games check this to pick ASCII-only code paths, e.g. archive
+/// header parsing). Returns the name `std::string` through `x8` sret.
+fn s_libcpp_locale_name(_env: &mut Environment, regs: &mut Regs) {
+    sret_string(regs, "C");
+}
+
+/// `std::__1::locale::classic()` — address of the shared classic locale.
+fn s_libcpp_locale_classic(env: &mut Environment, regs: &mut Regs) {
+    let dispatch = &mut crate::state(env).dispatch;
+    if dispatch.locale_classic == 0 {
+        dispatch.locale_classic = guest_malloc(16).to_bits();
+    }
+    regs.set_ret_int(dispatch.locale_classic);
+}
+
+/// `std::__1::locale::global(const locale&)` — always the classic locale,
+/// so this installs nothing and returns the previous global locale
+/// (a `locale` value through `x8` sret).
+fn s_libcpp_locale_global(env: &mut Environment, regs: &mut Regs) {
+    s_libcpp_locale_classic(env, regs);
+    let previous = regs.x[0];
+    let sret = regs.x[8];
+    if sret >= 0x10000 {
+        unsafe { guest_write_u64(sret, previous) };
+        regs.set_ret_int(sret);
+    }
+}
+
+fn s_libcpp_locale_eq(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_bool(true); // every emulated locale is the classic locale
+}
+
+fn s_libcpp_locale_ne(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_bool(false);
+}
+
 /// Allocate a facet object: vtable pointer at +0 pointing at
 /// `object_size + 16` (two Itanium ABI metadata words precede the
 /// virtual functions), stub entry per slot, then `table_size` bytes of
@@ -3039,6 +3456,13 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("dispatch_semaphore_create", s_dispatch_semaphore_create),
         ("dispatch_semaphore_wait", s_dispatch_semaphore_wait),
         ("dispatch_semaphore_signal", s_dispatch_semaphore_signal),
+        ("sem_init", s_sem_init),
+        ("sem_destroy", s_sem_destroy),
+        ("sem_wait", s_sem_wait),
+        ("sem_trywait", s_sem_trywait),
+        ("sem_timedwait", s_sem_timedwait),
+        ("sem_post", s_sem_post),
+        ("sem_getvalue", s_sem_getvalue),
         ("dispatch_group_create", s_dispatch_group_create),
         ("dispatch_group_async", s_dispatch_group_async),
         ("dispatch_group_enter", s_dispatch_group_enter),
@@ -3618,6 +4042,15 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt3__16localeD1Ev", s_pthread_ok),
         ("_ZNSt3__16localeD2Ev", s_pthread_ok),
         ("_ZNSt3__16localeaSERKS0_", s_libcpp_stream_self),
+        ("_ZNSt3__16localeC1EPKc", s_pthread_ok),
+        ("_ZNSt3__16localeC2EPKc", s_pthread_ok),
+        ("_ZNSt3__16localeC1ERKS0_PKci", s_pthread_ok),
+        ("_ZNSt3__16localeC2ERKS0_PKci", s_pthread_ok),
+        ("_ZNSt3__16locale6classicEv", s_libcpp_locale_classic),
+        ("_ZNSt3__16locale6globalERKS0_", s_libcpp_locale_global),
+        ("_ZNKSt3__16locale4nameEv", s_libcpp_locale_name),
+        ("_ZNKSt3__16localeeqERKS0_", s_libcpp_locale_eq),
+        ("_ZNKSt3__16localeneERKS0_", s_libcpp_locale_ne),
         ("_ZNKSt3__16locale9use_facetERNS0_2idE", s_libcpp_use_facet),
         ("_ZNKSt3__16locale9has_facetERNS0_2idE", s_libcpp_has_facet),
         ("i2d64_facet_keep_alive", |_, _| {}),
@@ -3654,11 +4087,11 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("i2d64_numpunct_true", s_numpunct_true),
         ("i2d64_numpunct_false", s_numpunct_false),
         // `numpunct<char>` non-virtual members (same ABI as the do_ virtuals).
-        ("_ZNKSt3__18numpunctIcE11decimal_pointEv", s_numpunct_dot),
-        ("_ZNKSt3__18numpunctIcE12thousands_sepEv", s_numpunct_comma),
-        ("_ZNKSt3__18numpunctIcE7groupingEv", s_numpunct_grouping),
+        ("_ZNKSt3__18numpunctIcE13decimal_pointEv", s_numpunct_dot),
+        ("_ZNKSt3__18numpunctIcE13thousands_sepEv", s_numpunct_comma),
+        ("_ZNKSt3__18numpunctIcE8groupingEv", s_numpunct_grouping),
         ("_ZNKSt3__18numpunctIcE8truenameEv", s_numpunct_true),
-        ("_ZNKSt3__18numpunctIcE8falsenameEv", s_numpunct_false),
+        ("_ZNKSt3__18numpunctIcE9falsenameEv", s_numpunct_false),
         (
             "_ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv",
             s_pthread_ok,
@@ -4049,5 +4482,171 @@ mod facet_tests {
         s_num_get_i64(&mut env, &mut regs);
         assert_eq!(err, IOS_FAIL);
         assert_eq!(dst, 0x55); // value untouched on failure
+    }
+}
+
+#[cfg(test)]
+mod locale_name_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        env
+    }
+
+    #[test]
+    fn locale_name_writes_classic_c_to_sret() {
+        let mut env = env();
+        // The exact missing symbol from the Minecraft crash report must
+        // resolve (double-underscore prefix tolerance).
+        let report_symbol = "__ZNKSt3__16locale4nameEv";
+        assert!(env.dyld.lookup(report_symbol).is_some());
+        let mut regs = Regs::new();
+        let slot = guest_malloc(24).to_bits();
+        regs.x[8] = slot;
+        s_libcpp_locale_name(&mut env, &mut regs);
+        assert_eq!(regs.x[0], slot); // sret convention
+        assert_eq!(unsafe { libcpp_string_read_bytes(slot) }, b"C");
+    }
+
+    #[test]
+    fn locale_classic_global_and_comparison() {
+        let mut env = env();
+        let mut regs = Regs::new();
+        s_libcpp_locale_classic(&mut env, &mut regs);
+        let classic = regs.x[0];
+        assert!(classic != 0);
+        regs.x[8] = guest_malloc(24).to_bits();
+        s_libcpp_locale_global(&mut env, &mut regs);
+        assert_eq!(regs.x[0], regs.x[8]);
+        assert_eq!(unsafe { guest_read_u64(regs.x[8]) }, classic);
+        s_libcpp_locale_eq(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        s_libcpp_locale_ne(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod semaphore_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        Environment::new(Settings::default())
+    }
+
+    #[test]
+    fn latch_take_give_and_timeout() {
+        let latch = Latch::new(1);
+        assert!(latch.take(Wait::Try));
+        assert!(!latch.take(Wait::Try));
+        let deadline = Instant::now() + Duration::from_millis(1);
+        assert!(!latch.take(Wait::Until(deadline)));
+        latch.give();
+        assert!(latch.take(Wait::Try));
+    }
+
+    #[test]
+    fn latch_wakes_blocked_waiter() {
+        let latch = Arc::new(Latch::new(0));
+        let waiter = {
+            let latch = latch.clone();
+            std::thread::spawn(move || latch.take(Wait::Forever))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        latch.give();
+        assert!(waiter.join().unwrap());
+    }
+
+    #[test]
+    fn dispatch_semaphore_wait_signal() {
+        let mut env = env();
+        let mut regs = Regs::new();
+        regs.x[1] = 1;
+        s_dispatch_semaphore_create(&mut env, &mut regs);
+        let sem = regs.x[0];
+        assert!(sem != 0);
+        // Consumes the initial count.
+        regs.x[0] = sem;
+        regs.x[1] = 0;
+        s_dispatch_semaphore_wait(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        // Try-wait on an empty semaphore returns the timeout unchanged.
+        regs.x[0] = sem;
+        regs.x[1] = 0;
+        s_dispatch_semaphore_wait(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0);
+        regs.x[0] = sem;
+        s_dispatch_semaphore_signal(&mut env, &mut regs);
+        regs.x[0] = sem;
+        regs.x[1] = 0;
+        s_dispatch_semaphore_wait(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn dispatch_group_enter_leave_wait() {
+        let mut env = env();
+        let mut regs = Regs::new();
+        s_dispatch_group_create(&mut env, &mut regs);
+        let group = regs.x[0];
+        assert!(group != 0);
+        regs.x[0] = group;
+        s_dispatch_group_enter(&mut env, &mut regs);
+        regs.x[0] = group;
+        s_dispatch_group_enter(&mut env, &mut regs);
+        regs.x[0] = group;
+        regs.x[1] = 0;
+        s_dispatch_group_wait(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0); // still pending
+        regs.x[0] = group;
+        s_dispatch_group_leave(&mut env, &mut regs);
+        regs.x[0] = group;
+        regs.x[1] = 0;
+        s_dispatch_group_wait(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0);
+        regs.x[0] = group;
+        s_dispatch_group_leave(&mut env, &mut regs);
+        regs.x[0] = group;
+        regs.x[1] = 0;
+        s_dispatch_group_wait(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0); // drained
+    }
+
+    #[test]
+    fn posix_sem_lifecycle() {
+        let mut env = env();
+        let slot = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = slot;
+        regs.x[2] = 1;
+        s_sem_init(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        let sem = unsafe { guest_read_u64(slot) };
+        assert!(sem != 0);
+        regs.x[0] = sem;
+        s_sem_wait(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        regs.x[0] = sem;
+        s_sem_trywait(&mut env, &mut regs);
+        assert_ne!(regs.x[0], 0); // drained: EAGAIN
+        regs.x[0] = sem;
+        s_sem_post(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        regs.x[0] = sem;
+        s_sem_trywait(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        regs.x[0] = sem;
+        regs.x[1] = guest_malloc(8).to_bits();
+        s_sem_getvalue(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+        assert_eq!(unsafe { guest_read_u64(regs.x[1]) }, 0);
+        regs.x[0] = sem;
+        s_sem_destroy(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
     }
 }

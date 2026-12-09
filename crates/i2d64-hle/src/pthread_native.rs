@@ -17,16 +17,20 @@ pub(super) struct Pthreads {
     workers: HashMap<u64, Worker>,
     mutexes: HashMap<u64, Arc<NativeMutex>>,
     conditions: HashMap<u64, Arc<NativeCond>>,
+    rwlocks: HashMap<u64, Arc<NativeRwLock>>,
 }
 
 struct NativeMutex(UnsafeCell<libc::pthread_mutex_t>);
 struct NativeCond(UnsafeCell<libc::pthread_cond_t>);
+struct NativeRwLock(UnsafeCell<libc::pthread_rwlock_t>);
 
 // SAFETY: Bionic owns the synchronization state inside these cells.
 unsafe impl Send for NativeMutex {}
 unsafe impl Sync for NativeMutex {}
 unsafe impl Send for NativeCond {}
 unsafe impl Sync for NativeCond {}
+unsafe impl Send for NativeRwLock {}
+unsafe impl Sync for NativeRwLock {}
 
 impl Drop for NativeMutex {
     fn drop(&mut self) {
@@ -37,6 +41,12 @@ impl Drop for NativeMutex {
 impl Drop for NativeCond {
     fn drop(&mut self) {
         unsafe { libc::pthread_cond_destroy(self.0.get()) };
+    }
+}
+
+impl Drop for NativeRwLock {
+    fn drop(&mut self) {
+        unsafe { libc::pthread_rwlock_destroy(self.0.get()) };
     }
 }
 
@@ -234,6 +244,88 @@ fn cond_timedwait(env: &mut Environment, regs: &mut Regs) {
     wait(env, regs, regs.x[1], Some(deadline));
 }
 
+fn cond_timedwait_relative(env: &mut Environment, regs: &mut Regs) {
+    // pthread_cond_timedwait_relative_np(cond, mutex, const timespec *rel)
+    let address = regs.x[2];
+    if address == 0 {
+        result(regs, libc::EINVAL);
+        return;
+    }
+    let rel_secs = unsafe { guest_read_u64(address) } as libc::time_t;
+    let rel_nanos = unsafe { guest_read_u64(address + 8) } as libc::c_long;
+    // SAFETY: plain clock read into a stack timespec.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut now) };
+    let mut total = now.tv_sec as i64 + rel_secs as i64;
+    let mut nanos = now.tv_nsec + rel_nanos as i64;
+    if nanos >= 1_000_000_000 {
+        total += 1;
+        nanos -= 1_000_000_000;
+    }
+    let deadline = libc::timespec {
+        tv_sec: total as libc::time_t,
+        tv_nsec: nanos as libc::c_long,
+    };
+    wait(env, regs, regs.x[1], Some(deadline));
+}
+
+fn rwlock(env: &mut Environment, address: u64) -> Arc<NativeRwLock> {
+    native(env)
+        .rwlocks
+        .entry(address)
+        .or_insert_with(|| {
+            let lock = Arc::new(NativeRwLock(UnsafeCell::new(unsafe { std::mem::zeroed() })));
+            unsafe { libc::pthread_rwlock_init(lock.0.get(), ptr::null()) };
+            lock
+        })
+        .clone()
+}
+
+fn rwlock_init(env: &mut Environment, regs: &mut Regs) {
+    native(env).rwlocks.remove(&regs.x[0]);
+    rwlock(env, regs.x[0]);
+    result(regs, 0);
+}
+
+fn rwlock_destroy(env: &mut Environment, regs: &mut Regs) {
+    native(env).rwlocks.remove(&regs.x[0]);
+    result(regs, 0);
+}
+
+fn rwlock_block(
+    env: &mut Environment,
+    regs: &mut Regs,
+    access: unsafe extern "C" fn(*mut libc::pthread_rwlock_t) -> i32,
+) {
+    let lock = rwlock(env, regs.x[0]);
+    let guard = env.lock.clone();
+    let depth = guard.release_all();
+    let code = unsafe { access(lock.0.get()) };
+    guard.reacquire(depth);
+    result(regs, code);
+}
+
+fn rwlock_rdlock(env: &mut Environment, regs: &mut Regs) {
+    rwlock_block(env, regs, libc::pthread_rwlock_rdlock);
+}
+
+fn rwlock_tryrdlock(env: &mut Environment, regs: &mut Regs) {
+    rwlock_block(env, regs, libc::pthread_rwlock_tryrdlock);
+}
+
+fn rwlock_wrlock(env: &mut Environment, regs: &mut Regs) {
+    rwlock_block(env, regs, libc::pthread_rwlock_wrlock);
+}
+
+fn rwlock_trywrlock(env: &mut Environment, regs: &mut Regs) {
+    rwlock_block(env, regs, libc::pthread_rwlock_trywrlock);
+}
+
+fn rwlock_unlock(env: &mut Environment, regs: &mut Regs) {
+    let lock = rwlock(env, regs.x[0]);
+    result(regs, unsafe { libc::pthread_rwlock_unlock(lock.0.get()) });
+}
+
 fn cpp_wait(env: &mut Environment, regs: &mut Regs) {
     let mutex = unsafe { guest_read_u64(regs.x[1]) };
     wait(env, regs, mutex, None);
@@ -264,6 +356,14 @@ pub(crate) fn register(table: &mut [(&str, HostFn)]) {
         ("pthread_cond_broadcast", cond_broadcast),
         ("pthread_cond_wait", cond_wait),
         ("pthread_cond_timedwait", cond_timedwait),
+        ("pthread_cond_timedwait_relative_np", cond_timedwait_relative),
+        ("pthread_rwlock_init", rwlock_init),
+        ("pthread_rwlock_destroy", rwlock_destroy),
+        ("pthread_rwlock_rdlock", rwlock_rdlock),
+        ("pthread_rwlock_tryrdlock", rwlock_tryrdlock),
+        ("pthread_rwlock_wrlock", rwlock_wrlock),
+        ("pthread_rwlock_trywrlock", rwlock_trywrlock),
+        ("pthread_rwlock_unlock", rwlock_unlock),
         ("_ZNSt3__15mutex4lockEv", mutex_lock),
         ("_ZNSt3__15mutex6unlockEv", mutex_unlock),
         ("_ZNSt3__15mutex8try_lockEv", cpp_mutex_trylock),
