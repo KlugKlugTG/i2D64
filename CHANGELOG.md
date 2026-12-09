@@ -91,6 +91,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   primitive (`sem_t` is a pointer on Darwin).
 - Android-side `pthread_rwlock_*` (real bionic read-write locks) and
   `pthread_cond_timedwait_relative_np` (relative-deadline condvar waits).
+- **Audio output**: PCM rendered by the guest's `AudioUnit`/AUGraph render
+  callbacks (44.1 kHz stereo s16) is now streamed to an Android `AudioTrack`
+  (USAGE_GAME) through a new `nativePullAudio` channel, so games can finally be
+  heard. The ring is capped at ~0.5 s to keep latency bounded.
+- **Soft keyboard**: `becomeFirstResponder`/`resignFirstResponder` on
+  `UIView`/`UITextField`/`UITextView`/`UIControl` show and hide the Android
+  IME over a hidden input field. Typed characters are delivered to the guest
+  first responder through `UIKeyInput` (`insertText:`/`deleteBackward`), and
+  emulated `UITextField`/`UITextView` also provide `text`/`setText:`/
+  `hasText` with a backing text buffer.
 
 ### Fixed
 
