@@ -53,7 +53,7 @@ fn current_settings() -> Settings {
         .clone()
 }
 
-fn apply_logger(settings: &Settings) {
+fn apply_logger(settings: &Settings, log_file: Option<std::path::PathBuf>) {
     let level = if settings.verbose_log {
         Some(i2d64_log::Level::Debug)
     } else {
@@ -62,13 +62,49 @@ fn apply_logger(settings: &Settings) {
     i2d64_log::init(i2d64_log::Config {
         level,
         trace_hle_calls: settings.trace_hle_calls,
+        log_file,
         ..Default::default()
     });
 }
 
 fn ensure_logger() {
     static ONCE: OnceLock<()> = OnceLock::new();
-    ONCE.get_or_init(|| apply_logger(&current_settings()));
+    ONCE.get_or_init(|| apply_logger(&current_settings(), None));
+}
+
+/// Where a session mirrors its log. The game runs in its own `:game`
+/// process, which is killed when the player returns to the library, so
+/// without a file the ring buffer dies with it and the Logs tab shows
+/// nothing at all after a black screen.
+fn session_log_path(sandbox_root: &std::path::Path) -> std::path::PathBuf {
+    sandbox_root.join("logs").join("last-session.log")
+}
+
+static SESSION_SANDBOX_ROOT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+fn remember_session_root(root: &std::path::Path) {
+    *SESSION_SANDBOX_ROOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(root.to_path_buf());
+}
+
+fn last_session_log_path() -> Option<std::path::PathBuf> {
+    SESSION_SANDBOX_ROOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .map(|root| session_log_path(&root))
+}
+
+/// Tail of the previous session's log file, used when the in-memory ring
+/// is empty because the `:game` process has already been killed.
+fn read_session_log_file(limit: usize) -> Option<String> {
+    let path = last_session_log_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let skip = lines.len().saturating_sub(limit);
+    Some(lines[skip..].join("\n"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,6 +1279,17 @@ fn prepare_game_sandbox(root: &Path, legacy: &Path, bundle_id: &str) -> std::io:
 }
 
 fn run_game_session(source_path: PathBuf, extract_root: PathBuf, sandbox_root: PathBuf, settings: Settings) {
+    remember_session_root(&sandbox_root);
+    let log_path = session_log_path(&sandbox_root);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    apply_logger(&settings, Some(log_path.clone()));
+    i2d64_log::log_info!(
+        "=== i2D64 {} session log: {} ===",
+        i2d64_log::VERSION,
+        log_path.display()
+    );
     i2d64_log::log_info!(
         "=== Starting session for {} (device={}, auto_stub={}, trace_hle={}, verbose={}) ===",
         source_path.display(),
@@ -1250,6 +1297,13 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, sandbox_root: P
         settings.auto_stub,
         settings.trace_hle_calls,
         settings.verbose_log
+    );
+    i2d64_log::log_info!(
+        "emulated system: iOS {} ({}), render {}{}",
+        settings.ios_version,
+        settings.device_model().marketing_name,
+        settings.render_width,
+        settings.render_height
     );
     let app_dir = match i2d64_ipa::ensure_ipa_extracted(&source_path, &extract_root) {
         Ok(dir) => dir,
@@ -1574,10 +1628,19 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetLogs(
 ) -> jstring {
     ensure_logger();
     let mut out = String::from("== RUNTIME LOG ==\n");
-    let lines = i2d64_log::recent_lines(2048);
+    let mut lines = i2d64_log::recent_lines(2048);
     if lines.is_empty() {
-        out.push_str("(no log lines yet)\n");
-    } else {
+        if let Some(file_lines) = read_session_log_file(2048) {
+            out.push_str("(the game process has ended; showing the last session's file)\n");
+            lines = file_lines.lines().map(str::to_string).collect();
+            out.push_str(&lines.join("\n"));
+            out.push('\n');
+            lines.clear();
+        } else {
+            out.push_str("(no log lines yet)\n");
+        }
+    }
+    if !lines.is_empty() {
         out.push_str(&lines.join("\n"));
         out.push('\n');
     }
@@ -1671,7 +1734,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         }
         guard.clone()
     };
-    apply_logger(&effective);
+    apply_logger(&effective, last_session_log_path());
     let model = effective.device_model();
     i2d64_log::log_info!(
         "settings applied: device={} auto_stub={} trace_hle={} log_level={} network_enabled={}",

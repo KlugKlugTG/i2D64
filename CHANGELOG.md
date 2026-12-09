@@ -49,6 +49,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `xmlFree*` family) builds documents in guest memory and serialises them, so ad
   SDKs that assemble XML payloads no longer stop on `xmlNewDoc`
   (reported with Hill Climb Racing).
+- A session log file (`<sandbox root>/logs/last-session.log`) mirrors every log
+  line to disk. The game runs in its own `:game` process, which Android kills when
+  you return to the library, so the in-memory ring used to vanish and the Logs tab
+  showed nothing at all after a black screen. The Logs tab now falls back to the
+  previous session's file and says so.
+- Frame-loop tracing at INFO: `EAGLContext initWithAPI:` reports whether the
+  request went to the native GLES bridge or the software rasterizer,
+  `renderbufferStorage:fromDrawable:` reports the drawable scale and result, and
+  the first and every 300th `presentRenderbuffer:` reports the draw-call count and
+  framebuffer size — enough to tell "never drew" from "drew black".
 - Guest `stderr` is mirrored into the i2D64 log as `[guest stderr] …`, so the
   assertion or allocator message printed just before `abort()` survives in the
   crash report instead of vanishing with Android's own stderr.
