@@ -146,6 +146,90 @@ pub fn s_hasher_init_seed(env: &mut Environment, regs: &mut Regs) {
     return_hasher(env, regs, hasher_state(execution_seed, Some(seed)));
 }
 
+/// Why `combine` lives here even though it is `@inlinable`.
+///
+/// Apps compiled against a newer stdlib still call the out-of-line copy when
+/// they were built with `-enable-library-evolution` or when the optimizer
+/// declined to inline it; both Firebase and Unity ship callers that reach
+/// `libswiftCore.dylib` for it. The inlined and out-of-line forms share one
+/// byte layout, so the same 72-byte block is updated either way — which also
+/// means this code has to follow `SipHash.swift` exactly, because the guest
+/// mixes inlined and HLE `combine` calls on the same hasher.
+///
+/// One SipHash-1-3 compression round (`_State._round()`).
+#[inline]
+fn sip_round(state: &mut [u64; 8]) {
+    state[0] = state[0].wrapping_add(state[1]);
+    state[1] = state[1].rotate_left(13);
+    state[1] ^= state[0];
+    state[0] = state[0].rotate_left(32);
+    state[2] = state[2].wrapping_add(state[3]);
+    state[3] = state[3].rotate_left(16);
+    state[3] ^= state[2];
+    state[0] = state[0].wrapping_add(state[3]);
+    state[3] = state[3].rotate_left(21);
+    state[3] ^= state[0];
+    state[2] = state[2].wrapping_add(state[1]);
+    state[1] = state[1].rotate_left(17);
+    state[1] ^= state[2];
+    state[2] = state[2].rotate_left(32);
+}
+
+/// `_State.compress(_:)`: XOR the message word into the state, run one round,
+/// then fold it into `v0`.
+#[inline]
+fn compress(state: &mut [u64; 8], word: u64) {
+    state[3] ^= word;
+    sip_round(state);
+    state[0] ^= word;
+}
+
+/// `_TailBuffer.append(_ bytes:)` for a whole word.
+///
+/// The buffer word keeps the running byte count in its top byte and up to
+/// seven un-compressed tail bytes below it. Swift's 64-bit `append` always
+/// returns a chunk to compress: for an empty tail that is the incoming word,
+/// and for a partial tail it is the tail joined with the head of the new
+/// word, with the spill-over bytes becoming the new tail.
+#[inline]
+fn tail_buffer_append(buffer: u64, bytes: u64) -> (u64, u64) {
+    let buffered = (buffer >> 56) & 7;
+    if buffered == 0 {
+        return (buffer.wrapping_add(8u64 << 56), bytes);
+    }
+    let shift = buffered * 8;
+    let tail = buffer & 0x00ff_ffff_ffff_ffff;
+    let chunk = tail | (bytes << shift);
+    let high = (((buffer >> 56).wrapping_add(8)) & 0xFF) << 56;
+    let low = bytes >> (64 - shift);
+    (high | low, chunk)
+}
+
+/// `Hasher.combine(_ value: UInt)` (mutating, so `self` arrives as a pointer).
+pub fn s_hasher_combine(env: &mut Environment, regs: &mut Regs) {
+    let hasher = regs.x[0];
+    let value = regs.arg_int(1);
+    if hasher == 0 || !env.memory.is_writable(hasher, HASHER_SIZE) {
+        i2d64_log::log_warn!(
+            "[swift] Hasher.combine called without a writable hasher ({hasher:#x})"
+        );
+        return;
+    }
+    let mut state = [0u64; 8];
+    for (index, word) in state.iter_mut().enumerate() {
+        *word = unsafe { crate::guest_read_u64(hasher + 8 + index as GuestUSize * 8) };
+    }
+    let buffer = unsafe { crate::guest_read_u64(hasher) };
+    let (buffer, chunk) = tail_buffer_append(buffer, value);
+    compress(&mut state, chunk);
+    unsafe {
+        crate::guest_write_u64(hasher, buffer);
+        for (index, word) in state.iter().enumerate() {
+            crate::guest_write_u64(hasher + 8 + index as GuestUSize * 8, *word);
+        }
+    }
+}
+
 /// Register the Swift stdlib entry points this HLE implements.
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     // `(extension in Swift): Swift.Hasher.init()`.
@@ -153,6 +237,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("$ss6HasherVABycfC", s_hasher_init));
     // `(extension in Swift): Swift.Hasher.init(_seed: Swift.Int)`.
     table.push(("$ss6HasherV5_seedABSi_tcfC", s_hasher_init_seed));
+    // `(extension in Swift): Swift.Hasher.combine(Swift.UInt) -> ()`.
+    table.push(("$ss6HasherV8_combineyySuF", s_hasher_combine));
 }
 
 #[cfg(test)]
@@ -211,6 +297,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn combine_into(state: &mut [u64; 8], buffer: &mut u64, value: u64) {
+        let (next, chunk) = tail_buffer_append(*buffer, value);
+        compress(state, chunk);
+        *buffer = next;
+    }
+
+    #[test]
+    fn a_whole_word_is_compressed_and_counted() {
+        let mut state = hasher_state((3, 4), None);
+        let mut buffer = 0u64;
+        combine_into(&mut state, &mut buffer, 0x1122_3344_5566_7788);
+        assert_eq!(buffer, 8u64 << 56, "one word buffered");
+    }
+
+    #[test]
+    fn a_partial_tail_is_joined_and_compressed() {
+        let (buffer, chunk) = tail_buffer_append(0, 0xAB);
+        assert_eq!(buffer, 8u64 << 56);
+        assert_eq!(chunk, 0xAB);
+
+        // A byte-level combine leaves one tail byte behind (`count & 7 == 1`):
+        let partial = (1u64 << 56) | 0xAB;
+        let (buffer, chunk) = tail_buffer_append(partial, 0xCD);
+        assert_eq!(chunk, 0xCDAB, "tail is joined below the new word");
+        assert_eq!(buffer >> 56, 9, "eight more bytes accounted for");
+        assert_eq!(buffer & 0xFF, 0, "no spill-over from a one-byte shift");
+    }
+
+    #[test]
+    fn combine_follows_the_swift_tail_buffer_schedule() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        crate::state(&mut env).swift = SwiftState::with_seed((0x10, 0x20));
+
+        let hasher = guest_malloc(HASHER_SIZE as GuestUSize).to_bits();
+        let mut regs = Regs::new();
+        regs.x[8] = hasher;
+        s_hasher_init(&mut env, &mut regs);
+
+        let mut expected_state = hasher_state((0x10, 0x20), None);
+        let mut expected_buffer = 0u64;
+        for value in [1u64, 2, 3, 4, 5, 6, 7, 8, 9] {
+            regs.x[0] = hasher;
+            regs.x[1] = value;
+            s_hasher_combine(&mut env, &mut regs);
+            combine_into(&mut expected_state, &mut expected_buffer, value);
+        }
+
+        unsafe {
+            assert_eq!(crate::guest_read_u64(hasher), expected_buffer);
+            assert_eq!(expected_buffer >> 56, 72, "nine words, one spilled byte");
+            for (index, word) in expected_state.iter().enumerate() {
+                assert_eq!(
+                    crate::guest_read_u64(hasher + 8 + index as GuestUSize * 8),
+                    *word
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combine_ignores_a_null_hasher() {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = 1;
+        s_hasher_combine(&mut env, &mut regs);
     }
 
     #[test]

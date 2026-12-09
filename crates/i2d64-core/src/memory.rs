@@ -257,6 +257,9 @@ pub const DARWIN_EACCES: i32 = 13;
 /// Darwin `EINTR`.
 pub const DARWIN_EINTR: i32 = 4;
 
+/// Darwin `EILSEQ` — invalid multi-byte sequence.
+pub const DARWIN_EILSEQ: i32 = 92;
+
 /// Guest `malloc` (host allocator; see module docs).
 /// Uses `calloc` so uninitialized struct fields in C++/ObjC guest heap
 /// objects never read recycled Android Scudo heap garbage.

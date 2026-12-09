@@ -30,6 +30,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   guest memory and return the matching `section_64` (or its loaded address and size),
   and `pthread_mutexattr_setprotocol` is accepted, so Unity and TQUIC startup no
   longer stops on those symbols.
+- `Hasher.combine(_ value: UInt)` now folds words into the `Hasher` block with the
+  real SipHash-1-3 schedule (`_TailBuffer.append` + `_State.compress`), so a hasher
+  that is partly updated by inlined guest code and partly through HLE produces the
+  same state either way (reported with Minion Rush / Bad Piggies).
+- UTF-8 multibyte conversions (`mbtowc`, `mbtowc_l`, `mbrtowc`, `mbrlen`, `wcrtomb`)
+  for the single emulated UTF-8 locale (reported with My Talking Tom / TQUIC).
 
 ### Fixed
 

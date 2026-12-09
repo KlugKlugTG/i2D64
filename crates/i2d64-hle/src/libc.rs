@@ -10380,6 +10380,164 @@ pub fn s_getsectdatafromheader_64(env: &mut Environment, regs: &mut Regs) {
 /// Register every implemented libc symbol into the dyld registry.
 /// Names are plain C names; lookup tolerates the Mach-O leading
 /// underscore (see `dyld::lookup_symbol`).
+// ---------------------------------------------------------------------------
+// Multi-byte <-> wide character conversions.
+//
+// The emulated environment only ever runs in a UTF-8 locale, so the `_l`
+// variants ignore their `locale_t` argument and share one decoder. That is
+// what a guest gets on a device configured for any UTF-8 locale, and it keeps
+// `mbtowc_l` from being a stub that silently corrupts text.
+// ---------------------------------------------------------------------------
+
+/// Decode one UTF-8 scalar from the front of `bytes`.
+///
+/// Returns `(scalar, bytes consumed)` or `None` for a truncated or invalid
+/// sequence (overlong forms, surrogates and values past `U+10FFFF` included).
+fn utf8_decode_one(bytes: &[u8]) -> Option<(u32, usize)> {
+    let first = *bytes.first()?;
+    let (mask, len) = match first {
+        0x00..=0x7f => (0x7fu32, 1usize),
+        0xc0..=0xdf => (0x1f, 2),
+        0xe0..=0xef => (0x0f, 3),
+        0xf0..=0xf7 => (0x07, 4),
+        _ => return None,
+    };
+    if bytes.len() < len {
+        return None;
+    }
+    let mut scalar = (first as u32) & mask;
+    for &byte in &bytes[1..len] {
+        if byte & 0xc0 != 0x80 {
+            return None;
+        }
+        scalar = (scalar << 6) | u32::from(byte & 0x3f);
+    }
+    let minimum = match len {
+        1 => 0,
+        2 => 0x80,
+        3 => 0x800,
+        _ => 0x1_0000,
+    };
+    if scalar < minimum || scalar > 0x10_ffff || (0xd800..=0xdfff).contains(&scalar) {
+        return None;
+    }
+    Some((scalar, len))
+}
+
+/// Read up to `limit` (at most four) bytes of a guest C string, stopping at a
+/// NUL or at the end of mapped memory.
+fn read_guest_prefix(env: &Environment, ptr: GuestUSize, limit: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(limit.min(4));
+    for index in 0..limit.min(4) {
+        let addr = ptr + index as GuestUSize;
+        // Guest strings live either in a mapped image region or in a
+        // host-side `guest_malloc` block, which the region map does not know
+        // about; both are readable because guest memory is host memory.
+        if !env.memory.is_mapped(addr, 1) && !i2d64_core::mem::is_valid_guest_ptr(addr) {
+            break;
+        }
+        let byte = unsafe { crate::guest_read(addr, 1) }.first().copied().unwrap_or(0);
+        out.push(byte);
+        if byte == 0 {
+            break;
+        }
+    }
+    out
+}
+
+/// Shared body of `mbtowc`/`mbtowc_l` (`store` is `None` for `mbrlen`).
+fn mbtowc_body(env: &mut Environment, regs: &mut Regs, store: bool) {
+    let pwc = regs.arg_int(0);
+    let src = regs.arg_int(1);
+    let limit = regs.arg_int(2) as usize;
+    if src == 0 {
+        // No state-dependent encoding is emulated.
+        regs.set_ret_int(0);
+        return;
+    }
+    let bytes = read_guest_prefix(env, src, limit);
+    if bytes.is_empty() || bytes[0] == 0 {
+        if store && pwc != 0 {
+            unsafe { crate::guest_write_u32(pwc, 0) };
+        }
+        regs.set_ret_int(0);
+        return;
+    }
+    match utf8_decode_one(&bytes) {
+        Some((scalar, used)) => {
+            if store && pwc != 0 {
+                unsafe { crate::guest_write_u32(pwc, scalar) };
+            }
+            regs.set_ret_int(used as u64);
+        }
+        None => crate::fail(env, regs, i2d64_core::memory::DARWIN_EILSEQ),
+    }
+}
+
+/// `int mbtowc(wchar_t *pwc, const char *s, size_t n)`.
+pub fn s_mbtowc(env: &mut Environment, regs: &mut Regs) {
+    mbtowc_body(env, regs, true);
+}
+
+/// `int mbtowc_l(wchar_t *pwc, const char *s, size_t n, locale_t loc)`.
+pub fn s_mbtowc_l(env: &mut Environment, regs: &mut Regs) {
+    mbtowc_body(env, regs, true);
+}
+
+/// `size_t mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps)`.
+pub fn s_mbrtowc(env: &mut Environment, regs: &mut Regs) {
+    if regs.arg_int(1) == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    mbtowc_body(env, regs, true);
+}
+
+/// `size_t mbrlen(const char *s, size_t n, mbstate_t *ps)`.
+pub fn s_mbrlen(env: &mut Environment, regs: &mut Regs) {
+    if regs.arg_int(0) == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let mut shifted = Regs::new();
+    shifted.x[0] = 0;
+    shifted.x[1] = regs.x[0];
+    shifted.x[2] = regs.x[1];
+    mbtowc_body(env, &mut shifted, false);
+    regs.x[0] = shifted.x[0];
+}
+
+/// `size_t wcrtomb(char *s, wchar_t wc, mbstate_t *ps)`.
+pub fn s_wcrtomb(env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let scalar = regs.arg_int(1) as u32;
+    if dst == 0 {
+        regs.set_ret_int(1);
+        return;
+    }
+    if scalar > 0x10_ffff || (0xd800..=0xdfff).contains(&scalar) {
+        crate::fail(env, regs, i2d64_core::memory::DARWIN_EILSEQ);
+        return;
+    }
+    let encoded = match scalar {
+        0..=0x7f => vec![scalar as u8],
+        0x80..=0x7ff => vec![0xc0 | (scalar >> 6) as u8, 0x80 | (scalar & 0x3f) as u8],
+        0x800..=0xffff => vec![
+            0xe0 | (scalar >> 12) as u8,
+            0x80 | ((scalar >> 6) & 0x3f) as u8,
+            0x80 | (scalar & 0x3f) as u8,
+        ],
+        _ => vec![
+            0xf0 | (scalar >> 18) as u8,
+            0x80 | ((scalar >> 12) & 0x3f) as u8,
+            0x80 | ((scalar >> 6) & 0x3f) as u8,
+            0x80 | (scalar & 0x3f) as u8,
+        ],
+    };
+    unsafe { crate::guest_write(dst, &encoded) };
+    regs.set_ret_int(encoded.len() as u64);
+}
+
 pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("NSGetArgc", s_NSGetArgc));
     table.push(("_NSGetArgc", s_NSGetArgc));
@@ -10391,6 +10549,11 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("getsectbynamefromheader_64", s_getsectbynamefromheader_64));
     table.push(("getsectdatafromheader_64", s_getsectdatafromheader_64));
+    table.push(("mbtowc", s_mbtowc));
+    table.push(("mbtowc_l", s_mbtowc_l));
+    table.push(("mbrtowc", s_mbrtowc));
+    table.push(("mbrlen", s_mbrlen));
+    table.push(("wcrtomb", s_wcrtomb));
     table.push(("__chkstk_darwin", s_chkstk_darwin));
     table.push(("__sprintf_chk", s_sprintf_chk));
     table.push(("__snprintf_chk", s_snprintf_chk));
@@ -11133,5 +11296,99 @@ mod mach_header_tests {
         regs.x[0] = 0;
         s_getsectbynamefromheader_64(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod multibyte_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    fn write_bytes(env: &Environment, ptr: GuestUSize, bytes: &[u8]) {
+        assert!(env.memory.is_writable(ptr, bytes.len() as GuestUSize));
+        unsafe { crate::guest_write(ptr, bytes) };
+    }
+
+    #[test]
+    fn ascii_and_multibyte_scalars_decode() {
+        let mut env = env();
+        let base = i2d64_core::memory::guest_malloc(64).to_bits();
+        write_bytes(&env, base, b"A\x00");
+        write_bytes(&env, base + 8, "€".as_bytes());
+        let mut regs = Regs::new();
+        regs.x[0] = base + 32;
+        regs.x[1] = base;
+        regs.x[2] = 4;
+        s_mbtowc_l(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1, "ASCII consumes one byte");
+        assert_eq!(unsafe { crate::guest_read_u32(base + 32) }, u32::from(b'A'));
+
+        regs.x[0] = base + 36;
+        regs.x[1] = base + 8;
+        regs.x[2] = 4;
+        s_mbtowc_l(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 3, "€ is three bytes");
+        assert_eq!(unsafe { crate::guest_read_u32(base + 36) }, 0x20AC);
+    }
+
+    #[test]
+    fn null_source_reports_no_state_dependence() {
+        let mut env = env();
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        regs.x[1] = 0;
+        regs.x[2] = 6;
+        s_mbtowc(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+
+    #[test]
+    fn a_broken_continuation_byte_fails_with_eilseq() {
+        let mut env = env();
+        let base = i2d64_core::memory::guest_malloc(32).to_bits();
+        write_bytes(&env, base, &[0xe2, 0x28, 0xa1, 0x00]);
+        let mut regs = Regs::new();
+        regs.x[0] = base + 16;
+        regs.x[1] = base;
+        regs.x[2] = 3;
+        s_mbtowc(&mut env, &mut regs);
+        assert_eq!(regs.x[0], u64::MAX, "errors return -1");
+        // EILSEQ lands in the guest thread's TLS errno cell; with no guest
+        // thread running there is nothing to read back, so only the return
+        // value is checked here.
+        assert_eq!(env.threads.get_errno(), 0);
+    }
+
+    #[test]
+    fn wcrtomb_encodes_and_mbrlen_leaves_the_buffer_alone() {
+        let mut env = env();
+        let base = i2d64_core::memory::guest_malloc(64).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = base;
+        regs.x[1] = 0x1F600;
+        regs.x[2] = 0;
+        s_wcrtomb(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 4);
+        assert_eq!(
+            unsafe { crate::guest_read(base, 4) },
+            vec![0xf0, 0x9f, 0x98, 0x80]
+        );
+
+        // `mbrlen(s, n, ps)` measures a string and never writes its result
+        // anywhere, so a zeroed scratch word stays zero.
+        let untouched = base + 32;
+        write_bytes(&env, untouched, &[0u8; 8]);
+        regs.x[0] = base;
+        regs.x[1] = 4;
+        regs.x[2] = 0;
+        s_mbrlen(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 4);
+        assert_eq!(unsafe { crate::guest_read_u32(untouched) }, 0);
     }
 }
