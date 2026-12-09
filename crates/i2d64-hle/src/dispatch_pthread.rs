@@ -1039,6 +1039,44 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
     flag.store(COMPLETE, Ordering::Release);
 }
 
+pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
+    let typeinfo = regs.arg_int(0);
+    let object = regs.arg_int(1);
+    let what = unsafe { cxa_type_name(typeinfo) }.unwrap_or_else(|| "<unknown>".to_string());
+    i2d64_log::log_error!(
+        "guest threw a C++ exception {} (object {:#x}, thrown from {})",
+        what,
+        object,
+        env.symbolicate(regs.guest_lr).unwrap_or_default()
+    );
+    env.stop_with_report(
+        &format!("guest threw a C++ exception: {what}"),
+        regs,
+    );
+}
+
+/// `std::type_info::name()` of an Itanium-ABI type_info object.
+unsafe fn cxa_type_name(typeinfo: GuestUSize) -> Option<String> {
+    if typeinfo == 0 {
+        return None;
+    }
+    let name_ptr = *(typeinfo as *const u64);
+    if name_ptr == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut cursor = name_ptr as GuestUSize;
+    loop {
+        let ch = *(cursor as *const u8);
+        if ch == 0 || out.len() >= 192 {
+            break;
+        }
+        out.push(ch as char);
+        cursor += 1;
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 pub fn s_cxa_guard_acquire(_env: &mut Environment, regs: &mut Regs) {
     let guard = regs.arg_int(0);
     if guard == 0 {
@@ -2393,7 +2431,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("__cxa_guard_abort", s_pthread_ok),
         ("__cxa_allocate_exception", s_cxa_allocate_exception),
         ("__cxa_free_exception", s_pthread_ok),
-        ("__cxa_throw", s_pthread_ok),
+        ("__cxa_throw", s_cxa_throw),
         ("__cxa_begin_catch", s_swift_retain),
         ("__cxa_end_catch", s_pthread_ok),
         ("__cxa_pure_virtual", s_pthread_ok),
@@ -2901,7 +2939,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("_ZNSt9bad_allocD1Ev", s_pthread_ok),
         ("__cxa_bad_cast", s_pthread_ok),
         ("__cxa_bad_typeid", s_pthread_ok),
-        ("__cxa_throw_bad_array_new_length", s_pthread_ok),
+        ("__cxa_throw_bad_array_new_length", s_cxa_throw),
         ("__cxa_rethrow", s_pthread_ok),
         ("__cxa_current_exception_type", s_pthread_ok),
         ("__dynamic_cast", s_swift_retain),

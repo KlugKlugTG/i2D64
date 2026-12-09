@@ -69,6 +69,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `abort()` now explains itself: the guest's last stderr lines are folded into
+  the crash report, and `__cxa_throw` stops the run with the thrown
+  `typeinfo`/object addresses instead of returning as if the throw had
+  succeeded. Every game that aborted (Talking Tom, Hill Climb Racing, Bad
+  Piggies, Minion Rush) reaches `abort()` right after printing the reason on
+  stderr; that message was being thrown away.
+
 - `_availability_version_check` and the compiler-rt entry points that call it
   (`__isPlatformVersionAtLeast`, `__isOSVersionAtLeast`,
   `__isPlatformOrVariantPlatformVersionAtLeast`) are implemented in

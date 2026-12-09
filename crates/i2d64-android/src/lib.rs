@@ -1734,7 +1734,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         }
         guard.clone()
     };
-    apply_logger(&effective, last_session_log_path());
+    apply_logger(&effective, None);
     let model = effective.device_model();
     i2d64_log::log_info!(
         "settings applied: device={} auto_stub={} trace_hle={} log_level={} network_enabled={}",

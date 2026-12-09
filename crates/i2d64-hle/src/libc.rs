@@ -1966,8 +1966,20 @@ fn s__exit(env: &mut Environment, regs: &mut Regs) {
 }
 
 fn s_abort(env: &mut Environment, regs: &mut Regs) {
-    log_error!("guest called abort() at {}", env.symbolicate(regs.pc).unwrap_or_default());
-    env.stop_with_report("guest called abort()", regs);
+    let where_ = env.symbolicate(regs.pc).unwrap_or_default();
+    log_error!("guest called abort() at {where_}");
+    env.stop_with_report(&abort_reason("guest called abort()", &where_), regs);
+}
+
+/// An abort almost always follows a message the guest printed to stderr.
+/// Fold that tail into the reported reason so the crash dialog shows why.
+fn abort_reason(headline: &str, where_: &str) -> String {
+    let tail = guest_stderr_tail();
+    if tail.is_empty() {
+        return format!("{headline} ({where_})");
+    }
+    let joined = tail.join(" | ");
+    format!("{headline}: {joined} ({where_})")
 }
 
 fn s_atexit(env: &mut Environment, regs: &mut Regs) {
@@ -4929,15 +4941,47 @@ fn s_read(env: &mut Environment, regs: &mut Regs) {
 /// complaints, C++ `std::terminate` banners) would otherwise disappear with
 /// the host's own stderr, which Android does not surface. Keeping the text in
 /// the log is what makes those aborts explainable after the fact.
+/// Keep the last stderr lines around: crash handlers print the reason for
+/// an abort there (`libc++abi: terminating with uncaught exception of
+/// type ...`, Firebase's "Could not ..."), and the crash report is built
+/// after the guest is already gone.
+const GUEST_STDERR_TAIL: usize = 8;
+
+fn remember_guest_stderr(line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let tail = &mut GUEST_STDERR.lock().unwrap_or_else(|e| e.into_inner());
+    tail.push_back(line.chars().take(400).collect());
+    while tail.len() > GUEST_STDERR_TAIL {
+        tail.pop_front();
+    }
+}
+
+/// The guest's most recent stderr lines, oldest first.
+pub fn guest_stderr_tail() -> Vec<String> {
+    GUEST_STDERR
+        .lock()
+        .map(|tail| tail.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+static GUEST_STDERR: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
 fn log_guest_stderr(data: &[u8]) {
     const LIMIT: usize = 4096;
     let slice = &data[..data.len().min(LIMIT)];
     let text = String::from_utf8_lossy(slice);
-    let text = text.trim_end_matches(['\n', '\r']);
-    if text.is_empty() {
-        return;
+    for line in text.split('\n') {
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.is_empty() {
+            continue;
+        }
+        remember_guest_stderr(line);
+        i2d64_log::log_warn!("[guest stderr] {line}");
     }
-    i2d64_log::log_warn!("[guest stderr] {text}");
 }
 
 fn s_write(env: &mut Environment, regs: &mut Regs) {
