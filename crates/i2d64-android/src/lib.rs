@@ -1112,7 +1112,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeLaunchCheck(
 // Live Game Execution & Interactive Emulation Session
 // ---------------------------------------------------------------------------
 
-/// `NativeBridge.nativeStartGame(path, extractRoot)` — extracts the `.ipa`
+/// `NativeBridge.nativeStartGame(path, extractRoot, sandboxRoot)` — extracts the `.ipa`
 /// (if needed), initializes the Metal-to-Vulkan / UIKit framebuffer, and
 /// launches the 64-bit iOS executable on a dedicated guest thread.
 static LAST_CRASH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -1154,10 +1154,12 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     _class: JClass,
     path: JString,
     extract_root: JString,
+    sandbox_root: JString,
 ) -> jstring {
     ensure_logger();
     let path_str = from_jstring(&mut env, &path);
     let extract_str = from_jstring(&mut env, &extract_root);
+    let sandbox_str = from_jstring(&mut env, &sandbox_root);
     let settings = current_settings();
     let model = settings.device_model();
 
@@ -1185,7 +1187,9 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     let worker = SessionWorker;
     let result = std::thread::Builder::new().name("ios-guest".to_string()).spawn(move || {
         let _worker = worker;
-        run_game_session(PathBuf::from(path_str), PathBuf::from(extract_str), settings);
+        run_game_session(
+            PathBuf::from(path_str), PathBuf::from(extract_str), PathBuf::from(sandbox_str), settings,
+        );
     });
     match result {
         Ok(_) => to_jstring(&mut env, "OK"),
@@ -1193,7 +1197,52 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeStartGame(
     }
 }
 
-fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Settings) {
+fn copy_sandbox_directory(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_sandbox_directory(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            let mut input = std::fs::File::open(entry.path())?;
+            let mut output = std::fs::File::create(target)?;
+            std::io::copy(&mut input, &mut output)?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_game_sandbox(root: &Path, legacy: &Path, bundle_id: &str) -> std::io::Result<PathBuf> {
+    let valid_id = !bundle_id.is_empty() && bundle_id.len() <= 128 && !bundle_id.starts_with('.')
+        && bundle_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+    let name = if valid_id {
+        Path::new(bundle_id).as_os_str()
+    } else {
+        legacy.file_name().unwrap_or_else(|| std::ffi::OsStr::new("guest"))
+    };
+    let home = root.join(name);
+    if !home.exists() {
+        // Stage on the destination filesystem so a stopped migration can retry
+        // from the legacy data. Rename publishes the complete copy.
+        let staging = root.join(".migration").join(name);
+        std::fs::create_dir_all(&staging)?;
+        for directory in ["Documents", "Library", "tmp"] {
+            let source = legacy.join(directory);
+            if source.is_dir() {
+                copy_sandbox_directory(&source, &staging.join(directory))?;
+            }
+        }
+        std::fs::rename(staging, &home)?;
+    }
+    for directory in ["Documents", "Library/Preferences", "Library/Caches", "Library/Application Support", "tmp"] {
+        std::fs::create_dir_all(home.join(directory))?;
+    }
+    Ok(home)
+}
+
+fn run_game_session(source_path: PathBuf, extract_root: PathBuf, sandbox_root: PathBuf, settings: Settings) {
     i2d64_log::log_info!(
         "=== Starting session for {} (device={}, auto_stub={}, trace_hle={}, verbose={}) ===",
         source_path.display(),
@@ -1246,15 +1295,15 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
     // Immediately preload and display the game's splash screen(s) (max 2).
     let splashes = i2d64_hle::metal_vk::preload_bundle_splash_screens(&app_dir);
 
-    let sandbox_home = app_dir
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| extract_root.clone());
-    let _ = std::fs::create_dir_all(sandbox_home.join("Documents"));
-    let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Preferences"));
-    let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Caches"));
-    let _ = std::fs::create_dir_all(sandbox_home.join("Library").join("Application Support"));
-    let _ = std::fs::create_dir_all(sandbox_home.join("tmp"));
+    let legacy_home = app_dir.parent().unwrap_or(&extract_root);
+    let sandbox_home = match prepare_game_sandbox(&sandbox_root, legacy_home, &info.bundle_id) {
+        Ok(home) => home,
+        Err(err) => {
+            report_crash(&info.title, &format!("Could not prepare the game sandbox: {err}"), None);
+            return;
+        }
+    };
+    i2d64_log::log_info!("game sandbox: {}", sandbox_home.display());
     let sys_ver_dir = sandbox_home.join("System").join("Library").join("CoreServices");
     let _ = std::fs::create_dir_all(&sys_ver_dir);
     let sys_ver_plist = sys_ver_dir.join("SystemVersion.plist");
@@ -1286,16 +1335,22 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
     let app_title = info.title.clone();
 
     let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut env = Environment::new(settings);
+        let session = i2d64_core::env::GuestSession::new(Environment::new(settings));
+        let env_ptr = session.as_ptr();
+        let lock = unsafe { (*env_ptr).lock.clone() };
+        let _guard = lock.lock();
+        let env = unsafe { &mut *env_ptr };
         env.panic_on_stop = true;
         env.app_name = info.title.clone();
         env.app_arch = info.arch_badge.clone();
         env.sandbox_root = sandbox_home.clone();
         env.app_bundle = Some(app_dir.clone());
-        i2d64_hle::register_all(&mut env);
-        i2d64_hle::state(&mut env).graphics.splash_screens = splashes;
+        i2d64_hle::register_all(env);
+        let state = i2d64_hle::state(env);
+        state.graphics.splash_screens = splashes;
+        state.libc.bundle_path = Some(app_dir.clone());
         i2d64_hle::foundation::configure_bundle(
-            &mut env,
+            env,
             &app_dir.to_string_lossy(),
             &sandbox_home.to_string_lossy(),
             &info.bundle_id,
@@ -1308,7 +1363,7 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
             app_bundle: Some(app_dir.clone()),
         };
         i2d64_log::log_info!("loading Mach-O executable {}", exec_path.display());
-        match load_main(&mut env, &exec_path, &exec_bytes, &opts) {
+        match load_main(env, &exec_path, &exec_bytes, &opts) {
             Ok(_main_idx) => {
                 SESSION_STAGE.store(STAGE_EXECUTING, Ordering::Relaxed);
                 i2d64_log::log_info!(
@@ -1318,19 +1373,19 @@ fn run_game_session(source_path: PathBuf, extract_root: PathBuf, settings: Setti
                 if let Ok(mut fb) = display_buffer().lock() {
                     fb.status_line = format!("Running {}", info.title);
                 }
-                i2d64_hle::objc::run_pending_objc_loads(&mut env);
+                i2d64_hle::objc::run_pending_objc_loads(env);
                 let args = vec![exec_path.to_string_lossy().to_string()];
                 let env_vars = vec![
                     format!("HOME={}", sandbox_home.to_string_lossy()),
                     format!("CFFIXED_USER_HOME={}", sandbox_home.to_string_lossy()),
                     format!("TMPDIR={}/tmp", sandbox_home.to_string_lossy()),
                 ];
-                match run_main(&mut env, &args, &env_vars) {
+                match run_main(env, &args, &env_vars) {
                     Ok(RunOutcome::Exited(code)) | Ok(RunOutcome::GuestExit(code)) => {
                         i2d64_log::log_info!("guest main exited with code {}", code);
                         if SESSION_RUNNING.load(Ordering::Relaxed) {
                             if code == 0 {
-                                run_interactive_loop(&mut env);
+                                run_interactive_loop(env);
                             } else {
                                 report_crash(&info.title, &format!("Guest exited with code {code}"), None);
                             }
@@ -1561,6 +1616,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCurrentSettings(
     out.push_str(&format!("vsync={}\n", s.vsync as u8));
     out.push_str(&format!("refresh_rate={}\n", s.target_refresh_rate));
     out.push_str(&format!("log_level={}\n", sanitize(&s.log_level)));
+    out.push_str(&format!("render_scale={}\n", s.render_scale));
     to_jstring(&mut env, &out)
 }
 
@@ -1586,6 +1642,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     auto_stub: jboolean,
     trace_hle: jboolean,
     log_level: JString,
+    render_scale: jni::sys::jdouble,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let log_level = from_jstring(&mut env, &log_level);
@@ -1596,6 +1653,10 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         }
         guard.auto_stub = auto_stub != 0;
         guard.trace_hle_calls = trace_hle != 0;
+        guard.render_scale = match render_scale {
+            0.5 | 2.0 | 3.0 => render_scale,
+            _ => 1.0,
+        };
         if !log_level.is_empty() {
             let lvl = log_level.to_ascii_lowercase();
             guard.verbose_log = lvl == "debug" || lvl == "trace" || lvl == "verbose";

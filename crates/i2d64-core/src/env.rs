@@ -31,7 +31,7 @@ use i2d64_log::{log_dbg, log_error, log_once, log_warn, CrashReport};
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 /// Panic payload used when an unimplemented-symbol stop must unwind
 /// instead of exiting the process (tests and the desktop runner).
@@ -245,6 +245,45 @@ fn fake_zero_return(symbol: &str, regs: &mut Regs) {
 /// Everything one guest run needs. Constructed by the host (desktop
 /// CLI, Android JNI, or a test), filled in by the loader, then handed
 /// to guest code.
+/// Owns a session environment while Android guest workers are alive.
+pub struct GuestSession(std::cell::UnsafeCell<Environment>);
+
+// SAFETY: the environment's reentrant lock serializes host-side access.
+// Native guest code runs on each worker's own stack, outside that lock.
+unsafe impl Send for GuestSession {}
+unsafe impl Sync for GuestSession {}
+
+impl GuestSession {
+    pub fn new(env: Environment) -> Arc<Self> {
+        let session = Arc::new(Self(std::cell::UnsafeCell::new(env)));
+        unsafe { (*session.as_ptr()).worker_session = Some(Arc::downgrade(&session)) };
+        session
+    }
+
+    pub fn as_ptr(&self) -> *mut Environment {
+        self.0.get()
+    }
+
+    pub fn run_worker(&self, entry: u64, argument: u64, handle: u64) -> Result<u64, String> {
+        let env_ptr = self.as_ptr();
+        let lock = unsafe { (*env_ptr).lock.clone() };
+        let stack = {
+            let _guard = lock.lock();
+            let env = unsafe { &mut *env_ptr };
+            if !env.memory.is_mapped(entry, 4) {
+                return Err(format!("invalid guest worker entry {entry:#x}"));
+            }
+            env.threads.register_current(&mut env.memory, false, entry, argument)
+                .map_err(|err| err.to_string())?;
+            env.threads.current_mut().expect("registered worker").pthread_ptr = handle;
+            env.threads.current_stack_top()
+        };
+        // SAFETY: this worker registered a disjoint stack and holds the session
+        // owner throughout execution. The trampoline uses the same environment lock.
+        unsafe { crate::abi::run_guest_worker(env_ptr, entry, argument, stack) }
+    }
+}
+
 pub struct Environment {
     pub settings: Settings,
     pub memory: MemoryManager,
@@ -287,7 +326,7 @@ pub struct Environment {
     /// Pending guest stop captured inside `dispatch_from_asm` when
     /// escaping an active `i2d64_call_guest_asm` frame without unwinding
     /// across assembly/Mach-O frames.
-    pub pending_stop: Mutex<Option<GuestStop>>,
+    pub pending_stop: Mutex<HashMap<std::thread::ThreadId, GuestStop>>,
     pub threads: ThreadManager,
     /// App sandbox root: guest paths are mapped under here.
     pub sandbox_root: PathBuf,
@@ -304,7 +343,8 @@ pub struct Environment {
     /// Type-erased HLE state (i2d64-hle's `State`).
     pub hle_state: Option<Box<dyn Any + Send>>,
     /// The dispatch lock (see module docs).
-    pub lock: ReentrantMutex,
+    pub lock: Arc<ReentrantMutex>,
+    worker_session: Option<Weak<GuestSession>>,
     /// App metadata for crash reports.
     pub app_name: String,
     pub app_arch: String,
@@ -336,7 +376,7 @@ impl Environment {
             syscall_fn: None,
             on_image_loaded: None,
             on_resolve_hle_variable: None,
-            pending_stop: Mutex::new(None),
+            pending_stop: Mutex::new(HashMap::new()),
             threads: ThreadManager::new(),
             sandbox_root: std::env::temp_dir(),
             app_bundle: None,
@@ -345,7 +385,8 @@ impl Environment {
             exit_requested: std::sync::atomic::AtomicBool::new(false),
             exit_code: Mutex::new(None),
             hle_state: None,
-            lock: ReentrantMutex::new(),
+            lock: Arc::new(ReentrantMutex::new()),
+            worker_session: None,
             app_name: String::new(),
             app_arch: String::new(),
             main_macho: None,
@@ -395,17 +436,21 @@ impl Environment {
     /// `env` must point at a live Environment for the duration of the
     /// call (the trampolines guarantee this via `I2D64_CURRENT_ENV`),
     /// and `regs` at a valid saved register file.
+    pub fn worker_session(&self) -> Option<Arc<GuestSession>> {
+        self.worker_session.as_ref()?.upgrade()
+    }
+
     pub fn take_pending_stop(&self) -> Option<GuestStop> {
         self.pending_stop
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .remove(&std::thread::current().id())
     }
 
     pub unsafe fn dispatch_from_asm(env: *mut Environment, index: u32, regs: *mut Regs) -> u64 {
         // SAFETY: forwarded from the caller contract above.
-        let env_ref = unsafe { &*env };
-        let _guard = env_ref.lock_env();
+        let lock = unsafe { (*env).lock.clone() };
+        let _guard = lock.lock();
         // SAFETY: we hold the environment lock; no other thread is
         // inside HLE code on this environment right now.
         let env_mut = unsafe { &mut *env };
@@ -424,10 +469,11 @@ impl Environment {
                             exit_code: None,
                         },
                     };
-                    *env_mut
+                    env_mut
                         .pending_stop
                         .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(stop);
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(std::thread::current().id(), stop);
                     return crate::abi::i2d64_pop_host_sp();
                 }
                 if let Some(stop) = payload.downcast_ref::<GuestStop>() {

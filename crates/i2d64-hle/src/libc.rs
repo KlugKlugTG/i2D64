@@ -133,6 +133,7 @@ pub struct LibcState {
     pub env_vars: Vec<(String, String)>,
     /// Guest-visible cwd, always absolute ("/" = sandbox root).
     pub cwd_guest: String,
+    pub bundle_path: Option<PathBuf>,
     /// Guest argv array (for _NSGetArgv / ps-style queries).
     pub argv_ptr: GuestUSize,
     pub progname: String,
@@ -181,6 +182,7 @@ impl LibcState {
             environ_cell: 0,
             env_vars: Vec::new(),
             cwd_guest: "/".to_string(),
+            bundle_path: None,
             argv_ptr: 0,
             progname: String::new(),
             signal_handlers: HashMap::new(),
@@ -222,7 +224,7 @@ impl LibcState {
 
     /// Resolve a guest path to a host path under the sandbox.
     pub fn resolve_path(&self, sandbox: &Path, guest_path: &str) -> PathBuf {
-        resolve_guest_path(sandbox, &self.cwd_guest, guest_path)
+        resolve_guest_path_with_bundle(sandbox, &self.cwd_guest, guest_path, self.bundle_path.as_deref())
     }
 
     /// Rebuild the guest `environ` array from env_vars.
@@ -307,7 +309,14 @@ fn find_case_insensitive_in_dir(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(cur)
 }
 
-fn find_in_app_bundles(sandbox: &Path, rel: &str) -> Option<PathBuf> {
+fn find_in_app_bundles(sandbox: &Path, bundle: Option<&Path>, rel: &str) -> Option<PathBuf> {
+    if let Some(bundle) = bundle {
+        if let Some(found) = find_case_insensitive_in_dir(bundle, rel)
+            .or_else(|| find_case_insensitive_in_dir(&bundle.join("Data"), rel))
+        {
+            return Some(found);
+        }
+    }
     for search_root in [sandbox.to_path_buf(), sandbox.join("Bundle")] {
         if let Ok(rd) = std::fs::read_dir(&search_root) {
             for entry in rd.flatten() {
@@ -334,7 +343,20 @@ fn find_in_app_bundles(sandbox: &Path, rel: &str) -> Option<PathBuf> {
 /// paths are relative to the sandbox root, and relative paths join
 /// the guest cwd.
 pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> PathBuf {
+    resolve_guest_path_with_bundle(sandbox, guest_cwd, guest_path, None)
+}
+
+fn resolve_guest_path_with_bundle(
+    sandbox: &Path, guest_cwd: &str, guest_path: &str, bundle: Option<&Path>,
+) -> PathBuf {
     let gp = Path::new(guest_path);
+    if let Some(bundle) = bundle {
+        if let Ok(relative) = gp.strip_prefix(bundle) {
+            let normalized = normalize_guest_path("/", &relative.to_string_lossy());
+            let rel = normalized.trim_start_matches('/');
+            return find_case_insensitive_in_dir(bundle, rel).unwrap_or_else(|| bundle.join(rel));
+        }
+    }
     if gp.is_absolute() && gp.starts_with(sandbox) {
         if gp.exists() {
             return gp.to_path_buf();
@@ -355,14 +377,14 @@ pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> 
         "/private/var/mobile/Containers/Bundle/Application/App.app/",
     ] {
         if let Some(rel_in_bundle) = guest_path.strip_prefix(prefix) {
-            if let Some(found) = find_in_app_bundles(sandbox, rel_in_bundle) {
+            if let Some(found) = find_in_app_bundles(sandbox, bundle, rel_in_bundle) {
                 return found;
             }
         }
     }
     if let Some(idx) = guest_path.find(".app/") {
         let rel_in_bundle = &guest_path[idx + 5..];
-        if let Some(found) = find_in_app_bundles(sandbox, rel_in_bundle) {
+        if let Some(found) = find_in_app_bundles(sandbox, bundle, rel_in_bundle) {
             return found;
         }
     }
@@ -406,7 +428,7 @@ pub fn resolve_guest_path(sandbox: &Path, guest_cwd: &str, guest_path: &str) -> 
             return ci;
         }
         if !guest_path.starts_with('/') {
-            if let Some(found) = find_in_app_bundles(sandbox, guest_path) {
+            if let Some(found) = find_in_app_bundles(sandbox, bundle, guest_path) {
                 return found;
             }
         }
@@ -873,6 +895,29 @@ fn s_strrchr(_env: &mut Environment, regs: &mut Regs) {
         Some(i) => regs.set_ret_int(ptr + i as u64),
         None => regs.set_ret_int(0),
     }
+}
+
+fn s_strncasecmp(_env: &mut Environment, regs: &mut Regs) {
+    let (left, right, size) = (regs.arg_int(0), regs.arg_int(1), regs.arg_int(2));
+    // SAFETY: valid C strings or arrays readable for size bytes.
+    let result = unsafe { libc::strncasecmp(left as *const _, right as *const _, size as usize) };
+    regs.set_ret_i32(result);
+}
+
+fn s_strcspn(_env: &mut Environment, regs: &mut Regs) {
+    let (source, reject) = (regs.arg_int(0), regs.arg_int(1));
+    // SAFETY: both arguments are NUL-terminated byte strings under the C ABI.
+    regs.set_ret_int(unsafe { libc::strcspn(source as *const _, reject as *const _) } as u64);
+}
+
+fn s_strspn(_env: &mut Environment, regs: &mut Regs) {
+    let (source, accept) = (regs.arg_int(0), regs.arg_int(1));
+    regs.set_ret_int(unsafe { libc::strspn(source as *const _, accept as *const _) } as u64);
+}
+
+fn s_strpbrk(_env: &mut Environment, regs: &mut Regs) {
+    let (source, accept) = (regs.arg_int(0), regs.arg_int(1));
+    regs.set_ret_int(unsafe { libc::strpbrk(source as *const _, accept as *const _) } as u64);
 }
 
 fn s_strstr(_env: &mut Environment, regs: &mut Regs) {
@@ -3813,6 +3858,54 @@ fn s_snprintf(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(out.len() as i64);
 }
 
+fn checked_format(env: &mut Environment, regs: &mut Regs, operation: &str, bounded: bool, va_list: bool) {
+    // *_sprintf_chk(dst, flag, capacity, format, ...)
+    // *_snprintf_chk(dst, limit, flag, capacity, format, ...)
+    let capacity_slot = 2 + usize::from(bounded);
+    let capacity = regs.arg_int(capacity_slot) as usize;
+    let limit = bounded.then(|| regs.arg_int(1) as usize);
+    if limit.is_some_and(|size| size > capacity) {
+        env.stop_with_report(&format!("{operation}: size limit exceeds destination capacity {capacity}"), regs);
+    }
+    let format_slot = capacity_slot + 1;
+    let fmt = read_cstr_arg(regs, format_slot).unwrap_or_default();
+    let mut args = if va_list {
+        VariadicArgs::from_pointer(regs.arg_int(format_slot + 1))
+    } else {
+        VariadicArgs::after_named(regs, named_stack_slots(format_slot + 1, 0, 0))
+    };
+    let out = format_bytes(fmt.as_bytes(), &mut args);
+    if limit.is_none() && out.len() >= capacity {
+        env.stop_with_report(&format!("{operation}: formatted output exceeds destination capacity {capacity}"), regs);
+    }
+    if limit != Some(0) {
+        let bytes = limit.map_or(out.len(), |size| out.len().min(size - 1));
+        let buffer = regs.arg_int(0);
+        // SAFETY: the complete write fits the checked destination capacity.
+        unsafe {
+            guest_write(buffer, &out[..bytes]);
+            guest_write(buffer + bytes as u64, &[0]);
+        }
+    }
+    regs.set_ret_i32(out.len() as i32);
+}
+
+fn s_sprintf_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_format(env, regs, "__sprintf_chk", false, false);
+}
+
+fn s_snprintf_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_format(env, regs, "__snprintf_chk", true, false);
+}
+
+fn s_vsprintf_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_format(env, regs, "__vsprintf_chk", false, true);
+}
+
+fn s_vsnprintf_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_format(env, regs, "__vsnprintf_chk", true, true);
+}
+
 fn s_vprintf(env: &mut Environment, regs: &mut Regs) {
     let fmt = read_cstr_arg(regs, 0).unwrap_or_default().into_bytes();
     let mut args = VariadicArgs::from_pointer(regs.arg_int(1));
@@ -4567,12 +4660,20 @@ fn open_guest_path(env: &mut Environment, regs: &mut Regs, guest_path: &str, fla
 }
 
 fn s_open(env: &mut Environment, regs: &mut Regs) {
+    let mode = if regs.arg_i32(1) & DO_CREAT != 0 {
+        regs.stack_u64(0) as u32
+    } else {
+        0
+    };
+    open_call(env, regs, mode);
+}
+
+fn open_call(env: &mut Environment, regs: &mut Regs, mode: u32) {
     let Some(path) = read_cstr_arg(regs, 0) else {
         fail(env, regs, DEFAULT);
         return;
     };
     let flags = regs.arg_i32(1);
-    let mode = regs.arg_int(2) as u32;
     open_guest_path(env, regs, &path, flags, mode);
 }
 
@@ -4595,6 +4696,22 @@ fn s_creat(env: &mut Environment, regs: &mut Regs) {
     };
     let mode = regs.arg_int(1) as u32;
     open_guest_path(env, regs, &path, DO_WRONLY | DO_CREAT | DO_TRUNC, mode);
+}
+
+fn s_pread(env: &mut Environment, regs: &mut Regs) {
+    let Some(fd) = guest_host_fd(env, regs.arg_i32(0)) else {
+        fail(env, regs, DARWIN_EBADF);
+        return;
+    };
+    // SAFETY: the kernel validates the guest buffer and file offset.
+    let result = unsafe {
+        libc::pread(fd, regs.x[1] as *mut _, regs.x[2] as usize, regs.arg_i64(3) as libc::off_t)
+    };
+    if result < 0 {
+        fail(env, regs, host_errno_darwin());
+    } else {
+        regs.set_ret_i64(result as i64);
+    }
 }
 
 fn s_read(env: &mut Environment, regs: &mut Regs) {
@@ -5499,12 +5616,19 @@ fn s_dup2(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(new_guest as i64);
 }
 
-/// Darwin fcntl commands (sys/fcntl.h); the simple ones share Linux
-/// numbers, record-locking commands are not forwarded.
+// Darwin passes variadic fcntl arguments on the stack. The syscall uses x2.
 fn s_fcntl(env: &mut Environment, regs: &mut Regs) {
+    let arg = if matches!(regs.arg_i32(1), 0 | 2 | 4 | 7 | 8 | 9) {
+        regs.stack_u64(0)
+    } else {
+        0
+    };
+    fcntl_call(env, regs, arg);
+}
+
+fn fcntl_call(env: &mut Environment, regs: &mut Regs, arg: u64) {
     let guest_fd = regs.arg_i32(0);
     let cmd = regs.arg_i32(1);
-    let arg = regs.arg_int(2) as i64;
     let Some(host_fd) = guest_host_fd(env, guest_fd) else {
         fail(env, regs, DARWIN_EBADF);
         return;
@@ -5579,13 +5703,62 @@ fn s_fcntl(env: &mut Environment, regs: &mut Regs) {
                 regs.set_ret_i64(0);
             }
         }
-        7 | 8 | 9 => {
-            // F_GETLK / F_SETLK / F_SETLKW: byte-range locking is
-            // not implemented (single-guest-process model).
-            fail(env, regs, DARWIN_ENOSYS);
-        }
+        7 => fcntl_file_lock(env, regs, host_fd, libc::F_GETLK, arg),
+        8 => fcntl_file_lock(env, regs, host_fd, libc::F_SETLK, arg),
+        9 => fcntl_file_lock(env, regs, host_fd, libc::F_SETLKW, arg),
         _ => fail(env, regs, DARWIN_EINVAL),
     }
+}
+
+#[repr(C)]
+struct DarwinFileLock {
+    start: i64,
+    length: i64,
+    pid: i32,
+    kind: i16,
+    whence: i16,
+}
+
+fn fcntl_file_lock(env: &mut Environment, regs: &mut Regs, fd: i32, operation: i32, address: u64) {
+    if address == 0 {
+        fail(env, regs, DARWIN_EINVAL);
+        return;
+    }
+    // SAFETY: the fcntl caller supplies a Darwin struct flock.
+    let mut request = unsafe { (address as *const DarwinFileLock).read_unaligned() };
+    let mut native: libc::flock = unsafe { std::mem::zeroed() };
+    native.l_type = match request.kind {
+        1 => libc::F_RDLCK as i16,
+        2 => libc::F_UNLCK as i16,
+        3 => libc::F_WRLCK as i16,
+        _ => {
+            fail(env, regs, DARWIN_EINVAL);
+            return;
+        }
+    };
+    native.l_whence = request.whence;
+    native.l_start = request.start as libc::off_t;
+    native.l_len = request.length as libc::off_t;
+    native.l_pid = request.pid;
+    if unsafe { libc::fcntl(fd, operation, &mut native as *mut libc::flock) } < 0 {
+        fail(env, regs, host_errno_darwin());
+        return;
+    }
+    if operation == libc::F_GETLK {
+        request.kind = match i32::from(native.l_type) {
+            libc::F_RDLCK => 1,
+            libc::F_WRLCK => 3,
+            _ => 2,
+        };
+        if request.kind != 2 {
+            request.start = native.l_start as i64;
+            request.length = native.l_len as i64;
+            request.pid = native.l_pid;
+            request.whence = native.l_whence;
+        }
+        unsafe { (address as *mut DarwinFileLock).write_unaligned(request) };
+    }
+    regs.set_ret_i32(0);
 }
 
 fn s_pipe(env: &mut Environment, regs: &mut Regs) {
@@ -8529,7 +8702,7 @@ pub fn syscall_dispatch(env: &mut Environment, regs: &mut Regs) {
         2 => s_fork_fail(env, regs),
         3 => s_read(env, regs),
         4 => s_write(env, regs),
-        5 => s_open(env, regs),
+        5 => open_call(env, regs, regs.arg_u32(2)),
         6 => s_close(env, regs),
         7 => s_wait4stub(env, regs),
         9 => s_link(env, regs),
@@ -8548,7 +8721,7 @@ pub fn syscall_dispatch(env: &mut Environment, regs: &mut Regs) {
         73 => s_munmap(env, regs),
         74 => s_mprotect(env, regs),
         90 => s_dup2(env, regs),
-        92 => s_fcntl(env, regs),
+        92 => fcntl_call(env, regs, regs.arg_int(2)),
         93 => s_select(env, regs),
         116 => s_gettimeofday(env, regs),
         197 => s_mmap(env, regs),
@@ -9932,6 +10105,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("__chkstk_darwin", s_chkstk_darwin));
+    table.push(("__sprintf_chk", s_sprintf_chk));
+    table.push(("__snprintf_chk", s_snprintf_chk));
+    table.push(("__vsprintf_chk", s_vsprintf_chk));
+    table.push(("__vsnprintf_chk", s_vsnprintf_chk));
     table.push(("__memcpy_chk", s_memcpy_chk));
     table.push(("__memmove_chk", s_memmove_chk));
     table.push(("__memset_chk", s_memset_chk));
@@ -10114,6 +10291,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("raise", s_raise));
     table.push(("rand", s_rand));
     table.push(("random", s_random));
+    table.push(("pread", s_pread));
     table.push(("read", s_read));
     table.push(("readdir", s_readdir));
     table.push(("readlink", s_readlink));
@@ -10170,6 +10348,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("strchr", s_strchr));
     table.push(("strcmp", s_strcmp));
     table.push(("strcpy", s_strcpy));
+    table.push(("strcspn", s_strcspn));
     table.push(("strdup", s_strdup));
     table.push(("strerror", s_strerror));
     table.push(("strerror_r", s_strerror_r));
@@ -10177,12 +10356,15 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("strlcat", s_strlcat));
     table.push(("strlcpy", s_strlcpy));
     table.push(("strlen", s_strlen));
+    table.push(("strncasecmp", s_strncasecmp));
     table.push(("strncat", s_strncat));
     table.push(("strncmp", s_strncmp));
     table.push(("strncpy", s_strncpy));
     table.push(("strndup", s_strndup));
     table.push(("strnlen", s_strnlen));
+    table.push(("strpbrk", s_strpbrk));
     table.push(("strrchr", s_strrchr));
+    table.push(("strspn", s_strspn));
     table.push(("strstr", s_strstr));
     table.push(("strtod", s_strtod));
     table.push(("strtof", s_strtof));

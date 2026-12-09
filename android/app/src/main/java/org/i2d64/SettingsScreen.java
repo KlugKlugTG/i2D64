@@ -12,6 +12,8 @@ import android.widget.CompoundButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -35,6 +37,14 @@ public final class SettingsScreen {
 
     private SettingsScreen() {}
 
+    private static final String[] SCALE_LABELS = {"Off", "0.5x", "2x", "3x"};
+    private static final double[] SCALES = {1.0, 0.5, 2.0, 3.0};
+
+    private static int scaleChoice(SharedPreferences prefs) {
+        int i = prefs.getInt("scalehack", 0);
+        return i >= 0 && i < SCALES.length ? i : 0;
+    }
+
     public static void loadPersisted(Context c) {
         SharedPreferences prefs = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String deviceId = prefs.getString("device_id", "iPhone14,7");
@@ -44,7 +54,7 @@ public final class SettingsScreen {
         boolean vsync = prefs.getBoolean("vsync", true);
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
         String logLevel = verboseLog ? "debug" : prefs.getString("log_level", "info");
-        NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel);
+        NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel, SCALES[scaleChoice(prefs)]);
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
     }
 
@@ -166,6 +176,21 @@ public final class SettingsScreen {
                 "VSync & ProMotion (120Hz+)",
                 "Synchronize CADisplayLink & swap interval to the host display's native refresh rate (up to 120Hz/144Hz). Disable for uncapped FPS.",
                 vsyncSwitch));
+        dispCard.addView(Ui.subtitle(a, "Scalehack"));
+        dispCard.addView(Ui.subtitle(a, "OpenGL ES render resolution. Applies when you relaunch a game."));
+        final RadioGroup scaleOptions = new RadioGroup(a);
+        scaleOptions.setOrientation(RadioGroup.HORIZONTAL);
+        final int[] scaleIds = new int[SCALES.length];
+        for (int i = 0; i < scaleIds.length; i++) {
+            RadioButton option = new RadioButton(a);
+            scaleIds[i] = View.generateViewId();
+            option.setId(scaleIds[i]);
+            option.setText(SCALE_LABELS[i]);
+            option.setTextColor(Ui.TEXT_PRIMARY);
+            scaleOptions.addView(option);
+        }
+        scaleOptions.check(scaleIds[scaleChoice(prefs)]);
+        dispCard.addView(scaleOptions);
         root.addView(dispCard);
 
         // 4. Execution Policy
@@ -190,6 +215,10 @@ public final class SettingsScreen {
                 boolean verbose = verboseSwitch.isChecked();
                 boolean vsync = vsyncSwitch.isChecked();
                 String level = verbose ? "debug" : "info";
+                int selected = 0;
+                for (int i = 0; i < scaleIds.length; i++) {
+                    if (scaleIds[i] == scaleOptions.getCheckedRadioButtonId()) selected = i;
+                }
 
                 prefs.edit()
                         .putString("device_id", devId)
@@ -198,9 +227,10 @@ public final class SettingsScreen {
                         .putBoolean("verbose_log", verbose)
                         .putBoolean("vsync", vsync)
                         .putString("log_level", level)
+                        .putInt("scalehack", selected)
                         .apply();
 
-                NativeBridge.applySettings(devId, autoStub, traceHle, level);
+                NativeBridge.applySettings(devId, autoStub, traceHle, level, SCALES[selected]);
                 NativeBridge.setDisplayRefreshRate(vsync, prefs.getInt("refresh_rate_hz", 120));
             }
         };
@@ -231,6 +261,7 @@ public final class SettingsScreen {
         verboseSwitch.setOnCheckedChangeListener(toggleListener);
         vsyncSwitch.setOnCheckedChangeListener(toggleListener);
         autoStubSwitch.setOnCheckedChangeListener(toggleListener);
+        scaleOptions.setOnCheckedChangeListener((group, id) -> persistAndApply.run());
 
         // Save button
         TextView saveBtn = Ui.button(a, "Save & Apply Settings", true, new View.OnClickListener() {

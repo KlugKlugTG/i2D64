@@ -1350,7 +1350,7 @@ fn hm_eaglcontext_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUS
 fn hm_eaglcontext_storage(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
     #[cfg(target_os = "android")]
     {
-        let device_scale = _env.settings.device_model().scale;
+        let device_scale = screen_scale(_env);
         let state = crate::state(_env);
         let scale = state.objc.objects.get(&regs.x[3])
             .and_then(|layer| layer.props.get("contentScaleFactor"))
@@ -2494,9 +2494,12 @@ fn hm_uiscreen_bounds(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize,
     regs.v[3] = [h.to_bits(), 0];
 }
 
+fn screen_scale(env: &Environment) -> f64 {
+    env.settings.device_model().scale * env.settings.render_scale
+}
+
 fn hm_uiscreen_scale(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let scale = env.settings.device_model().scale as f64;
-    regs.set_ret_f64(scale);
+    regs.set_ret_f64(screen_scale(env));
 }
 
 fn hm_uidevice_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -2640,7 +2643,7 @@ fn hm_uiview_scale(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _se
         .and_then(|o| o.props.get("contentScaleFactor").copied());
     let s = bits
         .map(f64::from_bits)
-        .unwrap_or_else(|| env.settings.device_model().scale as f64);
+        .unwrap_or_else(|| screen_scale(env));
     regs.set_ret_f64(s);
 }
 
@@ -3369,13 +3372,20 @@ pub fn s_UIApplicationMain(env: &mut Environment, regs: &mut Regs) {
 
 /// Interactive 60 FPS display/event loop driven until the user closes
 /// the Emulation screen (`SESSION_RUNNING == false`).
+fn wait_for_frame(env: &Environment, duration: Duration) {
+    let lock = env.lock.clone();
+    let depth = lock.release_all();
+    std::thread::sleep(duration);
+    lock.reacquire(depth);
+}
+
 pub fn run_interactive_loop(env: &mut Environment) {
     let mut last_fps_tick = Instant::now();
     let mut frames_in_sec = 0u32;
 
     while SESSION_RUNNING.load(Ordering::Relaxed) {
         if SESSION_PAUSED.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(16));
+            wait_for_frame(env, Duration::from_millis(16));
             continue;
         }
         let frame_start = Instant::now();
@@ -3457,10 +3467,10 @@ pub fn run_interactive_loop(env: &mut Environment) {
             let hz = env.settings.target_refresh_rate.clamp(30, 240) as u64;
             let frame_budget = Duration::from_nanos(1_000_000_000 / hz);
             if spent < frame_budget {
-                std::thread::sleep(frame_budget - spent);
+                wait_for_frame(env, frame_budget - spent);
             }
         } else if spent < Duration::from_micros(500) {
-            std::thread::sleep(Duration::from_micros(500) - spent);
+            wait_for_frame(env, Duration::from_micros(500) - spent);
         }
     }
 }
@@ -3799,9 +3809,14 @@ pub fn composite_frame(env: &mut Environment) {
             fb.clear(0, 0, 0, 255);
         }
 
-        if gfx.key_window != 0
+        // An empty view can exist throughout startup without painting over
+        // the emulator's splash. Keep the boot timeout active in that case.
+        if !SESSION_GUEST_PRESENTED.load(Ordering::Relaxed)
+            && gfx.key_window != 0
             && views.iter().any(|(&id, view)| {
                 id != gfx.key_window && !view.hidden && view.w > 0.0 && view.h > 0.0
+                    && (view.bg_color[3] != 0 || (!view.text.is_empty() && view.text_color[3] != 0)
+                        || view.image_tex.is_some_and(|image| textures.contains_key(&image)))
             })
         {
             SESSION_GUEST_PRESENTED.store(true, Ordering::Release);

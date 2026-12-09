@@ -298,7 +298,10 @@ public final class EmulatorActivity extends Activity {
                 //noinspection ResultOfMethodCallIgnored
                 extractDir.mkdirs();
             }
-            String status = NativeBridge.startGame(sourcePath, extractDir.getAbsolutePath());
+            File dataDir = getExternalFilesDir(null);
+            File sandboxDir = new File(dataDir != null ? dataDir : getFilesDir(), "sandbox");
+            String status = NativeBridge.startGame(
+                    sourcePath, extractDir.getAbsolutePath(), sandboxDir.getAbsolutePath());
             if ("OK".equals(status)) {
                 NativeBridge.setPaused(paused);
             } else {
