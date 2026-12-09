@@ -14,6 +14,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a live Logs tab, and an About tab with native-core info.
 - Rust-gear launcher icon (adaptive icon + legacy densities).
 - JNI bridge (`NativeBridge`) exposing scan/inspect/settings/logs to the UI.
+- Full GCD queue surface: `dispatch_set_target_queue`, `dispatch_queue_create_with_target`,
+  `dispatch_queue_get_label`, `dispatch_queue_set_specific`/`dispatch_get_specific`,
+  barriers, `dispatch_apply`, `dispatch_activate` and the queue assertions. Everything
+  async still drains on the serialized main queue, so ordering is unchanged.
+- Guarded C-string reads (`guest_cstring`) that also accept host-side allocations, so
+  queue labels and exception names coming from plain `malloc` memory are read correctly.
+- Stable dev signing key (`android/keystore/i2d64-dev.jks`) plus a rising `versionCode`
+  from CI, so a freshly downloaded APK installs over the previous build and keeps data.
 
 ### Fixed
 

@@ -35,6 +35,16 @@ pub struct DispatchPthreadState {
     pub main_queue_ptr: GuestUSize,
     pub global_queue_ptr: GuestUSize,
     pub main_queue_tasks: VecDeque<QueuedBlock>,
+    /// `dispatch_set_target_queue` edges: queue -> target queue. Every
+    /// async block in this runtime drains on the main queue, so the
+    /// edge is recorded for introspection (and for labels) rather than
+    /// used to reschedule work.
+    pub queue_targets: HashMap<GuestUSize, GuestUSize>,
+    /// Queue labels handed to `dispatch_queue_create`, cached as guest
+    /// C strings so `dispatch_queue_get_label` returns a stable pointer.
+    pub queue_labels: HashMap<GuestUSize, GuestUSize>,
+    /// `dispatch_queue_set_specific` values keyed by (queue, key).
+    pub queue_specific: HashMap<(GuestUSize, GuestUSize), GuestUSize>,
     pub image_name_cache: HashMap<usize, GuestUSize>,
     identity_codecvt: GuestUSize,
     ascii_ctype: GuestUSize,
@@ -52,6 +62,9 @@ impl DispatchPthreadState {
             main_queue_ptr: 0,
             global_queue_ptr: 0,
             main_queue_tasks: VecDeque::new(),
+            queue_targets: HashMap::new(),
+            queue_labels: HashMap::new(),
+            queue_specific: HashMap::new(),
             image_name_cache: HashMap::new(),
             identity_codecvt: 0,
             ascii_ctype: 0,
@@ -110,8 +123,195 @@ pub fn s_dispatch_get_global_queue(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_dispatch_queue_create(env: &mut Environment, regs: &mut Regs) {
-    let q = crate::state(env).objc.alloc_object("OS_dispatch_queue");
+    let q = create_queue(env, regs.arg_int(0));
     regs.set_ret_int(q);
+}
+
+/// `dispatch_queue_create_with_target(label, attr, target)` — the target
+/// is only recorded, since all async work drains on the main queue.
+pub fn s_dispatch_queue_create_with_target(env: &mut Environment, regs: &mut Regs) {
+    let q = create_queue(env, regs.arg_int(0));
+    let target = regs.arg_int(2);
+    if q != 0 && target != 0 && target != q {
+        crate::state(env).dispatch.queue_targets.insert(q, target);
+    }
+    regs.set_ret_int(q);
+}
+
+fn create_queue(env: &mut Environment, label_ptr: GuestUSize) -> GuestUSize {
+    let q = crate::state(env).objc.alloc_object("OS_dispatch_queue");
+    if q == 0 {
+        return 0;
+    }
+    let label = crate::guest_cstring(env, label_ptr);
+    if let Some(text) = label {
+        let cstr = guest_strdup(&text);
+        crate::state(env).dispatch.queue_labels.insert(q, cstr);
+    }
+    q
+}
+
+/// `dispatch_set_target_queue(queue, target)`: record the edge so
+/// `dispatch_queue_get_target_queue`/labels agree. Work already runs on
+/// the single serialized main queue, so serialization is unchanged.
+pub fn s_dispatch_set_target_queue(env: &mut Environment, regs: &mut Regs) {
+    let queue = regs.arg_int(0);
+    let target = regs.arg_int(1);
+    if queue != 0 && target != 0 && queue != target {
+        crate::state(env)
+            .dispatch
+            .queue_targets
+            .insert(queue, target);
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_dispatch_get_target_queue(env: &mut Environment, regs: &mut Regs) {
+    let queue = regs.arg_int(0);
+    let target = crate::state(env)
+        .dispatch
+        .queue_targets
+        .get(&queue)
+        .copied()
+        .unwrap_or(0);
+    regs.set_ret_int(target);
+}
+
+pub fn s_dispatch_queue_get_label(env: &mut Environment, regs: &mut Regs) {
+    // `DISPATCH_CURRENT_QUEUE_LABEL` (NULL) names the queue the caller
+    // runs on, which is always the main queue in this runtime.
+    let queue = regs.arg_int(0);
+    let queue = if queue == 0 {
+        crate::state(env).dispatch.main_queue_ptr
+    } else {
+        queue
+    };
+    let cached = crate::state(env)
+        .dispatch
+        .queue_labels
+        .get(&queue)
+        .copied();
+    if let Some(label) = cached {
+        regs.set_ret_int(label);
+        return;
+    }
+    let dispatch = &crate::state(env).dispatch;
+    let text = if queue != 0 && queue == dispatch.main_queue_ptr {
+        "com.apple.main-thread"
+    } else if queue != 0 && queue == dispatch.global_queue_ptr {
+        "com.apple.root.default-qos"
+    } else {
+        "i2d64.queue"
+    };
+    let cstr = guest_strdup(text);
+    if queue != 0 {
+        crate::state(env).dispatch.queue_labels.insert(queue, cstr);
+    }
+    regs.set_ret_int(cstr);
+}
+
+/// `void dispatch_assert_queue(dispatch_queue_t q)` and friends: guest
+/// code always executes on the serialized main thread here, so the
+/// assertion holds for the main queue and is advisory for the rest.
+pub fn s_dispatch_assert_queue(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_dispatch_queue_set_specific(env: &mut Environment, regs: &mut Regs) {
+    let queue = regs.arg_int(0);
+    let key = regs.arg_int(1);
+    let context = regs.arg_int(2);
+    crate::state(env)
+        .dispatch
+        .queue_specific
+        .insert((queue, key), context);
+    regs.set_ret_int(0);
+}
+
+pub fn s_dispatch_queue_get_specific(env: &mut Environment, regs: &mut Regs) {
+    let queue = regs.arg_int(0);
+    let key = regs.arg_int(1);
+    let context = crate::state(env)
+        .dispatch
+        .queue_specific
+        .get(&(queue, key))
+        .copied()
+        .unwrap_or(0);
+    regs.set_ret_int(context);
+}
+
+/// `dispatch_get_specific(key)`: guest code runs on the main queue, so
+/// the main queue's binding for `key` is the value in scope.
+pub fn s_dispatch_get_specific(env: &mut Environment, regs: &mut Regs) {
+    let key = regs.arg_int(0);
+    let main_q = crate::state(env).dispatch.main_queue_ptr;
+    let context = crate::state(env)
+        .dispatch
+        .queue_specific
+        .get(&(main_q, key))
+        .copied()
+        .unwrap_or(0);
+    regs.set_ret_int(context);
+}
+
+/// `dispatch_barrier_async`: one serialized queue, so a barrier runs in
+/// the same order as a plain async submission.
+pub fn s_dispatch_barrier_async(env: &mut Environment, regs: &mut Regs) {
+    s_dispatch_async(env, regs);
+}
+
+pub fn s_dispatch_barrier_async_f(env: &mut Environment, regs: &mut Regs) {
+    s_dispatch_async_f(env, regs);
+}
+
+/// `dispatch_barrier_sync` / `dispatch_async_and_wait`: synchronous,
+/// like `dispatch_sync` on the one serialized queue.
+pub fn s_dispatch_barrier_sync(env: &mut Environment, regs: &mut Regs) {
+    s_dispatch_sync(env, regs);
+}
+
+pub fn s_dispatch_barrier_sync_f(env: &mut Environment, regs: &mut Regs) {
+    s_dispatch_sync_f(env, regs);
+}
+
+/// `dispatch_apply(count, queue, block)` is synchronous by contract:
+/// run the block `count` times with its index.
+pub fn s_dispatch_apply(env: &mut Environment, regs: &mut Regs) {
+    let iterations = regs.arg_int(0);
+    let block = regs.arg_int(2);
+    for index in 0..iterations.min(1 << 20) {
+        let invoke_fn = unsafe { guest_read_u64(block + 16) };
+        if invoke_fn >= 0x10000 {
+            let mut call_regs = Regs::new();
+            call_regs.x[0] = block;
+            call_regs.x[1] = index;
+            let stack_top = env.threads.current_stack_top();
+            let _ = abi::call_guest_function(env, invoke_fn, &mut call_regs, &[], stack_top);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_dispatch_apply_f(env: &mut Environment, regs: &mut Regs) {
+    let iterations = regs.arg_int(0);
+    let ctx = regs.arg_int(2);
+    let func = regs.arg_int(3);
+    for index in 0..iterations.min(1 << 20) {
+        if func >= 0x10000 {
+            let mut call_regs = Regs::new();
+            call_regs.x[0] = ctx;
+            call_regs.x[1] = index;
+            let stack_top = env.threads.current_stack_top();
+            let _ = abi::call_guest_function(env, func, &mut call_regs, &[], stack_top);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// `dispatch_activate`: queues are live as soon as they are created in
+/// this runtime, so activation is a no-op rather than a fake success.
+pub fn s_dispatch_activate(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
 }
 
 pub fn s_dispatch_queue_attr_make_with_qos_class(_env: &mut Environment, regs: &mut Regs) {
@@ -2031,6 +2231,38 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("dispatch_get_global_queue", s_dispatch_get_global_queue),
         ("dispatch_queue_create", s_dispatch_queue_create),
         (
+            "dispatch_queue_create_with_target",
+            s_dispatch_queue_create_with_target,
+        ),
+        ("dispatch_set_target_queue", s_dispatch_set_target_queue),
+        ("dispatch_get_target_queue", s_dispatch_get_target_queue),
+        ("dispatch_queue_get_label", s_dispatch_queue_get_label),
+        ("dispatch_assert_queue", s_dispatch_assert_queue),
+        (
+            "dispatch_assert_queue_barrier",
+            s_dispatch_assert_queue,
+        ),
+        (
+            "dispatch_assert_queue_not",
+            s_dispatch_assert_queue,
+        ),
+        ("dispatch_queue_set_specific", s_dispatch_queue_set_specific),
+        ("dispatch_queue_get_specific", s_dispatch_queue_get_specific),
+        ("dispatch_get_specific", s_dispatch_get_specific),
+        ("dispatch_barrier_async", s_dispatch_barrier_async),
+        ("dispatch_barrier_async_f", s_dispatch_barrier_async_f),
+        ("dispatch_barrier_sync", s_dispatch_barrier_sync),
+        ("dispatch_barrier_sync_f", s_dispatch_barrier_sync_f),
+        ("dispatch_async_and_wait", s_dispatch_sync),
+        ("dispatch_async_and_wait_f", s_dispatch_sync_f),
+        ("dispatch_apply", s_dispatch_apply),
+        ("dispatch_apply_f", s_dispatch_apply_f),
+        ("dispatch_activate", s_dispatch_activate),
+        (
+            "dispatch_queue_attr_make_initially_inactive",
+            s_dispatch_queue_attr_make_with_qos_class,
+        ),
+        (
             "dispatch_queue_attr_make_with_qos_class",
             s_dispatch_queue_attr_make_with_qos_class,
         ),
@@ -2735,5 +2967,101 @@ pub fn init(env: &mut Environment) {
         ] {
             env.register_hle_variable(sym, cpp_globals + 64);
         }
+    }
+}
+
+#[cfg(test)]
+mod gcd_queue_tests {
+    use super::*;
+    use crate::state;
+
+    fn new_env() -> Environment {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        init(&mut env);
+        env
+    }
+
+    #[test]
+    fn set_target_queue_records_the_edge() {
+        let mut env = new_env();
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        s_dispatch_queue_create(&mut env, &mut regs);
+        let queue = regs.x[0];
+        let main = state(&mut env).dispatch.main_queue_ptr;
+
+        regs.x[0] = queue;
+        regs.x[1] = main;
+        s_dispatch_set_target_queue(&mut env, &mut regs);
+
+        regs.x[0] = queue;
+        s_dispatch_get_target_queue(&mut env, &mut regs);
+        assert_eq!(regs.x[0], main);
+    }
+
+    #[test]
+    fn queue_label_matches_creation_label() {
+        let mut env = new_env();
+        let label = guest_strdup("com.example.work");
+
+        let mut regs = Regs::new();
+        regs.x[0] = label;
+        s_dispatch_queue_create(&mut env, &mut regs);
+        let queue = regs.x[0];
+
+        regs.x[0] = queue;
+        s_dispatch_queue_get_label(&mut env, &mut regs);
+        let first = regs.x[0];
+        assert_eq!(unsafe { guest_string(first) }.as_deref(), Some("com.example.work"));
+
+        // The label pointer handed out for a queue stays stable.
+        regs.x[0] = queue;
+        s_dispatch_queue_get_label(&mut env, &mut regs);
+        assert_eq!(regs.x[0], first);
+    }
+
+    #[test]
+    fn current_queue_label_names_the_main_queue() {
+        let mut env = new_env();
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        s_dispatch_queue_get_label(&mut env, &mut regs);
+        assert_eq!(
+            unsafe { guest_string(regs.x[0]) }.as_deref(),
+            Some("com.apple.main-thread")
+        );
+    }
+
+    #[test]
+    fn specific_values_are_scoped_per_queue() {
+        let mut env = new_env();
+        let main = state(&mut env).dispatch.main_queue_ptr;
+        let mut regs = Regs::new();
+        regs.x[0] = 0;
+        s_dispatch_queue_create(&mut env, &mut regs);
+        let other = regs.x[0];
+
+        let key = 0x1234;
+        let context = 0x5678;
+        regs.x[0] = main;
+        regs.x[1] = key;
+        regs.x[2] = context;
+        s_dispatch_queue_set_specific(&mut env, &mut regs);
+
+        regs.x[0] = main;
+        regs.x[1] = key;
+        s_dispatch_queue_get_specific(&mut env, &mut regs);
+        assert_eq!(regs.x[0], context);
+
+        // Guest code runs on the main queue, so the unqualified lookup
+        // resolves the main queue's binding.
+        regs.x[0] = key;
+        s_dispatch_get_specific(&mut env, &mut regs);
+        assert_eq!(regs.x[0], context);
+
+        regs.x[0] = other;
+        regs.x[1] = key;
+        s_dispatch_queue_get_specific(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
     }
 }

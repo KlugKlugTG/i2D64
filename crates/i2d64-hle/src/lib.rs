@@ -145,6 +145,30 @@ pub fn guest_string_checked(env: &Environment, ptr: GuestUSize) -> Option<String
     }
 }
 
+/// Read a NUL-terminated string from any plausible guest pointer.
+///
+/// `guest_string_checked` only accepts addresses inside tracked
+/// regions, but guests also hand us strings on memory they got from
+/// `malloc`/`calloc` (queue labels, format strings, file paths), which
+/// live in host allocations. Fall back to a guarded raw read for
+/// canonical user-space addresses.
+pub fn guest_cstring(env: &Environment, ptr: GuestUSize) -> Option<String> {
+    if let Some(text) = guest_string_checked(env, ptr) {
+        return Some(text);
+    }
+    if ptr < 0x10000 {
+        return None;
+    }
+    let top_byte = ptr >> 56;
+    let untagged = ptr & 0x00ff_ffff_ffff_ffff;
+    if (top_byte != 0 && top_byte != 0xb4) || untagged >= (1u64 << 48) {
+        return None;
+    }
+    // SAFETY: canonical user-space address inside the guest's 48-bit
+    // address space; read_string stops at NUL or MAX_C_STRING bytes.
+    unsafe { guest_string(ptr) }
+}
+
 /// Read raw guest bytes.
 ///
 /// # Safety
