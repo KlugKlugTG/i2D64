@@ -48,6 +48,10 @@ pub struct DispatchPthreadState {
     pub image_name_cache: HashMap<usize, GuestUSize>,
     identity_codecvt: GuestUSize,
     ascii_ctype: GuestUSize,
+    num_put: GuestUSize,
+    num_get: GuestUSize,
+    numpunct: GuestUSize,
+    fallback_facet: GuestUSize,
     thread_priorities: HashMap<u64, i32>,
     cancellation_state: i32,
 }
@@ -68,6 +72,10 @@ impl DispatchPthreadState {
             image_name_cache: HashMap::new(),
             identity_codecvt: 0,
             ascii_ctype: 0,
+            num_put: 0,
+            num_get: 0,
+            numpunct: 0,
+            fallback_facet: 0,
             thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
             cancellation_state: 0,
         }
@@ -1042,7 +1050,7 @@ fn s_cpp_call_once(env: &mut Environment, regs: &mut Regs) {
 pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
     let typeinfo = regs.arg_int(0);
     let object = regs.arg_int(1);
-    let what = unsafe { cxa_type_name(typeinfo) }.unwrap_or_else(|| "<unknown>".to_string());
+    let what = unsafe { cxa_type_name(env, typeinfo) }.unwrap_or_else(|| "<unknown>".to_string());
     i2d64_log::log_error!(
         "guest threw a C++ exception {} (object {:#x}, thrown from {})",
         what,
@@ -1056,25 +1064,18 @@ pub fn s_cxa_throw(env: &mut Environment, regs: &mut Regs) {
 }
 
 /// `std::type_info::name()` of an Itanium-ABI type_info object.
-unsafe fn cxa_type_name(typeinfo: GuestUSize) -> Option<String> {
+///
+/// The Itanium ABI `type_info` layout is `{vptr @ +0, name pointer @ +8}`
+/// (the same layout `objc.rs` builds for runtime-minted typeinfo objects).
+unsafe fn cxa_type_name(env: &Environment, typeinfo: GuestUSize) -> Option<String> {
     if typeinfo == 0 {
         return None;
     }
-    let name_ptr = *(typeinfo as *const u64);
+    let name_ptr = guest_read_u64(typeinfo.wrapping_add(8));
     if name_ptr == 0 {
         return None;
     }
-    let mut out = String::new();
-    let mut cursor = name_ptr as GuestUSize;
-    loop {
-        let ch = *(cursor as *const u8);
-        if ch == 0 || out.len() >= 192 {
-            break;
-        }
-        out.push(ch as char);
-        cursor += 1;
-    }
-    if out.is_empty() { None } else { Some(out) }
+    crate::guest_cstring(env, name_ptr)
 }
 
 pub fn s_cxa_guard_acquire(_env: &mut Environment, regs: &mut Regs) {
@@ -1910,6 +1911,11 @@ pub fn s_libcpp_random_device_call(_env: &mut Environment, regs: &mut Regs) {
 /// `std::__1::basic_ostream` / `basic_istream` / `basic_streambuf` / `ios_base` methods returning `this` (`x0`)
 const CODECVT_CHAR_ID: &str = "_ZNSt3__17codecvtIcc11__mbstate_tE2idE";
 const CTYPE_CHAR_ID: &str = "_ZNSt3__15ctypeIcE2idE";
+const NUMPUT_CHAR_ID: &str =
+    "_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE";
+const NUMGET_CHAR_ID: &str =
+    "_ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE";
+const NUMPUNCT_CHAR_ID: &str = "_ZNSt3__18numpunctIcE2idE";
 
 const CODECVT_VTABLE: &[&str] = &[
     "i2d64_facet_keep_alive", // complete and deleting destructors
@@ -1938,37 +1944,97 @@ const CTYPE_VTABLE: &[&str] = &[
     "i2d64_ctype_narrow_range",
 ];
 
+// libc++ `num_put<char, ostreambuf_iterator<char>>::do_put` overloads:
+// bool, long, long long, unsigned long, unsigned long long, double,
+// long double, const void*.
+const NUMPUT_VTABLE: &[&str] = &[
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_num_put_bool",
+    "i2d64_num_put_i64",
+    "i2d64_num_put_i64",
+    "i2d64_num_put_u64",
+    "i2d64_num_put_u64",
+    "i2d64_num_put_f64",
+    "i2d64_num_put_f128",
+    "i2d64_num_put_ptr",
+];
+
+// libc++ `num_get<char, istreambuf_iterator<char>>::do_get` overloads:
+// bool, long, long long, unsigned short, unsigned int, unsigned long,
+// unsigned long long, float, double, long double, void*.
+const NUMGET_VTABLE: &[&str] = &[
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_num_get_bool",
+    "i2d64_num_get_i64",
+    "i2d64_num_get_i64",
+    "i2d64_num_get_u16",
+    "i2d64_num_get_u32",
+    "i2d64_num_get_u64",
+    "i2d64_num_get_u64",
+    "i2d64_num_get_f32",
+    "i2d64_num_get_f64",
+    "i2d64_num_get_f128",
+    "i2d64_num_get_ptr",
+];
+
+// libc++ `numpunct<char>`: do_decimal_point, do_thousands_sep, do_grouping,
+// do_truename, do_falsename (grouping/truename/falsename return `string`
+// through `x8` sret).
+const NUMPUNCT_VTABLE: &[&str] = &[
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_facet_keep_alive",
+    "i2d64_numpunct_dot",
+    "i2d64_numpunct_comma",
+    "i2d64_numpunct_grouping",
+    "i2d64_numpunct_true",
+    "i2d64_numpunct_false",
+];
+
+// Unknown `locale::facet` subclasses get an empty generic facet instead of a
+// fatal error; 32 slots cover every classic-library facet's virtuals.
+const FALLBACK_VTABLE: &[&str] = &["i2d64_facet_default"; 32];
+
 #[derive(Clone, Copy)]
 enum CharFacet {
     Codecvt,
     CType,
+    NumPut,
+    NumGet,
+    Numpunct,
 }
 
 fn char_facet(env: &Environment, id: u64) -> Option<CharFacet> {
-    [(CODECVT_CHAR_ID, CharFacet::Codecvt), (CTYPE_CHAR_ID, CharFacet::CType)]
-        .into_iter()
-        .find_map(|(name, kind)| (env.hle_variables.get(name) == Some(&id)).then_some(kind))
+    [
+        (CODECVT_CHAR_ID, CharFacet::Codecvt),
+        (CTYPE_CHAR_ID, CharFacet::CType),
+        (NUMPUT_CHAR_ID, CharFacet::NumPut),
+        (NUMGET_CHAR_ID, CharFacet::NumGet),
+        (NUMPUNCT_CHAR_ID, CharFacet::Numpunct),
+    ]
+    .into_iter()
+    .find_map(|(name, kind)| (env.hle_variables.get(name) == Some(&id)).then_some(kind))
 }
 
 fn s_libcpp_has_facet(env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_bool(char_facet(env, regs.x[1]).is_some());
 }
 
-fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
-    let Some(kind) = char_facet(env, regs.x[1]) else {
-        env.stop_with_report("libc++ locale::use_facet requested an unsupported facet", regs);
-    };
-
-    let dispatch = &crate::state(env).dispatch;
-    let (current, vtable_symbols, object_size, table_size) = match kind {
-        CharFacet::Codecvt => (dispatch.identity_codecvt, CODECVT_VTABLE, 16, 0),
-        CharFacet::CType => (dispatch.ascii_ctype, CTYPE_VTABLE, 32, 256 * 4),
-    };
-    if current != 0 {
-        regs.set_ret_int(current);
-        return;
-    }
-
+/// Allocate a facet object: vtable pointer at +0 pointing at
+/// `object_size + 16` (two Itanium ABI metadata words precede the
+/// virtual functions), stub entry per slot, then `table_size` bytes of
+/// trailing facet data (`ctype::classic_table`). Returns (object, table).
+fn build_facet(
+    env: &mut Environment,
+    regs: &mut Regs,
+    vtable_symbols: &[&str],
+    object_size: u64,
+    table_size: u64,
+) -> (GuestUSize, GuestUSize) {
     let mut slots = Vec::with_capacity(vtable_symbols.len());
     for symbol in vtable_symbols {
         let Some(stub) = env.dyld.lookup(symbol).and_then(|index| env.host_stub_for_index(index)) else {
@@ -1976,7 +2042,6 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
         };
         slots.push(stub);
     }
-    // Two Itanium ABI metadata words precede the virtual functions.
     let vtable_offset = object_size + 16;
     let table_offset = vtable_offset + (slots.len() as u64) * 8;
     let facet = guest_malloc(table_offset + table_size).to_bits();
@@ -1988,10 +2053,54 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
         for (i, stub) in slots.into_iter().enumerate() {
             guest_write_u64(facet + vtable_offset + (i as u64) * 8, stub);
         }
-        if let CharFacet::CType = kind {
-            guest_write_u64(facet + 16, facet + table_offset);
+    }
+    (facet, facet + table_offset)
+}
+
+fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
+    let id = regs.x[1];
+    let Some(kind) = char_facet(env, id) else {
+        // Unknown classic-library `locale::facet` subclass (collate, time_get,
+        // messages, wide-character facets, ...). Return a benign empty facet
+        // instead of stopping so titles can keep running; the log names the
+        // `id` symbol for follow-up work.
+        let name = env
+            .hle_variables
+            .iter()
+            .find(|(_, &addr)| addr == id)
+            .map_or_else(|| format!("{id:#x}"), |(name, _)| name.clone());
+        i2d64_log::log_warn!(
+            "libc++ locale::use_facet requested unimplemented facet {name}; returning an empty facet"
+        );
+        if crate::state(env).dispatch.fallback_facet != 0 {
+            regs.set_ret_int(crate::state(env).dispatch.fallback_facet);
+            return;
+        }
+        let (facet, _) = build_facet(env, regs, FALLBACK_VTABLE, 16, 0);
+        crate::state(env).dispatch.fallback_facet = facet;
+        regs.set_ret_int(facet);
+        return;
+    };
+
+    let dispatch = &crate::state(env).dispatch;
+    let (current, vtable_symbols, object_size, table_size) = match kind {
+        CharFacet::Codecvt => (dispatch.identity_codecvt, CODECVT_VTABLE, 16, 0),
+        CharFacet::CType => (dispatch.ascii_ctype, CTYPE_VTABLE, 32, 256 * 4),
+        CharFacet::NumPut => (dispatch.num_put, NUMPUT_VTABLE, 16, 0),
+        CharFacet::NumGet => (dispatch.num_get, NUMGET_VTABLE, 16, 0),
+        CharFacet::Numpunct => (dispatch.numpunct, NUMPUNCT_VTABLE, 16, 0),
+    };
+    if current != 0 {
+        regs.set_ret_int(current);
+        return;
+    }
+
+    let (facet, table) = build_facet(env, regs, vtable_symbols, object_size, table_size);
+    if let CharFacet::CType = kind {
+        unsafe {
+            guest_write_u64(facet + 16, table);
             for byte in 0..=255u8 {
-                guest_write_u32(facet + table_offset + u64::from(byte) * 4, crate::libc::darwin_ctype_flags(byte));
+                guest_write_u32(table + u64::from(byte) * 4, crate::libc::darwin_ctype_flags(byte));
             }
         }
     }
@@ -1999,6 +2108,9 @@ fn s_libcpp_use_facet(env: &mut Environment, regs: &mut Regs) {
     match kind {
         CharFacet::Codecvt => dispatch.identity_codecvt = facet,
         CharFacet::CType => dispatch.ascii_ctype = facet,
+        CharFacet::NumPut => dispatch.num_put = facet,
+        CharFacet::NumGet => dispatch.num_get = facet,
+        CharFacet::Numpunct => dispatch.numpunct = facet,
     }
     regs.set_ret_int(facet);
 }
@@ -2038,6 +2150,618 @@ fn s_codecvt_unshift(_env: &mut Environment, regs: &mut Regs) {
 fn s_codecvt_length(_env: &mut Environment, regs: &mut Regs) {
     let available = regs.x[3].saturating_sub(regs.x[2]);
     regs.set_ret_i32(available.min(regs.x[4]).min(i32::MAX as u64) as i32);
+}
+
+// ---------------------------------------------------------------------------
+// libc++ numeric facets: `num_put` / `num_get` / `numpunct<char>`
+// ---------------------------------------------------------------------------
+// `ios_base::fmtflags` bits (libc++ / libstdc++ layout).
+const FMT_BOOLALPHA: u32 = 0x0001;
+const FMT_FIXED: u32 = 0x0004;
+const FMT_HEX: u32 = 0x0008;
+const FMT_INTERNAL: u32 = 0x0010;
+const FMT_LEFT: u32 = 0x0020;
+const FMT_OCT: u32 = 0x0040;
+const FMT_RIGHT: u32 = 0x0080;
+const FMT_SCIENTIFIC: u32 = 0x0100;
+const FMT_SHOWBASE: u32 = 0x0200;
+const FMT_SHOWPOINT: u32 = 0x0400;
+const FMT_SHOWPOS: u32 = 0x0800;
+const FMT_UPPERCASE: u32 = 0x4000;
+// ios_base layout extras (precision/width sit between fmtflags and state).
+const IOS_PRECISION: u64 = 16;
+const IOS_WIDTH: u64 = 24;
+// ios_base::iostate bits (badbit=1, eofbit=2, failbit=4).
+const IOS_EOFBIT: u32 = 2;
+
+fn fp128_to_f64(bits: u128) -> f64 {
+    let sign = (bits >> 127) & 1;
+    let exp = ((bits >> 112) & 0x7fff) as i64;
+    let frac = bits & ((1u128 << 112) - 1);
+    if exp == 0x7fff {
+        return if frac != 0 {
+            f64::NAN
+        } else if sign == 1 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    let magnitude = if exp == 0 {
+        (frac as f64) * 2f64.powi(-16382 - 112)
+    } else {
+        (1.0 + (frac as f64) / 2f64.powi(112)) * 2f64.powi((exp - 16383) as i32)
+    };
+    if sign == 1 { -magnitude } else { magnitude }
+}
+
+fn f64_to_fp128(v: f64) -> u128 {
+    let bits = v.to_bits();
+    let sign = u128::from(bits >> 63);
+    let exp = u128::from((bits >> 52) & 0x7ff);
+    let frac = u128::from(bits & 0x000f_ffff_ffff_ffff);
+    if exp == 0x7ff {
+        return (sign << 127)
+            | (0x7fffu128 << 112)
+            | if frac != 0 { 1u128 << 111 } else { 0 };
+    }
+    if exp == 0 {
+        // Denormal `double` inputs do not occur in parsed numbers; signed
+        // zero is the closest representable answer.
+        return sign << 127;
+    }
+    (sign << 127) | ((exp + (16383 - 1023)) << 112) | (frac << 60)
+}
+
+fn num_text_signed(v: i64, flags: u32) -> String {
+    if flags & (FMT_HEX | FMT_OCT) != 0 {
+        // C-style unsigned conversion of the value for hex/octal output.
+        return num_text_unsigned(v as u64, flags);
+    }
+    let mut out = String::new();
+    if v < 0 {
+        out.push('-');
+    } else if flags & FMT_SHOWPOS != 0 {
+        out.push('+');
+    }
+    out.push_str(&v.unsigned_abs().to_string());
+    out
+}
+
+fn num_text_unsigned(v: u64, flags: u32) -> String {
+    let upper = flags & FMT_UPPERCASE != 0;
+    let (digits, prefix) = if flags & FMT_HEX != 0 {
+        let d = format!("{v:x}");
+        (
+            if upper { d.to_ascii_uppercase() } else { d },
+            if flags & FMT_SHOWBASE != 0 {
+                if upper { "0X" } else { "0x" }
+            } else {
+                ""
+            },
+        )
+    } else if flags & FMT_OCT != 0 {
+        let d = format!("{v:o}");
+        // Octal zero is written as plain "0" even with showbase.
+        if d == "0" {
+            return "0".to_string();
+        }
+        (
+            d,
+            if flags & FMT_SHOWBASE != 0 { "0" } else { "" },
+        )
+    } else {
+        (format!("{v}"), "")
+    };
+    format!("{prefix}{digits}")
+}
+
+fn num_text_bool(v: bool, flags: u32) -> String {
+    if flags & FMT_BOOLALPHA != 0 {
+        return match (v, flags & FMT_UPPERCASE != 0) {
+            (true, false) => "true".to_string(),
+            (true, true) => "TRUE".to_string(),
+            (false, false) => "false".to_string(),
+            (false, true) => "FALSE".to_string(),
+        };
+    }
+    num_text_unsigned(u64::from(v), flags)
+}
+
+fn trim_float_zeros(text: &str, flags: u32) -> String {
+    if flags & FMT_SHOWPOINT != 0 || !text.contains('.') {
+        return text.to_string();
+    }
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn num_text_float(v: f64, flags: u32, precision: u64) -> String {
+    let upper = flags & FMT_UPPERCASE != 0;
+    let mut out = String::new();
+    if v.is_nan() {
+        return if upper { "NAN" } else { "nan" }.to_string();
+    }
+    if v.is_infinite() {
+        if v.is_sign_negative() {
+            out.push('-');
+        } else if flags & FMT_SHOWPOS != 0 {
+            out.push('+');
+        }
+        out.push_str(if upper { "INF" } else { "inf" });
+        return out;
+    }
+    if v.is_sign_negative() {
+        out.push('-');
+    } else if flags & FMT_SHOWPOS != 0 {
+        out.push('+');
+    }
+    let a = v.abs();
+    let prec = (precision as usize).min(60);
+    let body = if flags & FMT_FIXED != 0 {
+        format!("{a:.prec$}")
+    } else if flags & FMT_SCIENTIFIC != 0 {
+        format!("{a:.prec$e}")
+    } else {
+        // Default floatfield: `precision` significant digits, trailing
+        // zeros trimmed, exponential outside [-4, precision).
+        if a == 0.0 {
+            trim_float_zeros(&format!("{a:.prec$}"), flags)
+        } else {
+            let exp = a.log10().floor() as i32;
+            if exp < -4 || exp >= prec as i32 {
+                let frac = prec.saturating_sub(1);
+                format!("{a:.frac$e}")
+            } else {
+                let frac = (prec as i32 - 1 - exp).max(0) as usize;
+                trim_float_zeros(&format!("{a:.frac$}"), flags)
+            }
+        }
+    };
+    out.push_str(&if upper { body.replace('e', "E") } else { body });
+    out
+}
+
+fn num_put_finish(env: &mut Environment, regs: &mut Regs, body: &str) {
+    let buffer = regs.x[1];
+    let ios = regs.x[3];
+    let flags = unsafe { guest_read_u32(ios + IOS_FMTFLAGS) };
+    let width = unsafe { guest_read_u64(ios + IOS_WIDTH) };
+    let fill = regs.x[4] as u8;
+    let text = {
+        let len = body.len() as u64;
+        if width <= len {
+            body.to_string()
+        } else {
+            let pad: String = std::iter::repeat(fill as char).take((width - len) as usize).collect();
+            let adjust = flags & (FMT_INTERNAL | FMT_LEFT | FMT_RIGHT);
+            if adjust == FMT_LEFT {
+                format!("{body}{pad}")
+            } else if adjust == FMT_INTERNAL {
+                let mut split = usize::from(matches!(body.as_bytes().first().copied(), Some(b'+' | b'-')));
+                let rest = &body[split..];
+                if rest.starts_with("0x") || rest.starts_with("0X") {
+                    split += 2;
+                }
+                format!("{}{}{}", &body[..split], pad, &body[split..])
+            } else {
+                format!("{pad}{body}")
+            }
+        }
+    };
+    // std resets width to zero after every formatted insertion.
+    unsafe { guest_write_u64(ios + IOS_WIDTH, 0) };
+    if buffer != 0 && !text.is_empty() {
+        put_bytes(env, regs, buffer, text.as_bytes());
+    }
+    regs.x[0] = buffer;
+    regs.x[1] = u64::from(buffer == 0); // ostreambuf_iterator failed flag
+}
+
+fn put_bytes(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize, bytes: &[u8]) {
+    let mut count = 0usize;
+    while count < bytes.len() {
+        let current = unsafe { guest_read_u64(buffer + 48) }; // pptr()
+        let end = unsafe { guest_read_u64(buffer + 56) }; // epptr()
+        let space = end.saturating_sub(current).min((bytes.len() - count) as u64);
+        if space != 0 {
+            unsafe {
+                std::ptr::copy(bytes.as_ptr().add(count), current as *mut u8, space as usize);
+                guest_write_u64(buffer + 48, current + space);
+            }
+            count += space as usize;
+        } else if call_streambuf(env, regs, buffer, 13, bytes[count].into()) < 0 {
+            // overflow
+            break;
+        } else {
+            count += 1;
+        }
+    }
+}
+
+fn s_num_put_bool(env: &mut Environment, regs: &mut Regs) {
+    let flags = unsafe { guest_read_u32(regs.x[3] + IOS_FMTFLAGS) };
+    let text = num_text_bool(regs.arg_int(5) != 0, flags);
+    num_put_finish(env, regs, &text);
+}
+
+fn s_num_put_i64(env: &mut Environment, regs: &mut Regs) {
+    let flags = unsafe { guest_read_u32(regs.x[3] + IOS_FMTFLAGS) };
+    let text = num_text_signed(regs.arg_i64(5), flags);
+    num_put_finish(env, regs, &text);
+}
+
+fn s_num_put_u64(env: &mut Environment, regs: &mut Regs) {
+    let flags = unsafe { guest_read_u32(regs.x[3] + IOS_FMTFLAGS) };
+    let text = num_text_unsigned(regs.x[5], flags);
+    num_put_finish(env, regs, &text);
+}
+
+fn s_num_put_f64(env: &mut Environment, regs: &mut Regs) {
+    let ios = regs.x[3];
+    let flags = unsafe { guest_read_u32(ios + IOS_FMTFLAGS) };
+    let precision = unsafe { guest_read_u64(ios + IOS_PRECISION) };
+    let text = num_text_float(regs.arg_f64(0), flags, precision);
+    num_put_finish(env, regs, &text);
+}
+
+fn s_num_put_f128(env: &mut Environment, regs: &mut Regs) {
+    let ios = regs.x[3];
+    let flags = unsafe { guest_read_u32(ios + IOS_FMTFLAGS) };
+    let precision = unsafe { guest_read_u64(ios + IOS_PRECISION) };
+    let bits = u128::from(regs.v[0][0]) | (u128::from(regs.v[0][1]) << 64);
+    let text = num_text_float(fp128_to_f64(bits), flags, precision);
+    num_put_finish(env, regs, &text);
+}
+
+fn s_num_put_ptr(env: &mut Environment, regs: &mut Regs) {
+    let text = format!("{:#x}", regs.x[5]);
+    num_put_finish(env, regs, &text);
+}
+
+// --- num_get ---------------------------------------------------------------
+
+fn get_peek(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize) -> i32 {
+    let current = unsafe { guest_read_u64(buffer + STREAM_CURRENT) };
+    let end = unsafe { guest_read_u64(buffer + STREAM_END) };
+    if current < end {
+        i32::from(unsafe { *(current as *const u8) })
+    } else {
+        call_streambuf(env, regs, buffer, 9, 0) // underflow: refill the get area
+    }
+}
+
+fn get_advance(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize) {
+    let current = unsafe { guest_read_u64(buffer + STREAM_CURRENT) };
+    let end = unsafe { guest_read_u64(buffer + STREAM_END) };
+    if current < end {
+        unsafe { guest_write_u64(buffer + STREAM_CURRENT, current + 1) };
+    } else {
+        call_streambuf(env, regs, buffer, 10, 0); // uflow: consume refilled char
+    }
+}
+
+fn num_get_skip_ws(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize) -> i32 {
+    loop {
+        let ch = get_peek(env, regs, buffer);
+        if matches!(ch, 9..=13 | 32) {
+            get_advance(env, regs, buffer);
+        } else {
+            return ch;
+        }
+    }
+}
+
+/// Collect an integer token: optional sign, optional `0x` prefix in
+/// hexadecimal mode, then radix digits. The terminator character is left
+/// in the stream. Returns (text, hit_eof); text is empty when invalid.
+fn collect_int(
+    env: &mut Environment,
+    regs: &mut Regs,
+    buffer: GuestUSize,
+    radix: u32,
+) -> (String, bool) {
+    let mut text = String::new();
+    let mut eof = false;
+    let mut seen_digit = false;
+    let mut ch = num_get_skip_ws(env, regs, buffer);
+    if ch < 0 {
+        return (text, true);
+    }
+    if ch == i32::from(b'+') || ch == i32::from(b'-') {
+        text.push(ch as u8 as char);
+        get_advance(env, regs, buffer);
+        ch = get_peek(env, regs, buffer);
+    }
+    loop {
+        if ch < 0 {
+            eof = true;
+            break;
+        }
+        let c = ch as u8 as char;
+        if c.to_digit(radix).is_some() {
+            text.push(c);
+            seen_digit = true;
+        } else if radix == 16 && !seen_digit && text.ends_with('0') && matches!(c, 'x' | 'X') {
+            text.push(c);
+        } else {
+            break;
+        }
+        get_advance(env, regs, buffer);
+        ch = get_peek(env, regs, buffer);
+    }
+    if !seen_digit {
+        text.clear();
+    }
+    (text, eof)
+}
+
+/// Collect a floating-point token: [sign] digits [. digits] [e [sign] digits].
+fn collect_float(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize) -> (String, bool) {
+    let mut text = String::new();
+    let mut eof = false;
+    let mut seen_digit = false;
+    let mut state = 0; // 0: int part, 1: frac part, 2: exp sign, 3: exp digits
+    let mut ch = num_get_skip_ws(env, regs, buffer);
+    if ch < 0 {
+        return (text, true);
+    }
+    if ch == i32::from(b'+') || ch == i32::from(b'-') {
+        text.push(ch as u8 as char);
+        get_advance(env, regs, buffer);
+        ch = get_peek(env, regs, buffer);
+    }
+    loop {
+        if ch < 0 {
+            eof = true;
+            break;
+        }
+        let c = ch as u8 as char;
+        let consumed = match state {
+            0 if c.is_ascii_digit() => true,
+            0 if c == '.' => {
+                state = 1;
+                true
+            }
+            0 | 1 if matches!(c, 'e' | 'E') && seen_digit => {
+                state = 2;
+                true
+            }
+            1 if c.is_ascii_digit() => true,
+            2 if matches!(c, '+' | '-') => {
+                state = 3;
+                true
+            }
+            2 | 3 if c.is_ascii_digit() => {
+                state = 3;
+                true
+            }
+            _ => false,
+        };
+        if !consumed {
+            break;
+        }
+        text.push(c);
+        if c.is_ascii_digit() {
+            seen_digit = true;
+        }
+        get_advance(env, regs, buffer);
+        ch = get_peek(env, regs, buffer);
+    }
+    if !seen_digit {
+        text.clear();
+    }
+    (text, eof)
+}
+
+fn collect_alpha(env: &mut Environment, regs: &mut Regs, buffer: GuestUSize) -> (String, bool) {
+    let mut text = String::new();
+    let mut eof = false;
+    let mut ch = num_get_skip_ws(env, regs, buffer);
+    if ch < 0 {
+        return (text, true);
+    }
+    loop {
+        if ch < 0 {
+            eof = true;
+            break;
+        }
+        let c = ch as u8 as char;
+        if c.is_ascii_alphabetic() {
+            text.push(c);
+        } else {
+            break;
+        }
+        get_advance(env, regs, buffer);
+        ch = get_peek(env, regs, buffer);
+    }
+    (text, eof)
+}
+
+/// Parse a collected integer token into its bit pattern. Handles the sign
+/// for every radix; hexadecimal accepts an optional `0x` prefix.
+fn parse_int(text: &str, radix: u32) -> Option<u64> {
+    let (neg, rest) = if let Some(r) = text.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    let rest = if radix == 16 {
+        rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")).unwrap_or(rest)
+    } else {
+        rest
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mag = u64::from_str_radix(rest, radix).ok()?;
+    Some(if neg { mag.wrapping_neg() } else { mag })
+}
+
+fn parse_float(text: &str) -> Option<f64> {
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(v) = text.parse::<f64>() {
+        return Some(v);
+    }
+    // Rust rejects "1.e5"; std accepts it. Insert the missing fraction digit.
+    if let Some(fixed) = text.replace(".e", ".0e").replace(".E", ".0E").parse::<f64>().ok() {
+        return Some(fixed);
+    }
+    None
+}
+
+/// Shared num_get epilogue: record `iostate` and return the advanced
+/// input iterator `{sbuf, failed}`.
+fn num_get_finish(regs: &mut Regs, ok: bool, eof: bool, err_cell: GuestUSize) {
+    let buffer = regs.x[1];
+    let err = if ok {
+        if eof { IOS_EOFBIT } else { 0 }
+    } else {
+        IOS_FAIL | if eof { IOS_EOFBIT } else { 0 }
+    };
+    unsafe { guest_write_u32(err_cell, err) };
+    regs.x[0] = buffer;
+    regs.x[1] = u64::from(eof); // istreambuf_iterator exhausted flag
+}
+
+fn s_num_get_bool(env: &mut Environment, regs: &mut Regs) {
+    let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+    let flags = unsafe { guest_read_u32(ios + IOS_FMTFLAGS) };
+    let (value, eof) = if flags & FMT_BOOLALPHA != 0 {
+        let (text, eof) = collect_alpha(env, regs, buffer);
+        if text.eq_ignore_ascii_case("true") {
+            (Some(true), eof)
+        } else if text.eq_ignore_ascii_case("false") {
+            (Some(false), eof)
+        } else {
+            (None, eof)
+        }
+    } else {
+        let radix = if flags & FMT_HEX != 0 { 16 } else if flags & FMT_OCT != 0 { 8 } else { 10 };
+        let (text, eof) = collect_int(env, regs, buffer, radix);
+        (parse_int(&text, radix).map(|v| v != 0), eof)
+    };
+    if let Some(v) = value {
+        unsafe { (dst as *mut u8).write(u8::from(v)) };
+    }
+    num_get_finish(regs, value.is_some(), eof, err_cell);
+}
+
+macro_rules! num_get_int_stubs {
+    ($name:ident, $write:expr, $max:expr) => {
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+            let flags = unsafe { guest_read_u32(ios + IOS_FMTFLAGS) };
+            let radix = if flags & FMT_HEX != 0 {
+                16
+            } else if flags & FMT_OCT != 0 {
+                8
+            } else {
+                10
+            };
+            let (text, eof) = collect_int(env, regs, buffer, radix);
+            let value = parse_int(&text, radix).map(|v| v.min($max));
+            if let Some(v) = value {
+                $write(dst, v);
+            }
+            num_get_finish(regs, value.is_some(), eof, err_cell);
+        }
+    };
+}
+
+num_get_int_stubs!(s_num_get_i64, |dst, v| unsafe { guest_write_u64(dst, v) }, u64::MAX);
+num_get_int_stubs!(s_num_get_u64, |dst, v| unsafe { guest_write_u64(dst, v) }, u64::MAX);
+num_get_int_stubs!(s_num_get_u32, |dst, v| unsafe { guest_write_u32(dst, v as u32) }, u64::from(u32::MAX));
+num_get_int_stubs!(s_num_get_u16, |dst, v| unsafe { (dst as *mut u16).write(v as u16) }, u64::from(u16::MAX));
+
+macro_rules! num_get_float_stubs {
+    ($name:ident, $store:expr) => {
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+            let (text, eof) = collect_float(env, regs, buffer);
+            let value = parse_float(&text);
+            if let Some(v) = value {
+                $store(dst, v);
+            }
+            num_get_finish(regs, value.is_some(), eof, err_cell);
+        }
+    };
+}
+
+num_get_float_stubs!(s_num_get_f64, |dst, v: f64| unsafe { guest_write_u64(dst, v.to_bits()) });
+num_get_float_stubs!(s_num_get_f32, |dst, v: f64| unsafe {
+    guest_write_u32(dst, (v as f32).to_bits())
+});
+
+fn s_num_get_f128(env: &mut Environment, regs: &mut Regs) {
+    let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+    let (text, eof) = collect_float(env, regs, buffer);
+    let value = parse_float(&text);
+    if let Some(v) = value {
+        let bits = f64_to_fp128(v);
+        unsafe {
+            guest_write_u64(dst, bits as u64);
+            guest_write_u64(dst + 8, (bits >> 64) as u64);
+        }
+    }
+    num_get_finish(regs, value.is_some(), eof, err_cell);
+}
+
+fn s_num_get_ptr(env: &mut Environment, regs: &mut Regs) {
+    let (buffer, ios, err_cell, dst) = (regs.x[1], regs.x[5], regs.x[6], regs.x[7]);
+    let flags = unsafe { guest_read_u32(ios + IOS_FMTFLAGS) };
+    let radix = if flags & FMT_OCT != 0 { 8 } else { 16 };
+    let (text, eof) = collect_int(env, regs, buffer, radix);
+    let value = parse_int(&text, radix);
+    if let Some(v) = value {
+        unsafe { guest_write_u64(dst, v) };
+    }
+    num_get_finish(regs, value.is_some(), eof, err_cell);
+}
+
+// --- numpunct<char> --------------------------------------------------------
+
+fn sret_string(regs: &mut Regs, text: &str) {
+    let sret = regs.x[8];
+    let dst = if sret >= 0x10000 { sret } else { guest_malloc(24).to_bits() };
+    unsafe {
+        // sret storage starts uninitialized; normalize before rewriting.
+        crate::guest_zero(dst, 24);
+        libcpp_string_write_bytes(dst, text.as_bytes(), 0);
+    }
+    regs.set_ret_int(dst);
+}
+
+fn s_numpunct_dot(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(u64::from(b'.'));
+}
+
+fn s_numpunct_comma(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(u64::from(b','));
+}
+
+fn s_numpunct_grouping(_env: &mut Environment, regs: &mut Regs) {
+    sret_string(regs, "");
+}
+
+fn s_numpunct_true(_env: &mut Environment, regs: &mut Regs) {
+    sret_string(regs, "true");
+}
+
+fn s_numpunct_false(_env: &mut Environment, regs: &mut Regs) {
+    sret_string(regs, "false");
+}
+
+/// Generic stub for unknown `locale::facet` virtuals: returns 0, marks a
+/// returned stream iterator as exhausted, and gives an `x8` sret slot an
+/// empty `std::string` instead of crashing.
+fn s_facet_default(_env: &mut Environment, regs: &mut Regs) {
+    if regs.x[8] >= 0x10000 {
+        unsafe { crate::guest_zero(regs.x[8], 24) };
+    }
+    regs.x[0] = 0;
+    regs.x[1] = 1;
 }
 
 // ARM64 libc++ ios_base and basic_streambuf<char> layout offsets.
@@ -2908,6 +3632,33 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("i2d64_codecvt_unshift", s_codecvt_unshift),
         ("i2d64_codecvt_one", |_, regs| regs.set_ret_i32(1)),
         ("i2d64_codecvt_length", s_codecvt_length),
+        ("i2d64_facet_default", s_facet_default),
+        ("i2d64_num_put_bool", s_num_put_bool),
+        ("i2d64_num_put_i64", s_num_put_i64),
+        ("i2d64_num_put_u64", s_num_put_u64),
+        ("i2d64_num_put_f64", s_num_put_f64),
+        ("i2d64_num_put_f128", s_num_put_f128),
+        ("i2d64_num_put_ptr", s_num_put_ptr),
+        ("i2d64_num_get_bool", s_num_get_bool),
+        ("i2d64_num_get_i64", s_num_get_i64),
+        ("i2d64_num_get_u16", s_num_get_u16),
+        ("i2d64_num_get_u32", s_num_get_u32),
+        ("i2d64_num_get_u64", s_num_get_u64),
+        ("i2d64_num_get_f32", s_num_get_f32),
+        ("i2d64_num_get_f64", s_num_get_f64),
+        ("i2d64_num_get_f128", s_num_get_f128),
+        ("i2d64_num_get_ptr", s_num_get_ptr),
+        ("i2d64_numpunct_dot", s_numpunct_dot),
+        ("i2d64_numpunct_comma", s_numpunct_comma),
+        ("i2d64_numpunct_grouping", s_numpunct_grouping),
+        ("i2d64_numpunct_true", s_numpunct_true),
+        ("i2d64_numpunct_false", s_numpunct_false),
+        // `numpunct<char>` non-virtual members (same ABI as the do_ virtuals).
+        ("_ZNKSt3__18numpunctIcE11decimal_pointEv", s_numpunct_dot),
+        ("_ZNKSt3__18numpunctIcE12thousands_sepEv", s_numpunct_comma),
+        ("_ZNKSt3__18numpunctIcE7groupingEv", s_numpunct_grouping),
+        ("_ZNKSt3__18numpunctIcE8truenameEv", s_numpunct_true),
+        ("_ZNKSt3__18numpunctIcE8falsenameEv", s_numpunct_false),
         (
             "_ZNKSt3__120__vector_base_commonILb1EE20__throw_length_errorEv",
             s_pthread_ok,
@@ -2982,6 +3733,18 @@ pub fn init(env: &mut Environment) {
     if cpp_globals != 0 {
         env.register_hle_variable(CODECVT_CHAR_ID, cpp_globals + 96);
         env.register_hle_variable(CTYPE_CHAR_ID, cpp_globals + 128);
+        // Facet `locale::id` objects need distinct addresses: use_facet
+        // dispatches on the id value, so aliased ids would return the
+        // wrong facet.
+        for sym in [NUMPUT_CHAR_ID, "__ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE"] {
+            env.register_hle_variable(sym, cpp_globals + 144);
+        }
+        for sym in [NUMGET_CHAR_ID, "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE"] {
+            env.register_hle_variable(sym, cpp_globals + 176);
+        }
+        for sym in [NUMPUNCT_CHAR_ID, "__ZNSt3__18numpunctIcE2idE"] {
+            env.register_hle_variable(sym, cpp_globals + 208);
+        }
         for sym in [
             "__ZNSt3__14coutE",
             "_ZNSt3__14coutE",
@@ -2991,10 +3754,6 @@ pub fn init(env: &mut Environment) {
             "_ZNSt3__14clogE",
             "__ZNSt3__13cinE",
             "_ZNSt3__13cinE",
-            "__ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
-            "_ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
-            "__ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
-            "_ZNSt3__17num_getIcNS_19istreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE",
             "__ZSt7nothrow",
             "_ZSt7nothrow",
             "__ZTVN10__cxxabiv117__class_type_infoE",
@@ -3102,5 +3861,193 @@ mod gcd_queue_tests {
         regs.x[1] = key;
         s_dispatch_queue_get_specific(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod facet_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    /// Environment with every HLE symbol registered, the libc++
+    /// globals (`locale::id` objects) allocated, and the host-stub
+    /// trampoline pool mapped (the loader normally does the latter).
+    fn facet_env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        env
+    }
+
+    fn fetch_facet(env: &mut Environment, id_name: &str) -> GuestUSize {
+        let id = *env.hle_variables.get(id_name).expect("id registered");
+        let mut regs = Regs::new();
+        regs.x[1] = id;
+        s_libcpp_use_facet(env, &mut regs);
+        regs.x[0]
+    }
+
+    #[test]
+    fn cxa_type_name_reads_name_pointer_at_offset_8() {
+        let env = Environment::new(Settings::default());
+        let name = guest_malloc(16).to_bits();
+        for (i, b) in b"St9exception\0".iter().enumerate() {
+            unsafe { *((name + i as u64) as *mut u8) = *b };
+        }
+        let typeinfo = guest_malloc(16).to_bits();
+        unsafe {
+            // vtable pointer at +0 must not be mistaken for the name.
+            guest_write_u64(typeinfo, 0xdead_beef);
+            guest_write_u64(typeinfo + 8, name);
+        }
+        let got = unsafe { cxa_type_name(&env, typeinfo) };
+        assert_eq!(got.as_deref(), Some("St9exception"));
+        assert_eq!(unsafe { cxa_type_name(&env, 0) }, None);
+    }
+
+    #[test]
+    fn use_facet_builds_numeric_facets_and_generic_fallback() {
+        let mut env = facet_env();
+        let num_put = fetch_facet(&mut env, NUMPUT_CHAR_ID);
+        let num_get = fetch_facet(&mut env, NUMGET_CHAR_ID);
+        let numpunct = fetch_facet(&mut env, NUMPUNCT_CHAR_ID);
+        let ctype = fetch_facet(&mut env, CTYPE_CHAR_ID);
+        assert!(num_put != 0 && num_get != 0 && numpunct != 0 && ctype != 0);
+        assert_ne!(num_put, num_get);
+        assert_ne!(num_put, numpunct);
+        assert_ne!(num_put, ctype);
+        // Cached: the second request returns the same facet object.
+        assert_eq!(fetch_facet(&mut env, NUMPUT_CHAR_ID), num_put);
+        assert_eq!(fetch_facet(&mut env, CTYPE_CHAR_ID), ctype);
+        // Unknown ids get a benign generic facet instead of a fatal stop.
+        let mut regs = Regs::new();
+        regs.x[1] = 0x1234;
+        s_libcpp_use_facet(&mut env, &mut regs);
+        let fallback = regs.x[0];
+        assert!(fallback != 0 && fallback != num_put && fallback != ctype);
+        s_libcpp_use_facet(&mut env, &mut regs);
+        assert_eq!(regs.x[0], fallback);
+    }
+
+    /// streambuf with a 64-byte put area; returns (sbuf address, output buffer).
+    fn put_streambuf(sbuf: &mut [u64; 8], out: &mut [u8; 64]) -> GuestUSize {
+        let addr = sbuf.as_mut_ptr() as u64;
+        unsafe {
+            guest_write_u64(addr + 48, out.as_mut_ptr() as u64); // pptr
+            guest_write_u64(addr + 56, out.as_mut_ptr() as u64 + 64); // epptr
+        }
+        addr
+    }
+
+    #[test]
+    fn num_put_writes_signed_decimal_with_width_padding() {
+        let mut env = facet_env();
+        let mut sbuf = [0u64; 8];
+        let mut out = [0u8; 64];
+        let sbuf_addr = put_streambuf(&mut sbuf, &mut out);
+        let mut ios = [0u64; 8];
+        let ios_addr = ios.as_mut_ptr() as u64;
+        unsafe {
+            guest_write_u32(ios_addr + IOS_FMTFLAGS, 2); // dec
+            guest_write_u64(ios_addr + IOS_WIDTH, 6);
+        }
+        let mut regs = Regs::new();
+        regs.x[1] = sbuf_addr;
+        regs.x[3] = ios_addr;
+        regs.x[4] = u64::from(b'*');
+        regs.x[5] = (-42i64) as u64;
+        s_num_put_i64(&mut env, &mut regs);
+        assert_eq!(&out[..6], b"***-42");
+        // Width resets to zero after the insertion.
+        assert_eq!(unsafe { guest_read_u64(ios_addr + IOS_WIDTH) }, 0);
+        // Returned iterator keeps the streambuf and reports no failure.
+        assert_eq!(regs.x[0], sbuf_addr);
+        assert_eq!(regs.x[1], 0);
+    }
+
+    #[test]
+    fn num_put_formats_hex_showbase_and_floats() {
+        let mut env = facet_env();
+        let mut sbuf = [0u64; 8];
+        let mut out = [0u8; 64];
+        let sbuf_addr = put_streambuf(&mut sbuf, &mut out);
+        let mut ios = [0u64; 8];
+        let ios_addr = ios.as_mut_ptr() as u64;
+        // hex | showbase | uppercase
+        unsafe { guest_write_u32(ios_addr + IOS_FMTFLAGS, FMT_HEX | FMT_SHOWBASE | FMT_UPPERCASE) };
+        let mut regs = Regs::new();
+        regs.x[1] = sbuf_addr;
+        regs.x[3] = ios_addr;
+        regs.x[4] = u64::from(b' ');
+        regs.x[5] = 255;
+        s_num_put_u64(&mut env, &mut regs);
+        assert_eq!(&out[..4], b"0XFF");
+
+        let mut out = [0u8; 64];
+        let sbuf_addr = put_streambuf(&mut sbuf, &mut out);
+        unsafe {
+            guest_write_u32(ios_addr + IOS_FMTFLAGS, 0); // default floatfield
+            guest_write_u64(ios_addr + IOS_PRECISION, 6);
+        }
+        let mut regs = Regs::new();
+        regs.x[1] = sbuf_addr;
+        regs.x[3] = ios_addr;
+        regs.x[4] = u64::from(b' ');
+        regs.v[0][0] = 3.14159f64.to_bits();
+        s_num_put_f64(&mut env, &mut regs);
+        assert_eq!(&out[..7], b"3.14159");
+    }
+
+    #[test]
+    fn num_get_parses_signed_decimal_and_leaves_terminator() {
+        let mut env = facet_env();
+        let mut sbuf = [0u64; 8];
+        let input = *b"  -1234x";
+        let sbuf_addr = sbuf.as_mut_ptr() as u64;
+        unsafe {
+            guest_write_u64(sbuf_addr + 24, input.as_ptr() as u64); // gptr
+            guest_write_u64(sbuf_addr + 32, input.as_ptr() as u64 + 8); // egptr
+        }
+        let mut ios = [0u64; 8];
+        let ios_addr = ios.as_mut_ptr() as u64;
+        unsafe { guest_write_u32(ios_addr + IOS_FMTFLAGS, 2) }; // dec
+        let mut dst = 0u64;
+        let mut err = 0xffff_ffffu32;
+        let mut regs = Regs::new();
+        regs.x[1] = sbuf_addr;
+        regs.x[5] = ios_addr;
+        regs.x[6] = &mut err as *mut u32 as u64;
+        regs.x[7] = &mut dst as *mut u64 as u64;
+        s_num_get_i64(&mut env, &mut regs);
+        assert_eq!(dst, (-1234i64) as u64);
+        assert_eq!(err, 0); // goodbit
+        // The 'x' terminator stays in the get area for the next extraction.
+        assert_eq!(unsafe { guest_read_u64(sbuf_addr + 24) }, input.as_ptr() as u64 + 7);
+        // Returned iterator keeps the streambuf and is not exhausted.
+        assert_eq!(regs.x[0], sbuf_addr);
+        assert_eq!(regs.x[1], 0);
+    }
+
+    #[test]
+    fn num_get_reports_failbit_on_garbage() {
+        let mut env = facet_env();
+        let mut sbuf = [0u64; 8];
+        let input = *b"xyz\0\0\0\0\0";
+        let sbuf_addr = sbuf.as_mut_ptr() as u64;
+        unsafe {
+            guest_write_u64(sbuf_addr + 24, input.as_ptr() as u64);
+            guest_write_u64(sbuf_addr + 32, input.as_ptr() as u64 + 8);
+        }
+        let mut ios = [0u64; 8];
+        let mut dst = 0x55u64;
+        let mut err = 0u32;
+        let mut regs = Regs::new();
+        regs.x[1] = sbuf_addr;
+        regs.x[5] = ios.as_mut_ptr() as u64;
+        regs.x[6] = &mut err as *mut u32 as u64;
+        regs.x[7] = &mut dst as *mut u64 as u64;
+        s_num_get_i64(&mut env, &mut regs);
+        assert_eq!(err, IOS_FAIL);
+        assert_eq!(dst, 0x55); // value untouched on failure
     }
 }

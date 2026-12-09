@@ -66,9 +66,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `__strncpy_chk`), which Geometry Dash World reaches through `__strcat_chk`.
   Each one compares the finished length against the caller's `destlen` and stops
   with a capacity report instead of scribbling past the buffer.
+- libc++ numeric facets for the classic locale: `num_put<char,
+  ostreambuf_iterator<char>>` formats integers, bools, pointers, `double` and
+  `long double` honouring the `ios_base` fmtflags (dec/hex/oct, showbase/showpos,
+  width with fill and adjust field, fixed/scientific/default float format),
+  `num_get<char, istreambuf_iterator<char>>` parses them back (terminator
+  characters stay in the stream), and `numpunct<char>` supplies the classic
+  `.`/`,`/`""`/`"true"`/`"false"` answers. `locale::use_facet` builds these on
+  first use — reported with Minecraft 1.17, which stopped on
+  `use_facet requested an unsupported facet` during startup.
+- `ftime(3)` fills `struct timeb` (`time`, `millitm`, minutes-west `timezone`,
+  zero `dstflag`), reported with Geometry Jump stopping on the missing `_ftime`
+  symbol.
 
 ### Fixed
 
+- `__cxa_throw` reports the real thrown type again: the Itanium `type_info`
+  layout is `{vptr @ +0, name pointer @ +8}`, but the name was read from
+  offset 0, so C++ exceptions were announced as garbage such as
+  `guest threw a C++ exception: øô`.
+- `locale::use_facet` for an unknown `locale::facet` subclass (collate,
+  time_get, wide-character facets, ...) returns an empty facet and logs which
+  `id` symbol was requested instead of stopping the run, and the `num_put` /
+  `num_get` / `numpunct<char>` ids are registered at distinct addresses —
+  they shared one dummy object with `cout`/`cin`/`nothrow`, which made
+  `use_facet` unable to tell them apart.
 - System counter reads (`mrs xN, cntpct_el0` / `cntvct_el0` / `cntfrq_el0`) are
   now patched at load time like the TLS reads, and the SIGILL recovery emulates
   them as a backstop: many devices trap EL0 counter access, so guest code

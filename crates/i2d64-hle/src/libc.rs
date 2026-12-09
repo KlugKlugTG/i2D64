@@ -2096,6 +2096,29 @@ fn s_time(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_i64(secs);
 }
 
+/// `int ftime(struct timeb *tp)` (legacy BSD `sys/timeb.h`). The 16-byte
+/// `struct timeb` is `{time_t time @0; unsigned short millitm @8;
+/// short timezone @10; short dstflag @12}`. `timezone` follows the same
+/// minutes-west convention as `gettimeofday`; `dstflag` is always 0
+/// (modern systems no longer track DST rules).
+fn s_ftime(env: &mut Environment, regs: &mut Regs) {
+    let out = regs.arg_int(0);
+    let (secs, nsec) = now_unix();
+    if out != 0 {
+        let minutes_west = -(state(env).libc.tz_offset_secs / 60) as i32;
+        // SAFETY: struct timeb cells per contract.
+        unsafe {
+            crate::guest_write_u64(out, secs as u64);
+            crate::guest_write_u32(
+                out + 8,
+                ((nsec / 1_000_000) as u32 & 0xffff) | ((minutes_west as u32 & 0xffff) << 16),
+            );
+            crate::guest_write_u32(out + 12, 0); // dstflag + padding
+        }
+    }
+    regs.set_ret_i64(0);
+}
+
 fn s_clock(_env: &mut Environment, regs: &mut Regs) {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     let elapsed_us = START
@@ -11043,6 +11066,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("sysctlnametomib", s_sysctlnametomib));
     table.push(("system", s_system));
     table.push(("telldir", s_telldir));
+    table.push(("ftime", s_ftime));
     table.push(("time", s_time));
     table.push(("timegm", s_timegm));
     table.push(("times", s_times));
@@ -11733,5 +11757,24 @@ mod fortified_string_tests {
         regs.x[3] = 5;
         s_strncat_chk(&mut env, &mut regs);
         assert_eq!(read(&env, dst, 5), b"abcd\0".to_vec());
+    }
+}
+
+#[cfg(test)]
+mod timeb_tests {
+    use super::*;
+
+    #[test]
+    fn ftime_fills_timeb_fields() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        let mut buf = [0u8; 16];
+        let mut regs = Regs::new();
+        regs.x[0] = buf.as_mut_ptr() as u64;
+        s_ftime(&mut env, &mut regs);
+        let time = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        assert!(time > 1_600_000_000); // plausible wall-clock seconds
+        let millitm = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+        assert!(millitm < 1000);
+        assert_eq!(regs.x[0], 0); // ftime returns 0
     }
 }
