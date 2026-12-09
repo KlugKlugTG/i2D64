@@ -1030,6 +1030,7 @@ fn patch_image(
 
     let mut high_pool: Option<(GuestUSize, TrampolinePool)> = None;
     let mut tls_count = 0usize;
+    let mut counter_count = 0usize;
     let mut syscall_count = 0usize;
 
     for (addr, kind) in all_sites {
@@ -1088,12 +1089,13 @@ fn patch_image(
         }
         match kind {
             PatchKind::TlsRead { .. } => tls_count += 1,
+            PatchKind::CounterRead { .. } => counter_count += 1,
             PatchKind::Syscall => syscall_count += 1,
         }
     }
     log_info!(
-        "patched {} sites ({tls_count} TLS, {syscall_count} syscall) in {}",
-        tls_count + syscall_count,
+        "patched {} sites ({tls_count} TLS, {counter_count} counter, {syscall_count} syscall) in {}",
+        tls_count + counter_count + syscall_count,
         env.images[image_index].name
     );
     pool.flush();

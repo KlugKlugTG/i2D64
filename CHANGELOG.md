@@ -69,6 +69,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- System counter reads (`mrs xN, cntpct_el0` / `cntvct_el0` / `cntfrq_el0`) are
+  now patched at load time like the TLS reads, and the SIGILL recovery emulates
+  them as a backstop: many devices trap EL0 counter access, so guest code
+  reading the ARM64 timers died with `SIGILL (Illegal Instruction)` — reported
+  with Minecraft 1.17 (crash in `HttpClient` at `_HCHttpCallGetRequestUrl`,
+  opcode `0xd53be020` = `mrs x0, cntpct_el0`). The counters report
+  `CLOCK_MONOTONIC` nanoseconds at a 1 GHz emulated frequency, consistent with
+  the `mach_absolute_time` HLE and with code that pairs the counter with
+  `cntfrq_el0`.
 - `abort()` now explains itself: the guest's last stderr lines are folded into
   the crash report, and `__cxa_throw` stops the run with the thrown
   `typeinfo`/object addresses instead of returning as if the throw had
