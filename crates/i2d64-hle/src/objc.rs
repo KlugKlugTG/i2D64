@@ -22,7 +22,7 @@ use crate::{guest_read_u32, guest_read_u64, guest_strdup, guest_string, guest_wr
 use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
-use i2d64_core::memory::guest_malloc;
+use i2d64_core::memory::{guest_malloc, PROT_READ, PROT_WRITE};
 use i2d64_log::{log_dbg, log_info, log_warn};
 use std::collections::HashMap;
 
@@ -2840,22 +2840,32 @@ mod protocol_tests {
     use super::*;
     use crate::state;
 
-    /// Map a scratch guest region and plant a `protocol_t` whose
-    /// `mangledName` (offset 8) is `name`. Real protocol objects live
-    /// in the image's `__objc_protolist`, so the strings they point at
-    /// are in mapped guest memory — the test mirrors that.
-    fn fake_protocol(env: &mut Environment, slot: GuestUSize, name: &str) -> GuestUSize {
-        const BASE: GuestUSize = 0x2000_0000;
-        if env.memory.region_containing(BASE).is_none() {
-            env.memory
-                .map_fixed(BASE, 0x1000, 3, "protocol-test")
-                .expect("map scratch region");
-        }
-        let name_ptr = BASE + slot;
+    /// Reserve a fresh two-page guest region and make it writable. The
+    /// reservation never clobbers an existing host mapping (it is placed
+    /// with MAP_FIXED_NOREPLACE and walks to a free stride if the hint is
+    /// taken), which keeps the test safe on busy runners.
+    fn scratch_region(env: &mut Environment) -> GuestUSize {
+        let base = env
+            .memory
+            .reserve(0x2000, 0x1000, 0x2000_0000, "protocol-test")
+            .expect("reserve scratch region");
+        env.memory
+            .protect(base, 0x2000, PROT_READ | PROT_WRITE)
+            .expect("make scratch region writable");
+        base
+    }
+
+    /// Plant a `protocol_t` whose `mangledName` (offset 8) is `name` in a
+    /// freshly reserved region. Real protocol objects live in the image's
+    /// `__objc_protolist`, so the strings they point at are in mapped guest
+    /// memory — the test mirrors that.
+    fn fake_protocol(env: &mut Environment, name: &str) -> GuestUSize {
+        let base = scratch_region(env);
+        let name_ptr = base;
         let mut text = name.as_bytes().to_vec();
         text.push(0);
         unsafe { crate::guest_write(name_ptr, &text) };
-        let protocol = BASE + 0x800 + slot * 2;
+        let protocol = base + 0x1000;
         unsafe { guest_write_u64(protocol + 8, name_ptr) };
         protocol
     }
@@ -2863,7 +2873,7 @@ mod protocol_tests {
     #[test]
     fn protocol_name_reads_the_mangled_name_field() {
         let mut env = Environment::new(Default::default());
-        let protocol = fake_protocol(&mut env, 0x100, "FIRLibrary");
+        let protocol = fake_protocol(&mut env, "FIRLibrary");
         assert_eq!(
             guest_protocol_name(&env, protocol).as_deref(),
             Some("FIRLibrary")
@@ -2874,8 +2884,8 @@ mod protocol_tests {
     #[test]
     fn conforms_to_protocol_follows_the_class_metadata() {
         let mut env = Environment::new(Default::default());
-        let protocol = fake_protocol(&mut env, 0x100, "FIRLibrary");
-        let other = fake_protocol(&mut env, 0x180, "NSCopying");
+        let protocol = fake_protocol(&mut env, "FIRLibrary");
+        let other = fake_protocol(&mut env, "NSCopying");
 
         // A guest class that lists FIRLibrary in its `class_ro_t` protocols.
         let instance = state(&mut env).objc.alloc_object("FIRExperimentController");
@@ -2909,7 +2919,7 @@ mod protocol_tests {
     #[test]
     fn class_conforms_to_protocol_reports_for_class_objects() {
         let mut env = Environment::new(Default::default());
-        let protocol = fake_protocol(&mut env, 0x100, "FIRLibrary");
+        let protocol = fake_protocol(&mut env, "FIRLibrary");
         let cls_ptr = state(&mut env)
             .objc
             .ensure_class("FIRExperimentController2", Some("NSObject"));
