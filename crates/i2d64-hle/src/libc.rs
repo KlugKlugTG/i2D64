@@ -160,6 +160,13 @@ pub struct LibcState {
     pub umask: u32,
     pub started_at: SystemTime,
     pub stdin_eof_pipe: bool,
+    /// Open ASL (`asl.h`) client handles and their current filter
+    /// mask; `asl_open` hands out the keys, `asl_set_filter` updates
+    /// them, and `asl_log` drops messages the mask filters out.
+    pub asl_clients: HashMap<GuestUSize, i32>,
+    pub next_asl_client: GuestUSize,
+    /// Message handles handed out by `asl_new`.
+    pub next_asl_message: GuestUSize,
     passwd: Option<(Box<DarwinPasswd>, CString)>,
     locales: HashMap<GuestUSize, usize>,
 }
@@ -200,6 +207,9 @@ impl LibcState {
             umask: 0o022,
             started_at: SystemTime::now(),
             stdin_eof_pipe: false,
+            asl_clients: HashMap::new(),
+            next_asl_client: ASL_HANDLE_BASE,
+            next_asl_message: ASL_MESSAGE_BASE,
             passwd: None,
             locales: HashMap::new(),
         }
@@ -3599,7 +3609,7 @@ fn write_count(ptr: GuestUSize, count: i64, len: u8) {
 
 /// Format a printf-style format string with Darwin variadic args.
 /// Returns the produced bytes (may contain NULs from %c).
-fn format_bytes(fmt: &[u8], args: &mut VariadicArgs) -> Vec<u8> {
+pub(crate) fn format_bytes(fmt: &[u8], args: &mut VariadicArgs) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
     while i < fmt.len() {
@@ -8744,14 +8754,194 @@ pub fn translate_guest_path(env: &mut Environment, path: &str) -> PathBuf {
     resolve_guest(env, path)
 }
 
-fn s_asl_log(_env: &mut Environment, regs: &mut Regs) {
+// Darwin <asl.h>: levels 0 (emergency) .. 7 (debug). A client's filter
+// mask carries one bit per level, and `asl_log` drops a message whose
+// level bit is clear — the same rule asl(3) applies.
+const ASL_LEVEL_EMERG: i32 = 0;
+const ASL_LEVEL_ALERT: i32 = 1;
+const ASL_LEVEL_CRIT: i32 = 2;
+const ASL_LEVEL_ERR: i32 = 3;
+const ASL_LEVEL_WARNING: i32 = 4;
+const ASL_LEVEL_NOTICE: i32 = 5;
+const ASL_LEVEL_INFO: i32 = 6;
+const ASL_LEVEL_DEBUG: i32 = 7;
+/// `ASL_FILTER_MASK_UPTO(ASL_LEVEL_DEBUG)`: all eight levels fit in
+/// one byte of mask.
+const ASL_FILTER_ALL: i32 = (1 << (ASL_LEVEL_DEBUG + 1)) - 1;
+/// The filter a fresh `asl_open` client starts with, per asl(3):
+/// `ASL_FILTER_MASK_UPTO(ASL_LEVEL_NOTICE)`.
+const ASL_DEFAULT_FILTER: i32 = (1 << (ASL_LEVEL_NOTICE + 1)) - 1;
+/// Guest handles are opaque: they are never dereferenced, they only
+/// key the client/message tables. The two ranges are kept apart so a
+/// trace can tell a client from a message.
+const ASL_HANDLE_BASE: GuestUSize = 0x6000_9000;
+const ASL_MESSAGE_BASE: GuestUSize = 0x6000_5000;
+
+fn asl_level_name(level: i32) -> &'static str {
+    match level {
+        ASL_LEVEL_EMERG => "emerg",
+        ASL_LEVEL_ALERT => "alert",
+        ASL_LEVEL_CRIT => "crit",
+        ASL_LEVEL_ERR => "err",
+        ASL_LEVEL_WARNING => "warning",
+        ASL_LEVEL_NOTICE => "notice",
+        ASL_LEVEL_INFO => "info",
+        ASL_LEVEL_DEBUG => "debug",
+        _ => "unknown",
+    }
+}
+
+/// asl(3) filtering: a message is emitted when the bit for its level
+/// is set in the client's filter mask.
+fn asl_filter_allows(mask: i32, level: i32) -> bool {
+    (0..=ASL_LEVEL_DEBUG).contains(&level) && (mask & (1 << level)) != 0
+}
+
+/// Masks with bits above ASL_LEVEL_DEBUG are invalid for asl(3); keep
+/// the defined bits so a stray value cannot poison filtering.
+fn asl_normalize_filter(mask: i32) -> i32 {
+    mask & ASL_FILTER_ALL
+}
+
+fn s_asl_open(env: &mut Environment, regs: &mut Regs) {
+    // aslclient asl_open(const char *ident, const char *facility, uint32_t opts)
+    let handle = {
+        let libc = &mut state(env).libc;
+        let handle = libc.next_asl_client;
+        libc.next_asl_client = handle.wrapping_add(0x40);
+        libc.asl_clients.insert(handle, ASL_DEFAULT_FILTER);
+        handle
+    };
+    i2d64_log::log_dbg!("[asl] asl_open -> client {handle:#x}");
+    regs.set_ret_int(handle);
+}
+
+fn s_asl_new(env: &mut Environment, regs: &mut Regs) {
+    // aslmsg asl_new(uint32_t type)
+    let handle = {
+        let libc = &mut state(env).libc;
+        let handle = libc.next_asl_message;
+        libc.next_asl_message = handle.wrapping_add(0x40);
+        handle
+    };
+    regs.set_ret_int(handle);
+}
+
+fn s_asl_close(env: &mut Environment, regs: &mut Regs) {
+    // void asl_close(aslclient asl)
+    let client = regs.arg_int(0);
+    state(env).libc.asl_clients.remove(&client);
+    regs.set_ret_int(0);
+}
+
+fn s_asl_set_filter(env: &mut Environment, regs: &mut Regs) {
+    // int asl_set_filter(aslclient asl, int f)
+    let client = regs.arg_int(0);
+    let raw = regs.arg_int(1) as u32 as i32;
+    let mask = asl_normalize_filter(raw);
+    if raw != mask {
+        log_warn!(
+            "[asl] asl_set_filter({client:#x}, {raw:#x}): bits above ASL_LEVEL_DEBUG ignored"
+        );
+    }
+    let previous = state(env).libc.asl_clients.insert(client, mask);
+    if previous.is_none() {
+        log_once!(
+            "[asl] asl_set_filter on client {client:#x} that asl_open did not hand out; recording it anyway"
+        );
+    }
+    i2d64_log::log_dbg!(
+        "[asl] asl_set_filter({client:#x}, {mask:#x}) previous {:#x}",
+        previous.unwrap_or(ASL_DEFAULT_FILTER)
+    );
+    regs.set_ret_int(0);
+}
+
+fn s_asl_get_filter(env: &mut Environment, regs: &mut Regs) {
+    // int asl_get_filter(aslclient asl)
+    let client = regs.arg_int(0);
+    let mask = state(env)
+        .libc
+        .asl_clients
+        .get(&client)
+        .copied()
+        .unwrap_or_else(|| {
+            log_once!(
+                "[asl] asl_get_filter on client {client:#x} that asl_open did not hand out; reporting the default filter"
+            );
+            ASL_DEFAULT_FILTER
+        });
+    regs.set_ret_int(mask as u32 as u64);
+}
+
+fn s_asl_set_output_file_filter(env: &mut Environment, regs: &mut Regs) {
+    // int asl_set_output_file_filter(aslclient asl, int fd, int f)
+    let client = regs.arg_int(0);
+    let fd = regs.arg_int(1) as u32 as i32;
+    let raw = regs.arg_int(2) as u32 as i32;
+    let valid = {
+        let libc = &state(env).libc;
+        libc.asl_clients.contains_key(&client) && libc.host_fd(fd).is_some()
+    };
+    if !valid {
+        log_once!(
+            "[asl] asl_set_output_file_filter({client:#x}, fd {fd}) rejected: unknown client or fd"
+        );
+        return fail(env, regs, DARWIN_EINVAL);
+    }
+    if raw != asl_normalize_filter(raw) {
+        log_warn!(
+            "[asl] asl_set_output_file_filter({client:#x}, fd {fd}, {raw:#x}): bits above ASL_LEVEL_DEBUG ignored"
+        );
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_asl_log(env: &mut Environment, regs: &mut Regs) {
     // int asl_log(aslclient asl, aslmsg msg, int level, const char *format, ...)
+    let client = regs.arg_int(0);
+    let level = regs.arg_int(2) as u32 as i32;
+    let mask = state(env)
+        .libc
+        .asl_clients
+        .get(&client)
+        .copied()
+        .unwrap_or(ASL_DEFAULT_FILTER);
     if let Some(fmt) = read_cstr_arg(regs, 3) {
         let mut va = i2d64_core::abi::VariadicArgs::after_named(regs, 0);
         let bytes = format_bytes(fmt.as_bytes(), &mut va);
         let text = String::from_utf8_lossy(&bytes);
-        if !text.trim().is_empty() {
-            i2d64_log::log_info!("[guest asl_log] {}", text.trim_end());
+        if !text.trim().is_empty() && asl_filter_allows(mask, level) {
+            i2d64_log::log_info!(
+                "[guest asl_log] {}: {}",
+                asl_level_name(level),
+                text.trim_end()
+            );
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+fn s_asl_vlog(env: &mut Environment, regs: &mut Regs) {
+    // int asl_vlog(aslclient asl, aslmsg msg, int level, const char *format, va_list ap)
+    let client = regs.arg_int(0);
+    let level = regs.arg_int(2) as u32 as i32;
+    let mask = state(env)
+        .libc
+        .asl_clients
+        .get(&client)
+        .copied()
+        .unwrap_or(ASL_DEFAULT_FILTER);
+    if let Some(fmt) = read_cstr_arg(regs, 3) {
+        let mut va = i2d64_core::abi::VariadicArgs::from_pointer(regs.arg_int(4));
+        let bytes = format_bytes(fmt.as_bytes(), &mut va);
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.trim().is_empty() && asl_filter_allows(mask, level) {
+            i2d64_log::log_info!(
+                "[guest asl_log] {}: {}",
+                asl_level_name(level),
+                text.trim_end()
+            );
         }
     }
     regs.set_ret_int(0);
@@ -10436,15 +10626,20 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("__assert_rtn", s___assert_rtn));
     table.push(("___assert_rtn", s___assert_rtn));
     table.push(("asl_log", s_asl_log));
-    table.push(("asl_vlog", s_asl_noop));
-    table.push(("asl_open", s_os_log_create));
-    table.push(("asl_close", s_asl_noop));
-    table.push(("asl_new", s_os_log_create));
+    table.push(("asl_vlog", s_asl_vlog));
+    table.push(("asl_open", s_asl_open));
+    table.push(("asl_close", s_asl_close));
+    table.push(("asl_new", s_asl_new));
     table.push(("asl_free", s_asl_noop));
     table.push(("asl_send", s_asl_noop));
     table.push(("asl_set", s_asl_noop));
+    table.push(("asl_unset", s_asl_noop));
+    table.push(("asl_set_query", s_asl_noop));
     table.push(("asl_add_log_file", s_asl_noop));
     table.push(("asl_remove_log_file", s_asl_noop));
+    table.push(("asl_set_filter", s_asl_set_filter));
+    table.push(("asl_get_filter", s_asl_get_filter));
+    table.push(("asl_set_output_file_filter", s_asl_set_output_file_filter));
     table.push(("os_log_create", s_os_log_create));
     table.push(("os_log_type_enabled", s_asl_noop));
     table.push(("_os_log_impl", s_asl_noop));
@@ -10692,4 +10887,78 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("sqlite3_initialize", s_asl_noop));
     table.push(("sqlite3_shutdown", s_asl_noop));
     table.push(("sqlite3_threadsafe", s_CC_MD5_Init));
+}
+
+#[cfg(test)]
+mod asl_tests {
+    use super::*;
+
+    #[test]
+    fn filter_mask_follows_asl_level_bits() {
+        // A fresh client logs emergency..notice and drops info/debug.
+        assert!(asl_filter_allows(ASL_DEFAULT_FILTER, ASL_LEVEL_EMERG));
+        assert!(asl_filter_allows(ASL_DEFAULT_FILTER, ASL_LEVEL_ERR));
+        assert!(asl_filter_allows(ASL_DEFAULT_FILTER, ASL_LEVEL_NOTICE));
+        assert!(!asl_filter_allows(ASL_DEFAULT_FILTER, ASL_LEVEL_INFO));
+        assert!(!asl_filter_allows(ASL_DEFAULT_FILTER, ASL_LEVEL_DEBUG));
+        // ASL_FILTER_MASK_UPTO(ASL_LEVEL_DEBUG) keeps everything.
+        assert!(asl_filter_allows(ASL_FILTER_ALL, ASL_LEVEL_DEBUG));
+        // Out-of-range levels never match, and an empty mask drops all.
+        assert!(!asl_filter_allows(ASL_FILTER_ALL, -1));
+        assert!(!asl_filter_allows(ASL_FILTER_ALL, ASL_LEVEL_DEBUG + 1));
+        assert!(!asl_filter_allows(0, ASL_LEVEL_EMERG));
+    }
+
+    #[test]
+    fn set_filter_updates_the_client_table() {
+        let mut env = Environment::new(Default::default());
+        let mut regs = Regs::new();
+
+        s_asl_open(&mut env, &mut regs);
+        let client = regs.x[0];
+        assert_ne!(client, 0, "asl_open must hand out a non-null client");
+        assert_eq!(
+            state(&mut env).libc.asl_clients.get(&client),
+            Some(&ASL_DEFAULT_FILTER)
+        );
+
+        regs.x[0] = client;
+        regs.x[1] = ASL_FILTER_ALL as u64;
+        s_asl_set_filter(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0, "asl_set_filter reports success");
+        assert_eq!(
+            state(&mut env).libc.asl_clients.get(&client),
+            Some(&ASL_FILTER_ALL)
+        );
+
+        regs.x[0] = client;
+        s_asl_get_filter(&mut env, &mut regs);
+        assert_eq!(regs.x[0], ASL_FILTER_ALL as u64);
+
+        // Bits above ASL_LEVEL_DEBUG are not part of a valid mask.
+        regs.x[0] = client;
+        regs.x[1] = 0x1_0000 | ASL_DEFAULT_FILTER as u64;
+        s_asl_set_filter(&mut env, &mut regs);
+        assert_eq!(
+            state(&mut env).libc.asl_clients.get(&client),
+            Some(&ASL_DEFAULT_FILTER)
+        );
+    }
+
+    #[test]
+    fn open_clients_get_distinct_handles() {
+        let mut env = Environment::new(Default::default());
+        let mut regs = Regs::new();
+        s_asl_open(&mut env, &mut regs);
+        let first = regs.x[0];
+        s_asl_open(&mut env, &mut regs);
+        let second = regs.x[0];
+        assert_ne!(first, second);
+        assert_eq!(state(&mut env).libc.asl_clients.len(), 2);
+
+        regs.x[0] = first;
+        s_asl_close(&mut env, &mut regs);
+        assert!(!state(&mut env).libc.asl_clients.contains_key(&first));
+        assert!(state(&mut env).libc.asl_clients.contains_key(&second));
+    }
 }
