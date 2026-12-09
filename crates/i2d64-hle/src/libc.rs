@@ -765,6 +765,80 @@ fn s_memset_chk(env: &mut Environment, regs: &mut Regs) {
     checked_memory_op(env, regs, "__memset_chk", s_memset);
 }
 
+/// Shared body of the fortified string builders (`*_chk`).
+///
+/// `copy` holds `strcpy`-like semantics (the existing destination text is
+/// replaced), `join` holds `strcat`-like semantics. `count_slot` carries the
+/// explicit length for the `n` variants; without it the whole source string is
+/// used. The destination capacity lives in `capacity_slot` — Darwin puts it
+/// last, so it is `3` for the bounded forms and `2` otherwise.
+fn checked_string_build(
+    env: &mut Environment,
+    regs: &mut Regs,
+    operation: &str,
+    join: bool,
+    count_slot: Option<usize>,
+    capacity_slot: usize,
+) {
+    let dst = regs.arg_int(0);
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let capacity = regs.arg_int(capacity_slot);
+    let count = count_slot.map(|slot| regs.arg_int(slot) as usize);
+    let existing = if join {
+        // SAFETY: strcat contract — dst is a NUL-terminated string.
+        unsafe { guest_string(dst) }.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let take = count.map_or(src.len(), |n| src.len().min(n));
+    let needed = existing.len() as u64 + take as u64 + 1;
+    if needed > capacity {
+        env.stop_with_report(
+            &format!("{operation}: {needed} bytes exceed destination capacity {capacity}"),
+            regs,
+        );
+    }
+    let mut merged = String::with_capacity(needed as usize);
+    merged.push_str(&existing);
+    merged.push_str(&src[..take]);
+    // SAFETY: the complete write fits the destination capacity we just checked.
+    unsafe { guest_write_string(dst, &merged) };
+    regs.set_ret_int(dst);
+}
+
+fn s_strcat_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_string_build(env, regs, "__strcat_chk", true, None, 2);
+}
+
+fn s_strncat_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_string_build(env, regs, "__strncat_chk", true, Some(2), 3);
+}
+
+fn s_strcpy_chk(env: &mut Environment, regs: &mut Regs) {
+    checked_string_build(env, regs, "__strcpy_chk", false, None, 2);
+}
+
+/// `__strncpy_chk(dest, src, n, destlen)` — `strncpy` keeps its zero padding,
+/// so the write is always exactly `n` bytes and that is the length to check.
+fn s_strncpy_chk(env: &mut Environment, regs: &mut Regs) {
+    let dst = regs.arg_int(0);
+    let n = regs.arg_int(2) as usize;
+    let capacity = regs.arg_int(3);
+    if n as u64 > capacity {
+        env.stop_with_report(
+            &format!("__strncpy_chk: {n} bytes exceed destination capacity {capacity}"),
+            regs,
+        );
+    }
+    let src = read_cstr_arg(regs, 1).unwrap_or_default();
+    let take = src.len().min(n);
+    let mut buf = vec![0u8; n];
+    buf[..take].copy_from_slice(&src.as_bytes()[..take]);
+    // SAFETY: the write is exactly `n` bytes and `n` was checked above.
+    unsafe { crate::guest_write(dst, &buf) };
+    regs.set_ret_int(dst);
+}
+
 fn s_memset(_env: &mut Environment, regs: &mut Regs) {
     let (dst, val, n) = (regs.arg_int(0), regs.arg_int(1) as u8, regs.arg_int(2) as usize);
     if dst != 0 && n > 0 {
@@ -10651,6 +10725,10 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("__memcpy_chk", s_memcpy_chk));
     table.push(("__memmove_chk", s_memmove_chk));
     table.push(("__memset_chk", s_memset_chk));
+    table.push(("__strcat_chk", s_strcat_chk));
+    table.push(("__strncat_chk", s_strncat_chk));
+    table.push(("__strcpy_chk", s_strcpy_chk));
+    table.push(("__strncpy_chk", s_strncpy_chk));
     table.push(("__error", s___error));
     table.push(("_exit", s__exit));
     table.push(("abort", s_abort));
@@ -11526,5 +11604,90 @@ mod multibyte_tests {
         s_mbrlen(&mut env, &mut regs);
         assert_eq!(regs.x[0], 4);
         assert_eq!(unsafe { crate::guest_read_u32(untouched) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod fortified_string_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    fn put(env: &Environment, ptr: GuestUSize, text: &[u8]) {
+        // SAFETY: the caller sizes the guest buffer.
+        unsafe { crate::guest_write(ptr, text) };
+    }
+
+    fn read(env: &Environment, ptr: GuestUSize, len: usize) -> Vec<u8> {
+        let _ = env;
+        // SAFETY: the caller sizes the guest buffer.
+        unsafe { crate::guest_read(ptr, len) }
+    }
+
+    #[test]
+    fn strcat_chk_appends_inside_the_capacity() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, dst, b"abc\0");
+        put(&env, src, b"de\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 6; // exactly strlen("abc") + strlen("de") + 1
+        s_strcat_chk(&mut env, &mut regs);
+        assert_eq!(regs.x[0], dst);
+        assert_eq!(read(&env, dst, 6), b"abcde\0".to_vec());
+    }
+
+    #[test]
+    fn strcpy_chk_copies_the_whole_string() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, dst, b"zzzzzz\0");
+        put(&env, src, b"hello\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 6;
+        s_strcpy_chk(&mut env, &mut regs);
+        assert_eq!(read(&env, dst, 6), b"hello\0".to_vec());
+    }
+
+    #[test]
+    fn strncpy_chk_stops_at_the_requested_count() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, src, b"abcdef\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 3;
+        regs.x[3] = 4;
+        s_strncpy_chk(&mut env, &mut regs);
+        assert_eq!(read(&env, dst, 4), b"abc\0".to_vec());
+    }
+
+    #[test]
+    fn strncat_chk_joins_a_prefix() {
+        let mut env = env();
+        let dst = i2d64_core::memory::guest_malloc(16).to_bits();
+        let src = i2d64_core::memory::guest_malloc(16).to_bits();
+        put(&env, dst, b"ab\0");
+        put(&env, src, b"cdef\0");
+        let mut regs = Regs::new();
+        regs.x[0] = dst;
+        regs.x[1] = src;
+        regs.x[2] = 2;
+        regs.x[3] = 5;
+        s_strncat_chk(&mut env, &mut regs);
+        assert_eq!(read(&env, dst, 5), b"abcd\0".to_vec());
     }
 }

@@ -52,6 +52,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Guest `stderr` is mirrored into the i2D64 log as `[guest stderr] …`, so the
   assertion or allocator message printed just before `abort()` survives in the
   crash report instead of vanishing with Android's own stderr.
+- The fortified string family (`__strcat_chk`, `__strncat_chk`, `__strcpy_chk`,
+  `__strncpy_chk`), which Geometry Dash World reaches through `__strcat_chk`.
+  Each one compares the finished length against the caller's `destlen` and stops
+  with a capacity report instead of scribbling past the buffer.
 
 ### Fixed
 
