@@ -19,8 +19,12 @@ clearly — nothing silently fakes success (unless the opt-in
   syslog, and `asl_send`/`asl_set_query` still return success without
   storing message dictionaries.
 - Objective-C protocol conformance is read from guest class metadata
-  (`class_ro_t.baseProtocols`). Classes created by the HLE layer have no
+  (`class_ro_t.baseProtocols`, plus inherited protocols from
+  `protocol_t.protocols`). Classes created by the HLE layer have no
   metadata to inspect and answer `YES` to `conformsToProtocol:`.
+- Availability checks (`_availability_version_check` and the compiler-rt
+  builtins around it) answer from the emulated version in
+  `Settings::ios_version`; the OS build string stays a fixed placeholder.
 - `NSException` cannot unwind: `raise` logs the exception name and
   formatted reason and returns to the caller.
 - `pthread` functions are not yet registered (the pthread module

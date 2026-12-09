@@ -22,7 +22,7 @@ use crate::{guest_read_u32, guest_read_u64, guest_strdup, guest_string, guest_wr
 use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
-use i2d64_core::memory::{guest_malloc, PROT_READ, PROT_WRITE};
+use i2d64_core::memory::guest_malloc;
 use i2d64_log::{log_dbg, log_info, log_warn};
 use std::collections::HashMap;
 
@@ -48,6 +48,11 @@ pub struct ClassInfo {
     /// Empty for HLE-synthesised classes and for guest classes whose
     /// metadata could not be read.
     pub protocols: Vec<String>,
+    /// The same list as [`Self::protocols`] as guest pointers, so a
+    /// `conformsToProtocol:` check can follow protocol inheritance
+    /// (`protocol_t.protocols`, offset 16) without re-reading the class
+    /// metadata.
+    pub protocol_addrs: Vec<GuestUSize>,
     /// True when the class came from a guest image, so `protocols`
     /// reflects real metadata rather than an empty HLE class.
     pub from_guest_image: bool,
@@ -216,6 +221,7 @@ impl ObjCState {
             instance_methods: HashMap::new(),
             class_methods: HashMap::new(),
             protocols: Vec::new(),
+            protocol_addrs: Vec::new(),
             from_guest_image: false,
         };
         self.ptr_to_class
@@ -888,6 +894,7 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
         }
     }
 
+    let protocol_addrs = guest_protocol_list_ptrs(env, ro_ptr + 40);
     let protocols = guest_protocol_list(env, ro_ptr + 40);
     {
         let objc = &mut crate::state(env).objc;
@@ -906,9 +913,11 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
             instance_methods: HashMap::new(),
             class_methods: HashMap::new(),
             protocols: protocols.clone(),
+            protocol_addrs: protocol_addrs.clone(),
             from_guest_image: true,
         });
         entry.protocols = protocols;
+        entry.protocol_addrs = protocol_addrs;
         entry.from_guest_image = true;
         entry.class_ptr = cls_ptr;
         if meta_ptr != 0 {
@@ -2096,10 +2105,10 @@ fn guest_protocol_name(env: &Environment, protocol: GuestUSize) -> Option<String
     crate::guest_string_checked(env, name_ptr)
 }
 
-/// Protocol names from a `protocol_list_t` (`count` + pointers) stored
-/// in a class `class_ro_t` (`baseProtocols`, offset 40) or in another
-/// protocol. Missing/unmapped lists yield an empty vector.
-fn guest_protocol_list(env: &Environment, field: GuestUSize) -> Vec<String> {
+/// Protocol pointers from a `protocol_list_t` (`count` + pointers)
+/// stored in a class `class_ro_t` (`baseProtocols`, offset 40) or in
+/// another protocol. Missing/unmapped lists yield an empty vector.
+fn guest_protocol_list_ptrs(env: &Environment, field: GuestUSize) -> Vec<GuestUSize> {
     if field < 0x10000 || !env.memory.is_mapped(field, 8) {
         return Vec::new();
     }
@@ -2110,7 +2119,7 @@ fn guest_protocol_list(env: &Environment, field: GuestUSize) -> Vec<String> {
     }
     // SAFETY: a `protocol_list_t` starts with its entry count.
     let count = unsafe { guest_read_u64(list) }.min(256) as GuestUSize;
-    let mut names: Vec<String> = Vec::new();
+    let mut protocols: Vec<GuestUSize> = Vec::new();
     for i in 0..count {
         let slot = list + 8 + i * 8;
         if !env.memory.is_mapped(slot, 8) {
@@ -2118,6 +2127,17 @@ fn guest_protocol_list(env: &Environment, field: GuestUSize) -> Vec<String> {
         }
         // SAFETY: `slot` is a mapped protocol pointer slot.
         let protocol = strip_pac_preserve_scudo(unsafe { guest_read_u64(slot) });
+        if protocol != 0 && !protocols.contains(&protocol) {
+            protocols.push(protocol);
+        }
+    }
+    protocols
+}
+
+/// Protocol names from the same list, deduplicated and in metadata order.
+fn guest_protocol_list(env: &Environment, field: GuestUSize) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for protocol in guest_protocol_list_ptrs(env, field) {
         if let Some(name) = guest_protocol_name(env, protocol) {
             if !names.contains(&name) {
                 names.push(name);
@@ -2125,6 +2145,28 @@ fn guest_protocol_list(env: &Environment, field: GuestUSize) -> Vec<String> {
         }
     }
     names
+}
+
+/// How deep a protocol may refine other protocols before the walk gives
+/// up. Real chains (`P1 <P2, P3>`) are one or two levels deep.
+const MAX_PROTOCOL_DEPTH: usize = 6;
+
+/// True when `protocol` is `wanted` or refines a protocol that is:
+/// `protocol_t.protocols` (offset 16) lists the protocols a protocol
+/// inherits, and `conformsToProtocol:` follows those links.
+fn protocol_inherits(env: &Environment, protocol: GuestUSize, wanted: &str, depth: usize) -> bool {
+    let Some(name) = guest_protocol_name(env, protocol) else {
+        return false;
+    };
+    if name == wanted {
+        return true;
+    }
+    if depth >= MAX_PROTOCOL_DEPTH {
+        return false;
+    }
+    guest_protocol_list_ptrs(env, protocol + 16)
+        .into_iter()
+        .any(|parent| protocol_inherits(env, parent, wanted, depth + 1))
 }
 
 /// `conformsToProtocol:` for a named class: walk the superclass chain
@@ -2158,17 +2200,22 @@ fn class_conforms_to_protocol(
             break;
         }
         depth += 1;
-        let (listed, protocols_known, superclass) = {
+        let (listed_directly, addrs, protocols_known, superclass) = {
             let objc = &crate::state(env).objc;
             match objc.classes.get(&name) {
                 Some(info) => (
                     info.protocols.iter().any(|p| p == &proto_name),
-                    !info.protocols.is_empty(),
+                    info.protocol_addrs.clone(),
+                    !info.protocols.is_empty() || !info.protocol_addrs.is_empty(),
                     info.superclass.clone(),
                 ),
                 None => break,
             }
         };
+        let listed = listed_directly
+            || addrs
+                .into_iter()
+                .any(|addr| protocol_inherits(env, addr, &proto_name, 0));
         if listed {
             return true;
         }
@@ -2839,6 +2886,7 @@ pub fn init(env: &mut Environment) {
 mod protocol_tests {
     use super::*;
     use crate::state;
+    use i2d64_core::memory::{PROT_READ, PROT_WRITE};
 
     /// Reserve a fresh two-page guest region and make it writable. The
     /// reservation never clobbers an existing host mapping (it is placed
