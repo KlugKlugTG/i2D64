@@ -22,6 +22,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   queue labels and exception names coming from plain `malloc` memory are read correctly.
 - Stable dev signing key (`android/keystore/i2d64-dev.jks`) plus a rising `versionCode`
   from CI, so a freshly downloaded APK installs over the previous build and keeps data.
+- Swift stdlib coverage in `crates/i2d64-hle/src/swift.rs`: `Hasher.init()` and
+  `Hasher.init(_seed:)` fill the frozen 72-byte hasher state (SipHash-1-3 keyed by the
+  execution seed), so Swift code that hashes stops crashing on a missing
+  `$ss6HasherV…` symbol (reported with Minion Rush / FirebaseSessions).
+- `getsectbynamefromheader_64` / `getsectdatafromheader_64` walk the Mach-O header in
+  guest memory and return the matching `section_64` (or its loaded address and size),
+  and `pthread_mutexattr_setprotocol` is accepted, so Unity and TQUIC startup no
+  longer stops on those symbols.
 
 ### Fixed
 

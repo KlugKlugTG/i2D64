@@ -2315,6 +2315,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("pthread_mutexattr_init", s_pthread_ok),
         ("pthread_mutexattr_settype", s_pthread_ok),
         ("pthread_mutexattr_setpshared", s_pthread_ok),
+        ("pthread_mutexattr_setprotocol", s_pthread_ok),
         ("pthread_mutexattr_destroy", s_pthread_ok),
         ("pthread_rwlock_init", s_pthread_ok),
         ("pthread_rwlock_rdlock", s_pthread_ok),

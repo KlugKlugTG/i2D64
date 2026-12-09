@@ -468,6 +468,25 @@ impl MemoryManager {
             .any(|r| r.contains(addr, len) || r.contains(untagged, len))
     }
 
+    /// True when `[addr, addr + len)` is mapped *and* writable.
+    ///
+    /// A reservation (`MAP_NORESERVE`, no permissions) is address space
+    /// only: touching it would fault, so callers that write to a
+    /// guest-supplied buffer must ask this instead of `is_mapped`.
+    pub fn is_writable(&self, addr: GuestUSize, len: GuestUSize) -> bool {
+        let untagged = addr & 0x0000_ffff_ffff_ffff;
+        match self.region_containing(addr) {
+            Some(region) => {
+                region.prot & PROT_WRITE != 0
+                    && (region.contains(addr, len) || region.contains(untagged, len))
+            }
+            // HLE allocations (`guest_malloc`) live in host memory that is
+            // not part of the guest region map; fall back to the pointer
+            // sanity check the write helpers use.
+            None => crate::mem::is_valid_guest_ptr(addr),
+        }
+    }
+
     fn record(&mut self, base: GuestUSize, size: GuestUSize, prot: i32, label: &str) {
         // Replace any overlapping record (segments are mapped over the
         // reservation, which we do not record separately).

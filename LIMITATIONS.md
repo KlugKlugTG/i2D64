@@ -42,6 +42,17 @@ clearly — nothing silently fakes success (unless the opt-in
 - Byte-range record locking (`F_GETLK`/`F_SETLK`) returns ENOSYS.
 - `sigsuspend` returns EINTR immediately (no signal can wake it).
 
+## Swift
+
+- `libswiftCore` and `libswift_Concurrency` are routed to HLE, so only the
+  non-inlinable stdlib entry points can be answered. `Hasher.init()` and
+  `Hasher.init(_seed:)` are implemented (`crates/i2d64-hle/src/swift.rs`) and
+  write the frozen 72-byte `Hasher` layout that the app's inlined `combine` /
+  `finalize` code reads. The execution seed is our own random value (zeros when
+  `SWIFT_DETERMINISTIC_HASHING=1`), so hash values are stable within a run but do
+  not match Apple's.
+- Any other `$s...` symbol still stops the run as unimplemented.
+
 ## C++ runtime
 
 - `__cxa_atexit` is not yet hooked up; static destructors do not

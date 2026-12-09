@@ -43,6 +43,7 @@ mod legacy_nib;
 mod android_gles;
 pub mod metal_vk;
 pub mod objc;
+pub mod swift;
 
 /// All HLE state for one guest run. Stored in
 /// [Environment::hle_state]; the environment lock serializes access.
@@ -52,6 +53,7 @@ pub struct State {
     pub dispatch: dispatch_pthread::DispatchPthreadState,
     pub foundation: foundation::FoundationState,
     pub graphics: metal_vk::GraphicsState,
+    pub swift: swift::SwiftState,
 }
 
 impl State {
@@ -62,6 +64,7 @@ impl State {
             dispatch: dispatch_pthread::DispatchPthreadState::new(),
             foundation: foundation::FoundationState::new(),
             graphics: metal_vk::GraphicsState::new(),
+            swift: swift::SwiftState::new(),
         }
     }
 }
@@ -309,6 +312,7 @@ pub fn register_all(env: &mut Environment) {
     dispatch_pthread::native::register(&mut tables);
     foundation::register(&mut tables);
     metal_vk::register(&mut tables);
+    swift::register(&mut tables);
     #[cfg(target_os = "android")]
     android_gles::register(&mut tables);
     env.dyld.register_all(&tables);

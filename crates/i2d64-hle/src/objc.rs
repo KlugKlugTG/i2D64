@@ -2261,7 +2261,7 @@ fn format_guest_message(
     fmt_ptr: GuestUSize,
     extra_named_slots: usize,
 ) -> String {
-    let Some(fmt) = crate::guest_string_checked(env, fmt_ptr) else {
+    let Some(fmt) = nsstring_or_cstring(env, fmt_ptr) else {
         return String::new();
     };
     let mut va = i2d64_core::abi::VariadicArgs::after_named(regs, extra_named_slots);

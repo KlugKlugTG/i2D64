@@ -10272,6 +10272,107 @@ fn s_chkstk_darwin(env: &mut Environment, regs: &mut Regs) {
     }
 }
 
+// ---------------------------------------------------------------------
+// Mach-O section lookup (`<mach-o/getsect.h>`)
+// ---------------------------------------------------------------------
+
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const LC_SEGMENT_64: u32 = 0x19;
+
+/// Read the fixed 16-byte name field of a `segment_command_64` /
+/// `section_64` (NUL padded).
+fn read_fixed_name(env: &Environment, ptr: GuestUSize) -> String {
+    if ptr == 0 || !env.memory.is_mapped(ptr, 16) {
+        return String::new();
+    }
+    // SAFETY: 16 mapped guest bytes, checked above.
+    let bytes = unsafe { crate::guest_read(ptr, 16) };
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Walk the load commands of a mapped 64-bit Mach-O header and return the
+/// guest address of the matching `section_64` (inside the mapped header, as
+/// dyld itself would).
+fn find_section_ptr(
+    env: &Environment,
+    mhp: GuestUSize,
+    segname: &str,
+    sectname: &str,
+) -> Option<GuestUSize> {
+    if mhp == 0 || !env.memory.is_mapped(mhp, 32) {
+        return None;
+    }
+    if unsafe { crate::guest_read_u32(mhp) } != MH_MAGIC_64 {
+        return None;
+    }
+    let ncmds = unsafe { crate::guest_read_u32(mhp + 16) };
+    let mut cmd = mhp + 32;
+    for _ in 0..ncmds.min(4096) {
+        if !env.memory.is_mapped(cmd, 8) {
+            return None;
+        }
+        let cmd_type = unsafe { crate::guest_read_u32(cmd) };
+        let cmdsize = unsafe { crate::guest_read_u32(cmd + 4) } as GuestUSize;
+        if cmdsize < 8 || !env.memory.is_mapped(cmd, cmdsize) {
+            return None;
+        }
+        if cmd_type == LC_SEGMENT_64 && cmdsize >= 72 && read_fixed_name(env, cmd + 8) == segname
+        {
+            let nsects = unsafe { crate::guest_read_u32(cmd + 64) } as GuestUSize;
+            let mut sect = cmd + 72;
+            for _ in 0..nsects.min(255) {
+                if sect + 80 > cmd + cmdsize {
+                    break;
+                }
+                if read_fixed_name(env, sect) == sectname {
+                    return Some(sect);
+                }
+                sect += 80;
+            }
+        }
+        cmd += cmdsize;
+    }
+    None
+}
+
+/// `const struct section_64 *getsectbynamefromheader_64(
+///     const struct mach_header_64 *mhp, const char *segname, const char *sectname)`
+pub fn s_getsectbynamefromheader_64(env: &mut Environment, regs: &mut Regs) {
+    let mhp = regs.arg_int(0);
+    let seg = read_cstr_arg(regs, 1).unwrap_or_default();
+    let sect = read_cstr_arg(regs, 2).unwrap_or_default();
+    let found = find_section_ptr(env, mhp, &seg, &sect).unwrap_or(0);
+    regs.set_ret_int(found);
+}
+
+/// `char *getsectdatafromheader_64(const struct mach_header_64 *mhp,
+///     const char *segname, const char *sectname, uint32_t *size)`
+pub fn s_getsectdatafromheader_64(env: &mut Environment, regs: &mut Regs) {
+    let mhp = regs.arg_int(0);
+    let seg = read_cstr_arg(regs, 1).unwrap_or_default();
+    let sect = read_cstr_arg(regs, 2).unwrap_or_default();
+    let size_out = regs.arg_int(3);
+    let slide = env
+        .images
+        .iter()
+        .find(|img| img.runtime_base == mhp)
+        .map(|img| img.slide)
+        .unwrap_or(0);
+    let mut data = 0;
+    if let Some(section) = find_section_ptr(env, mhp, &seg, &sect) {
+        let addr = unsafe { crate::guest_read_u64(section + 32) };
+        let size = unsafe { crate::guest_read_u64(section + 40) };
+        if size_out != 0 && env.memory.is_mapped(size_out, 4) {
+            unsafe { crate::guest_write_u32(size_out, size as u32) };
+        }
+        data = addr.wrapping_add_signed(slide);
+    } else if size_out != 0 && env.memory.is_mapped(size_out, 4) {
+        unsafe { crate::guest_write_u32(size_out, 0) };
+    }
+    regs.set_ret_int(data);
+}
+
 // =====================================================================
 // Registration
 // =====================================================================
@@ -10288,6 +10389,8 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("_NSGetProgname", s_NSGetProgname));
     table.push(("NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
     table.push(("_NSGetMachExecuteHeader", s_NSGetMachExecuteHeader));
+    table.push(("getsectbynamefromheader_64", s_getsectbynamefromheader_64));
+    table.push(("getsectdatafromheader_64", s_getsectdatafromheader_64));
     table.push(("__chkstk_darwin", s_chkstk_darwin));
     table.push(("__sprintf_chk", s_sprintf_chk));
     table.push(("__snprintf_chk", s_snprintf_chk));
@@ -10960,5 +11063,75 @@ mod asl_tests {
         s_asl_close(&mut env, &mut regs);
         assert!(!state(&mut env).libc.asl_clients.contains_key(&first));
         assert!(state(&mut env).libc.asl_clients.contains_key(&second));
+    }
+}
+
+#[cfg(test)]
+mod mach_header_tests {
+    use super::*;
+    use i2d64_core::memory::{PROT_NONE, PROT_READ, PROT_WRITE};
+
+    /// Lay out a one-segment, one-section `mach_header_64` in guest memory:
+    /// `__TEXT,__text`, exactly what `getsectbynamefromheader_64` has to find.
+    fn synthetic_macho(env: &mut Environment) -> (GuestUSize, GuestUSize) {
+        // `find_section_ptr` only trusts addresses inside a recorded guest
+        // region, so the header gets a reservation of its own.
+        let base = env
+            .memory
+            .reserve(0x1000, 0x1000, 0x1_5000_0000, "test-macho")
+            .expect("reserve header page");
+        env.memory
+            .protect(base, 0x1000, PROT_READ | PROT_WRITE)
+            .expect("commit header page");
+        let section = base + 32 + 72;
+        unsafe {
+            crate::guest_zero(base, 184);
+            crate::guest_write_u32(base, MH_MAGIC_64);
+            crate::guest_write_u32(base + 16, 1); // ncmds
+            crate::guest_write_u32(base + 20, 152); // sizeofcmds
+
+            let cmd = base + 32;
+            crate::guest_write_u32(cmd, LC_SEGMENT_64);
+            crate::guest_write_u32(cmd + 4, 152);
+            crate::guest_write_string(cmd + 8, "__TEXT");
+            crate::guest_write_u32(cmd + 64, 1); // nsects
+
+            crate::guest_write_string(section, "__text");
+            crate::guest_write_string(section + 16, "__TEXT");
+            crate::guest_write_u64(section + 32, 0x1_0000_4000); // addr
+        }
+        (base, section)
+    }
+
+    #[test]
+    fn section_lookup_returns_the_section_inside_the_header() {
+        let mut env = Environment::new(Default::default());
+        let (header, section) = synthetic_macho(&mut env);
+        let seg = crate::guest_strdup("__TEXT");
+        let sect = crate::guest_strdup("__text");
+        let mut regs = Regs::new();
+        regs.x[0] = header;
+        regs.x[1] = seg;
+        regs.x[2] = sect;
+        s_getsectbynamefromheader_64(&mut env, &mut regs);
+        assert_eq!(regs.x[0], section);
+    }
+
+    #[test]
+    fn section_lookup_misses_cleanly() {
+        let mut env = Environment::new(Default::default());
+        let (header, _) = synthetic_macho(&mut env);
+        let mut regs = Regs::new();
+        for (seg, sect) in [("__DATA", "__text"), ("__TEXT", "__data"), ("__TEXT", "")] {
+            regs.x[0] = header;
+            regs.x[1] = crate::guest_strdup(seg);
+            regs.x[2] = crate::guest_strdup(sect);
+            s_getsectbynamefromheader_64(&mut env, &mut regs);
+            assert_eq!(regs.x[0], 0, "{seg},{sect} must not match");
+        }
+        // A null header is not a Mach-O image.
+        regs.x[0] = 0;
+        s_getsectbynamefromheader_64(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
     }
 }
