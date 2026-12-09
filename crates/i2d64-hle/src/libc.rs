@@ -164,6 +164,11 @@ pub struct LibcState {
     pub started_at: SystemTime,
     pub stdin_eof_pipe: bool,
     /// Open ASL (`asl.h`) client handles and their current filter
+    /// Live HLE-allocator totals for `mstats(3)` and friends.
+    pub heap_bytes: u64,
+    pub heap_chunks: u64,
+    /// Live blocks this allocator handed out, for `mstats`/`malloc_size`.
+    pub heap_blocks: HashMap<GuestUSize, GuestUSize>,
     /// mask; `asl_open` hands out the keys, `asl_set_filter` updates
     /// them, and `asl_log` drops messages the mask filters out.
     pub asl_clients: HashMap<GuestUSize, i32>,
@@ -210,6 +215,9 @@ impl LibcState {
             umask: 0o022,
             started_at: SystemTime::now(),
             stdin_eof_pipe: false,
+            heap_bytes: 0,
+            heap_chunks: 0,
+            heap_blocks: HashMap::new(),
             asl_clients: HashMap::new(),
             next_asl_client: ASL_HANDLE_BASE,
             next_asl_message: ASL_MESSAGE_BASE,
@@ -1175,6 +1183,38 @@ fn s_rindex(_env: &mut Environment, regs: &mut Regs) {
 
 // ---- malloc family --------------------------------------------------------------
 
+/// Guest heap pointers come back from `guest_malloc` in the 0xb4 top-byte
+/// range. Anything else was not handed out by that allocator, so the size
+/// queries below must not hand it to the host malloc.
+/// `mstats`/`malloc_size` bookkeeping: every block this allocator hands
+/// out is remembered with its requested size, so the numbers reported to
+/// the guest are the real ones for HLE allocations (blocks allocated by
+/// the runtime itself are not counted).
+fn note_allocation(env: &mut Environment, ptr: GuestUSize, requested: GuestUSize) {
+    if ptr == 0 {
+        return;
+    }
+    let libc = &mut state(env).libc;
+    libc.heap_blocks.insert(ptr, requested);
+    libc.heap_bytes = libc.heap_bytes.saturating_add(requested as u64);
+    libc.heap_chunks = libc.heap_chunks.saturating_add(1);
+}
+
+/// Forget a block and return its recorded size (0 when unknown).
+fn note_release(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
+    let Some(size) = state(env).libc.heap_blocks.remove(&ptr) else {
+        return 0;
+    };
+    let libc = &mut state(env).libc;
+    libc.heap_bytes = libc.heap_bytes.saturating_sub(size as u64);
+    libc.heap_chunks = libc.heap_chunks.saturating_sub(1);
+    size
+}
+
+fn block_size(env: &mut Environment, ptr: GuestUSize) -> GuestUSize {
+    state(env).libc.heap_blocks.get(&ptr).copied().unwrap_or(0)
+}
+
 fn s_malloc(env: &mut Environment, regs: &mut Regs) {
     let size = regs.arg_int(0);
     let ptr = guest_malloc(size);
@@ -1182,38 +1222,50 @@ fn s_malloc(env: &mut Environment, regs: &mut Regs) {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
 fn s_calloc(env: &mut Environment, regs: &mut Regs) {
-    let ptr = guest_calloc(regs.arg_int(0), regs.arg_int(1));
+    let count = regs.arg_int(0);
+    let elem = regs.arg_int(1);
+    let ptr = guest_calloc(count, elem);
     if ptr.is_null() {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_allocation(env, ptr.to_bits(), count.saturating_mul(elem));
     regs.set_ret_ptr(ptr.cast_const());
 }
 
 fn s_realloc(env: &mut Environment, regs: &mut Regs) {
-    let old = MutPtr::from_bits(regs.arg_int(0));
-    let ptr = guest_realloc(old, regs.arg_int(1));
+    let old_bits = regs.arg_int(0);
+    let old = MutPtr::from_bits(old_bits);
+    let size = regs.arg_int(1);
+    let ptr = guest_realloc(old, size);
     if ptr.is_null() {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_release(env, old_bits);
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
-fn s_free(_env: &mut Environment, regs: &mut Regs) {
-    guest_free(MutPtr::from_bits(regs.arg_int(0)));
+fn s_free(env: &mut Environment, regs: &mut Regs) {
+    let ptr = regs.arg_int(0);
+    note_release(env, ptr);
+    guest_free(MutPtr::from_bits(ptr));
 }
 
 fn s_memalign(env: &mut Environment, regs: &mut Regs) {
-    let ptr = guest_aligned_alloc(regs.arg_int(0), regs.arg_int(1));
+    let size = regs.arg_int(1);
+    let ptr = guest_aligned_alloc(regs.arg_int(0), size);
     if ptr.is_null() {
         fail_ptr(env, regs, DENOMEM);
         return;
     }
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_ptr(ptr.cast_const());
 }
 
@@ -1237,18 +1289,47 @@ fn s_posix_memalign(env: &mut Environment, regs: &mut Regs) {
     }
     // SAFETY: memptr is a caller-provided void** cell.
     unsafe { crate::guest_write_u64(out, ptr.to_bits()) };
+    note_allocation(env, ptr.to_bits(), size);
     regs.set_ret_i64(0);
 }
 
-fn s_malloc_size(_env: &mut Environment, regs: &mut Regs) {
-    // We cannot know the true allocation size; report the requested
-    // size class minimum (callers use this for buffer sizing, so
-    // returning at least the usable size matters — the host
-    // allocator rounds up internally, and `requested` is a safe
-    // lower bound). Zero for unknown pointers.
+fn s_malloc_size(env: &mut Environment, regs: &mut Regs) {
+    // `size_t malloc_size(const void *ptr)` — usable bytes for an address
+    // this allocator handed out; zero for anything else, as Darwin does.
     let ptr = regs.arg_int(0);
-    let _ = ptr;
-    regs.set_ret_int(0);
+    regs.set_ret_int(block_size(env, ptr));
+}
+
+/// `struct mstats mstats(void)` — five `size_t` fields describing the live
+/// heap. Returned indirectly (arm64 sret in x8); the numbers cover every
+/// block that went through this allocator.
+fn s_mstats(env: &mut Environment, regs: &mut Regs) {
+    const MSTATS_SIZE: GuestUSize = 40;
+    let libc = &state(env).libc;
+    let chunks_used = libc.heap_chunks;
+    let bytes_used = libc.heap_bytes;
+    let sret = regs.x[8];
+    let dest = if sret != 0 && env.memory.is_writable(sret, MSTATS_SIZE) {
+        sret
+    } else if env.memory.is_writable(regs.x[0], MSTATS_SIZE) {
+        regs.x[0]
+    } else {
+        0
+    };
+    if dest == 0 {
+        i2d64_log::log_warn!("[libc] mstats called with no writable return slot");
+        regs.x[0] = 0;
+        return;
+    }
+    // SAFETY: the range was just checked against the guest memory map.
+    unsafe {
+        crate::guest_write_u64(dest, bytes_used); // bytes_total
+        crate::guest_write_u64(dest + 8, chunks_used); // chunks_used
+        crate::guest_write_u64(dest + 16, bytes_used); // bytes_used
+        crate::guest_write_u64(dest + 24, 0); // chunks_free
+        crate::guest_write_u64(dest + 32, 0); // bytes_free
+    }
+    regs.x[0] = dest;
 }
 
 fn s_valloc(env: &mut Environment, regs: &mut Regs) {
@@ -10687,6 +10768,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("mach_vm_write", s_mach_vm_write));
     table.push(("malloc", s_malloc));
     table.push(("malloc_size", s_malloc_size));
+    table.push(("mstats", s_mstats));
     table.push(("mallopt", s_mallopt));
     table.push(("memalign", s_memalign));
     table.push(("memchr", s_memchr));
@@ -11267,6 +11349,67 @@ mod mach_header_tests {
 }
 
 #[cfg(test)]
+mod heap_stats_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.set_hle_state(crate::State::new());
+        env
+    }
+
+    #[test]
+    fn malloc_and_free_move_the_mstats_counters() {
+        let mut env = self::env();
+        let mut regs = Regs::new();
+        regs.x[0] = 4096;
+        s_malloc(&mut env, &mut regs);
+        let block = regs.x[0];
+        assert_ne!(block, 0);
+        assert_eq!(state(&mut env).libc.heap_chunks, 1);
+        let bytes = state(&mut env).libc.heap_bytes;
+        assert!(bytes >= 4096, "usable size covers the request: {bytes}");
+
+        regs.x[0] = block;
+        s_malloc_size(&mut env, &mut regs);
+        assert!(regs.x[0] >= 4096);
+
+        regs.x[0] = block;
+        s_free(&mut env, &mut regs);
+        assert_eq!(state(&mut env).libc.heap_chunks, 0);
+        assert_eq!(state(&mut env).libc.heap_bytes, 0);
+    }
+
+    #[test]
+    fn mstats_writes_five_words_through_the_hidden_pointer() {
+        let mut env = self::env();
+        let mut regs = Regs::new();
+        regs.x[0] = 512;
+        s_malloc(&mut env, &mut regs);
+        let out = i2d64_core::memory::guest_malloc(40).to_bits();
+        assert_ne!(out, 0);
+
+        let mut regs = Regs::new();
+        regs.x[8] = out;
+        s_mstats(&mut env, &mut regs);
+        assert_eq!(regs.x[0], out);
+        assert!(unsafe { crate::guest_read_u64(out) } >= 512);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 8) }, 1);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 24) }, 0);
+        assert_eq!(unsafe { crate::guest_read_u64(out + 32) }, 0);
+    }
+
+    #[test]
+    fn malloc_size_ignores_pointers_that_never_came_from_the_allocator() {
+        let mut env = self::env();
+        let mut regs = Regs::new();
+        regs.x[0] = 0x1_0000_0000;
+        s_malloc_size(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+    }
+}
+
 mod multibyte_tests {
     use super::*;
     use i2d64_core::settings::Settings;

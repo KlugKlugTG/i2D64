@@ -36,6 +36,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   same state either way (reported with Minion Rush / Bad Piggies).
 - UTF-8 multibyte conversions (`mbtowc`, `mbtowc_l`, `mbrtowc`, `mbrlen`, `wcrtomb`)
   for the single emulated UTF-8 locale (reported with My Talking Tom / TQUIC).
+- `mstats(3)` reports the HLE allocator's live totals, and `malloc_size(3)` returns
+  the size a block was requested with instead of a flat zero: the `malloc` family
+  now keeps a pointer -> size table for every block it hands out, so heap gauges
+  in Firebase Performance see real numbers (reported with Hill Climb Racing).
 
 ### Fixed
 
