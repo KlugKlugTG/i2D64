@@ -33,6 +33,7 @@ use i2d64_core::env::Environment;
 use i2d64_core::mem::{ConstVoidPtr, GuestUSize, MutVoidPtr, MAX_C_STRING};
 use i2d64_core::memory::DARWIN_EINVAL;
 
+pub mod availability;
 mod darwin_math;
 pub mod dispatch_pthread;
 pub mod foundation;
@@ -276,6 +277,7 @@ pub fn register_all(env: &mut Environment) {
     let _ = state(env);
     let mut tables: Vec<(&'static str, i2d64_core::abi::HostFn)> = Vec::new();
     libc::register(&mut tables);
+    availability::register(&mut tables);
     darwin_math::register(&mut tables);
     objc::register(&mut tables);
     dispatch_pthread::register(&mut tables);

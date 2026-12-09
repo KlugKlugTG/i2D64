@@ -2508,7 +2508,11 @@ fn hm_uidevice_current(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize
 }
 
 fn hm_uidevice_sysver(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    let ns = crate::state(env).objc.alloc_nsstring("17.0");
+    // Same source of truth as `_availability_version_check`: an app that
+    // gates code on `systemVersion` and on `#available` must not see two
+    // different answers.
+    let version = crate::availability::emulated_ios_version_string(env);
+    let ns = crate::state(env).objc.alloc_nsstring(&version);
     regs.set_ret_int(ns);
 }
 

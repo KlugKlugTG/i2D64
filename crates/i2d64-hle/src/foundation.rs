@@ -1543,11 +1543,12 @@ fn hm_nsprocessinfo_shared(env: &mut Environment, regs: &mut Regs, _recv: GuestU
     regs.set_ret_int(pi);
 }
 
-fn hm_nsprocessinfo_osver(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
-    // NSOperatingSystemVersion: { NSInteger major=17, minor=0, patch=0 } in x0, x1, x2
-    regs.x[0] = 17;
-    regs.x[1] = 0;
-    regs.x[2] = 0;
+fn hm_nsprocessinfo_osver(env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
+    // NSOperatingSystemVersion is a three-word struct returned in x0, x1, x2.
+    let (major, minor, patch) = crate::availability::emulated_ios_version(env);
+    regs.x[0] = u64::from(major);
+    regs.x[1] = u64::from(minor);
+    regs.x[2] = u64::from(patch);
 }
 
 fn hm_nsprocessinfo_cores(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _sel: &str) {
@@ -2032,13 +2033,21 @@ fn hm_nsuuid_bytes(_env: &mut Environment, regs: &mut Regs, _recv: GuestUSize, _
 }
 
 fn hm_nsprocessinfo_at_least(
-    _env: &mut Environment,
+    env: &mut Environment,
     regs: &mut Regs,
     _recv: GuestUSize,
     _sel: &str,
 ) {
-    let major = regs.x[2] as i64;
-    regs.set_ret_int((major <= 17) as u64);
+    // `-[NSProcessInfo isOperatingSystemAtLeastVersion:]` takes the version
+    // struct in x2..x4 (x0 is the receiver, x1 the selector).
+    let asked = (regs.x[2], regs.x[3], regs.x[4]);
+    let running = crate::availability::emulated_ios_version(env);
+    let running = (
+        u64::from(running.0),
+        u64::from(running.1),
+        u64::from(running.2),
+    );
+    regs.set_ret_int((running >= asked) as u64);
 }
 
 fn hm_nsprocessinfo_ver_str(
@@ -2047,9 +2056,11 @@ fn hm_nsprocessinfo_ver_str(
     _recv: GuestUSize,
     _sel: &str,
 ) {
-    let ns = crate::state(env)
-        .objc
-        .alloc_nsstring("Version 17.0 (Build 21A329)");
+    let text = format!(
+        "Version {} (Build 21A329)",
+        crate::availability::emulated_ios_version_string(env)
+    );
+    let ns = crate::state(env).objc.alloc_nsstring(&text);
     regs.set_ret_int(ns);
 }
 

@@ -12,6 +12,21 @@ clearly — nothing silently fakes success (unless the opt-in
   (`crates/i2d64-hle/src/libc.rs`). Frameworks (Foundation, UIKit,
   CoreGraphics, ...) land per-milestone; until then their symbols
   route to the unimplemented/auto-stub path.
+- Darwin ASL (`asl.h`) is implemented as a client/filter model: `asl_open`,
+  `asl_new`, `asl_set_filter`, `asl_get_filter`,
+  `asl_set_output_file_filter`, `asl_log`, `asl_vlog` and the no-op
+  setters. Log records are written to the i2D64 log rather than the host
+  syslog, and `asl_send`/`asl_set_query` still return success without
+  storing message dictionaries.
+- Objective-C protocol conformance is read from guest class metadata
+  (`class_ro_t.baseProtocols`, plus inherited protocols from
+  `protocol_t.protocols`). Classes created by the HLE layer have no
+  metadata to inspect and answer `YES` to `conformsToProtocol:`.
+- Availability checks (`_availability_version_check` and the compiler-rt
+  builtins around it) answer from the emulated version in
+  `Settings::ios_version`; the OS build string stays a fixed placeholder.
+- `NSException` cannot unwind: `raise` logs the exception name and
+  formatted reason and returns to the caller.
 - `pthread` functions are not yet registered (the pthread module
   lands with threading support). Guest code calling them hits the
   unimplemented path.

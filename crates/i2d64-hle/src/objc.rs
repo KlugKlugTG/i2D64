@@ -23,7 +23,7 @@ use i2d64_core::abi::{self, HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::mem::GuestUSize;
 use i2d64_core::memory::guest_malloc;
-use i2d64_log::{log_dbg, log_info};
+use i2d64_log::{log_dbg, log_info, log_warn};
 use std::collections::HashMap;
 
 /// Host method implementation signature: receives `(env, regs, self_ptr, sel_name)`.
@@ -44,6 +44,18 @@ pub struct ClassInfo {
     pub instance_size: usize,
     pub instance_methods: HashMap<String, MethodImp>,
     pub class_methods: HashMap<String, MethodImp>,
+    /// Protocol names from the class's `class_ro_t.baseProtocols`.
+    /// Empty for HLE-synthesised classes and for guest classes whose
+    /// metadata could not be read.
+    pub protocols: Vec<String>,
+    /// The same list as [`Self::protocols`] as guest pointers, so a
+    /// `conformsToProtocol:` check can follow protocol inheritance
+    /// (`protocol_t.protocols`, offset 16) without re-reading the class
+    /// metadata.
+    pub protocol_addrs: Vec<GuestUSize>,
+    /// True when the class came from a guest image, so `protocols`
+    /// reflects real metadata rather than an empty HLE class.
+    pub from_guest_image: bool,
 }
 
 pub struct ObjCHeapObject {
@@ -208,6 +220,9 @@ impl ObjCState {
             instance_size: 128,
             instance_methods: HashMap::new(),
             class_methods: HashMap::new(),
+            protocols: Vec::new(),
+            protocol_addrs: Vec::new(),
+            from_guest_image: false,
         };
         self.ptr_to_class
             .insert(class_mem, (name.to_string(), false));
@@ -879,6 +894,8 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
         }
     }
 
+    let protocol_addrs = guest_protocol_list_ptrs(env, ro_ptr + 40);
+    let protocols = guest_protocol_list(env, ro_ptr + 40);
     {
         let objc = &mut crate::state(env).objc;
         objc.ptr_to_class
@@ -895,7 +912,13 @@ fn register_guest_objc_class(env: &mut Environment, cls_ptr: GuestUSize, slide: 
             instance_size: computed_instance_size,
             instance_methods: HashMap::new(),
             class_methods: HashMap::new(),
+            protocols: protocols.clone(),
+            protocol_addrs: protocol_addrs.clone(),
+            from_guest_image: true,
         });
+        entry.protocols = protocols;
+        entry.protocol_addrs = protocol_addrs;
+        entry.from_guest_image = true;
         entry.class_ptr = cls_ptr;
         if meta_ptr != 0 {
             entry.metaclass_ptr = meta_ptr;
@@ -1430,6 +1453,45 @@ pub fn s_class_getInstanceSize(env: &mut Environment, regs: &mut Regs) {
             .unwrap_or(128)
     };
     regs.set_ret_int(size as u64);
+}
+
+pub fn s_class_conformsToProtocol(env: &mut Environment, regs: &mut Regs) {
+    // BOOL class_conformsToProtocol(Class cls, Protocol *protocol)
+    let cls_ptr = strip_pac_preserve_scudo(regs.arg_int(0));
+    let protocol = regs.arg_int(1);
+    if cls_ptr == 0 || protocol == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let class_name = crate::state(env)
+        .objc
+        .ptr_to_class
+        .get(&cls_ptr)
+        .map(|(name, _)| name.clone());
+    let Some(class_name) = class_name else {
+        regs.set_ret_int(0);
+        return;
+    };
+    let conforms = class_conforms_to_protocol(env, &class_name, protocol);
+    regs.set_ret_int(conforms as u64);
+}
+
+pub fn s_protocol_getName(env: &mut Environment, regs: &mut Regs) {
+    let protocol = regs.arg_int(0);
+    let name = guest_protocol_name(env, protocol).unwrap_or_else(|| "?".to_string());
+    let cstr = crate::state(env).objc.intern_sel(&name);
+    regs.set_ret_int(cstr);
+}
+
+pub fn s_protocol_conformsToProtocol(env: &mut Environment, regs: &mut Regs) {
+    // BOOL protocol_conformsToProtocol(Protocol *proto, Protocol *other)
+    let proto = guest_protocol_name(env, regs.arg_int(0));
+    let other = guest_protocol_name(env, regs.arg_int(1));
+    let conforms = match (proto, other) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    regs.set_ret_int(conforms as u64);
 }
 
 pub fn s_class_respondsToSelector(_env: &mut Environment, regs: &mut Regs) {
@@ -2031,6 +2093,258 @@ fn hm_nsobject_responds_to_selector(
     regs.set_ret_int(found as u64);
 }
 
+/// Read a guest `protocol_t`'s name (`mangledName` at offset 8).
+fn guest_protocol_name(env: &Environment, protocol: GuestUSize) -> Option<String> {
+    let protocol = strip_pac_preserve_scudo(protocol) & !7;
+    if protocol < 0x10000 || !env.memory.is_mapped(protocol + 16, 1) {
+        return None;
+    }
+    // SAFETY: the protocol object is mapped for at least the first three
+    // words, which is where `isa` and `mangledName` live.
+    let name_ptr = strip_pac_preserve_scudo(unsafe { guest_read_u64(protocol + 8) });
+    crate::guest_string_checked(env, name_ptr)
+}
+
+/// Protocol pointers from a `protocol_list_t` (`count` + pointers)
+/// stored in a class `class_ro_t` (`baseProtocols`, offset 40) or in
+/// another protocol. Missing/unmapped lists yield an empty vector.
+fn guest_protocol_list_ptrs(env: &Environment, field: GuestUSize) -> Vec<GuestUSize> {
+    if field < 0x10000 || !env.memory.is_mapped(field, 8) {
+        return Vec::new();
+    }
+    // SAFETY: `field` is the mapped pointer slot named above.
+    let list = strip_pac_preserve_scudo(unsafe { guest_read_u64(field) }) & !7;
+    if list < 0x10000 || !env.memory.is_mapped(list, 8) {
+        return Vec::new();
+    }
+    // SAFETY: a `protocol_list_t` starts with its entry count.
+    let count = unsafe { guest_read_u64(list) }.min(256) as GuestUSize;
+    let mut protocols: Vec<GuestUSize> = Vec::new();
+    for i in 0..count {
+        let slot = list + 8 + i * 8;
+        if !env.memory.is_mapped(slot, 8) {
+            break;
+        }
+        // SAFETY: `slot` is a mapped protocol pointer slot.
+        let protocol = strip_pac_preserve_scudo(unsafe { guest_read_u64(slot) });
+        if protocol != 0 && !protocols.contains(&protocol) {
+            protocols.push(protocol);
+        }
+    }
+    protocols
+}
+
+/// Protocol names from the same list, deduplicated and in metadata order.
+fn guest_protocol_list(env: &Environment, field: GuestUSize) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for protocol in guest_protocol_list_ptrs(env, field) {
+        if let Some(name) = guest_protocol_name(env, protocol) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// How deep a protocol may refine other protocols before the walk gives
+/// up. Real chains (`P1 <P2, P3>`) are one or two levels deep.
+const MAX_PROTOCOL_DEPTH: usize = 6;
+
+/// True when `protocol` is `wanted` or refines a protocol that is:
+/// `protocol_t.protocols` (offset 16) lists the protocols a protocol
+/// inherits, and `conformsToProtocol:` follows those links.
+fn protocol_inherits(env: &Environment, protocol: GuestUSize, wanted: &str, depth: usize) -> bool {
+    let Some(name) = guest_protocol_name(env, protocol) else {
+        return false;
+    };
+    if name == wanted {
+        return true;
+    }
+    if depth >= MAX_PROTOCOL_DEPTH {
+        return false;
+    }
+    guest_protocol_list_ptrs(env, protocol + 16)
+        .into_iter()
+        .any(|parent| protocol_inherits(env, parent, wanted, depth + 1))
+}
+
+/// `conformsToProtocol:` for a named class: walk the superclass chain
+/// and check every guest `class_ro_t` protocol list.
+///
+/// Classes synthesised by the HLE layer carry no protocol metadata, so
+/// they answer YES; a guest class answers NO only when some class in
+/// its chain exposed a protocol list and none of them lists the
+/// protocol. That keeps framework init code (Firebase checks
+/// `[cls conformsToProtocol:@protocol(FIRLibrary)]` before
+/// registering) from raising spurious exceptions on metadata the HLE
+/// cannot see yet.
+fn class_conforms_to_protocol(
+    env: &mut Environment,
+    class_name: &str,
+    protocol: GuestUSize,
+) -> bool {
+    let Some(proto_name) = guest_protocol_name(env, protocol) else {
+        // Nil protocol, or one the guest never materialised: stay
+        // permissive rather than break the caller.
+        return protocol != 0;
+    };
+    if proto_name == "NSObject" {
+        return true;
+    }
+    let mut chain_revealed_protocols = false;
+    let mut cur = Some(class_name.to_string());
+    let mut depth = 0;
+    while let Some(name) = cur {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let (listed_directly, addrs, protocols_known, superclass) = {
+            let objc = &crate::state(env).objc;
+            match objc.classes.get(&name) {
+                Some(info) => (
+                    info.protocols.iter().any(|p| p == &proto_name),
+                    info.protocol_addrs.clone(),
+                    !info.protocols.is_empty() || !info.protocol_addrs.is_empty(),
+                    info.superclass.clone(),
+                ),
+                None => break,
+            }
+        };
+        let listed = listed_directly
+            || addrs
+                .into_iter()
+                .any(|addr| protocol_inherits(env, addr, &proto_name, 0));
+        if listed {
+            return true;
+        }
+        chain_revealed_protocols |= protocols_known;
+        cur = superclass;
+    }
+    !chain_revealed_protocols
+}
+
+fn hm_nsobject_conforms_to_protocol(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let protocol = regs.x[2];
+    if protocol == 0 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let (class_name, _) = resolve_receiver_class(env, receiver);
+    let conforms = class_conforms_to_protocol(env, &class_name, protocol);
+    regs.set_ret_int(conforms as u64);
+}
+
+/// `format` plus its variadic arguments, the way the guest passed them.
+fn format_guest_message(
+    env: &mut Environment,
+    regs: &Regs,
+    fmt_ptr: GuestUSize,
+    extra_named_slots: usize,
+) -> String {
+    let Some(fmt) = crate::guest_string_checked(env, fmt_ptr) else {
+        return String::new();
+    };
+    let mut va = i2d64_core::abi::VariadicArgs::after_named(regs, extra_named_slots);
+    let bytes = crate::libc::format_bytes(fmt.as_bytes(), &mut va);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// `+[NSException raise:format:]`. The HLE has no Objective-C unwinder,
+/// so the exception cannot propagate: log it loudly (name + formatted
+/// reason) and return control to the caller.
+fn hm_nsexception_raise_format(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
+    let name = crate::guest_string_checked(env, regs.x[2])
+        .unwrap_or_else(|| "NSException".to_string());
+    let reason = format_guest_message(env, regs, regs.x[3], 0);
+    log_warn!("[objc] guest raised {name}: {reason} (no unwinder; returning to the caller)");
+    regs.set_ret_int(0);
+}
+
+/// `+[NSException raise:format:arguments:]` — same as
+/// [hm_nsexception_raise_format], with a guest `va_list`.
+fn hm_nsexception_raise_format_arguments(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
+    let name = crate::guest_string_checked(env, regs.x[2])
+        .unwrap_or_else(|| "NSException".to_string());
+    let fmt = crate::guest_string_checked(env, regs.x[3]).unwrap_or_default();
+    let mut va = i2d64_core::abi::VariadicArgs::from_pointer(regs.x[4]);
+    let bytes = crate::libc::format_bytes(fmt.as_bytes(), &mut va);
+    let reason = String::from_utf8_lossy(&bytes);
+    log_warn!("[objc] guest raised {name}: {reason} (no unwinder; returning to the caller)");
+    regs.set_ret_int(0);
+}
+
+/// `+[NSException exceptionWithName:reason:userInfo:]`: build a real
+/// exception object so the guest can store and inspect it.
+fn hm_nsexception_exception_with_name(
+    env: &mut Environment,
+    regs: &mut Regs,
+    _receiver: GuestUSize,
+    _sel: &str,
+) {
+    let object = crate::state(env).objc.alloc_object("NSException");
+    if let Some(entry) = crate::state(env).objc.objects.get_mut(&object) {
+        entry.props.insert("name".to_string(), regs.x[2]);
+        entry.props.insert("reason".to_string(), regs.x[3]);
+        entry.props.insert("userInfo".to_string(), regs.x[4]);
+    }
+    regs.set_ret_int(object);
+}
+
+/// `-[NSException raise]`: same one-way report as the class method.
+fn hm_nsexception_raise(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    _sel: &str,
+) {
+    let (name, reason) = match crate::state(env).objc.objects.get(&receiver) {
+        Some(entry) => (
+            entry.props.get("name").copied().unwrap_or(0),
+            entry.props.get("reason").copied().unwrap_or(0),
+        ),
+        None => (0, 0),
+    };
+    let name = crate::guest_string_checked(env, name)
+        .unwrap_or_else(|| "NSException".to_string());
+    let reason = crate::guest_string_checked(env, reason).unwrap_or_default();
+    log_warn!("[objc] guest raised {name}: {reason} (no unwinder; returning to the caller)");
+    regs.set_ret_int(0);
+}
+
+/// `-[NSException name]` / `-reason` / `-userInfo`.
+fn hm_nsexception_property(
+    env: &mut Environment,
+    regs: &mut Regs,
+    receiver: GuestUSize,
+    sel: &str,
+) {
+    let key = sel.trim_end_matches(':');
+    let value = crate::state(env)
+        .objc
+        .objects
+        .get(&receiver)
+        .and_then(|entry| entry.props.get(key).copied())
+        .unwrap_or(0);
+    regs.set_ret_int(value);
+}
+
 fn hm_nsobject_is_equal(_env: &mut Environment, regs: &mut Regs, receiver: GuestUSize, _sel: &str) {
     let other = regs.x[2];
     regs.set_ret_int((receiver == other) as u64);
@@ -2363,7 +2677,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("class_addIvar", s_class_respondsToSelector),
         ("class_addProtocol", s_class_respondsToSelector),
         ("class_addProperty", s_class_respondsToSelector),
-        ("class_conformsToProtocol", s_class_respondsToSelector),
+        ("class_conformsToProtocol", s_class_conformsToProtocol),
         ("class_isMetaClass", s_objc_destroyWeak),
         ("class_getName", s_class_getName),
         ("class_getSuperclass", s_class_getSuperclass),
@@ -2390,7 +2704,8 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("method_getTypeEncoding", s_method_getTypeEncoding),
         ("property_getName", s_class_getName),
         ("property_getAttributes", s_class_getName),
-        ("protocol_getName", s_class_getName),
+        ("protocol_getName", s_protocol_getName),
+        ("protocol_conformsToProtocol", s_protocol_conformsToProtocol),
         ("ivar_getName", s_class_getName),
         ("ivar_getTypeEncoding", s_class_getName),
         ("object_getClass", s_object_getClass),
@@ -2493,6 +2808,35 @@ pub fn init(env: &mut Environment) {
         "respondsToSelector:",
         MethodImp::Host(hm_nsobject_responds_to_selector),
     );
+    objc.add_instance_method(
+        "NSObject",
+        "conformsToProtocol:",
+        MethodImp::Host(hm_nsobject_conforms_to_protocol),
+    );
+    objc.add_class_method(
+        "NSObject",
+        "conformsToProtocol:",
+        MethodImp::Host(hm_nsobject_conforms_to_protocol),
+    );
+    // NSException: the HLE cannot unwind, so a raise is reported once and
+    // returns; exception objects still carry name/reason/userInfo.
+    for sel in ["raise:format:", "raise:format:arguments:"] {
+        let imp = if sel.ends_with("arguments:") {
+            MethodImp::Host(hm_nsexception_raise_format_arguments)
+        } else {
+            MethodImp::Host(hm_nsexception_raise_format)
+        };
+        objc.add_class_method("NSException", sel, imp);
+    }
+    objc.add_class_method(
+        "NSException",
+        "exceptionWithName:reason:userInfo:",
+        MethodImp::Host(hm_nsexception_exception_with_name),
+    );
+    objc.add_instance_method("NSException", "raise", MethodImp::Host(hm_nsexception_raise));
+    for sel in ["name", "reason", "userInfo"] {
+        objc.add_instance_method("NSException", sel, MethodImp::Host(hm_nsexception_property));
+    }
     objc.add_instance_method("NSObject", "isEqual:", MethodImp::Host(hm_nsobject_is_equal));
     objc.add_instance_method("NSObject", "hash", MethodImp::Host(hm_nsobject_hash));
     objc.add_instance_method(
@@ -2536,4 +2880,110 @@ pub fn init(env: &mut Environment) {
     unsafe { crate::guest_zero(empty_cache, 32) };
     env.register_hle_variable("__objc_empty_cache", empty_cache);
     env.register_hle_variable("__objc_empty_vtable", empty_cache);
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::*;
+    use crate::state;
+    use i2d64_core::memory::{PROT_READ, PROT_WRITE};
+
+    /// Reserve a fresh two-page guest region and make it writable. The
+    /// reservation never clobbers an existing host mapping (it is placed
+    /// with MAP_FIXED_NOREPLACE and walks to a free stride if the hint is
+    /// taken), which keeps the test safe on busy runners.
+    fn scratch_region(env: &mut Environment) -> GuestUSize {
+        let base = env
+            .memory
+            .reserve(0x2000, 0x1000, 0x2000_0000, "protocol-test")
+            .expect("reserve scratch region");
+        env.memory
+            .protect(base, 0x2000, PROT_READ | PROT_WRITE)
+            .expect("make scratch region writable");
+        base
+    }
+
+    /// Plant a `protocol_t` whose `mangledName` (offset 8) is `name` in a
+    /// freshly reserved region. Real protocol objects live in the image's
+    /// `__objc_protolist`, so the strings they point at are in mapped guest
+    /// memory — the test mirrors that.
+    fn fake_protocol(env: &mut Environment, name: &str) -> GuestUSize {
+        let base = scratch_region(env);
+        let name_ptr = base;
+        let mut text = name.as_bytes().to_vec();
+        text.push(0);
+        unsafe { crate::guest_write(name_ptr, &text) };
+        let protocol = base + 0x1000;
+        unsafe { guest_write_u64(protocol + 8, name_ptr) };
+        protocol
+    }
+
+    #[test]
+    fn protocol_name_reads_the_mangled_name_field() {
+        let mut env = Environment::new(Default::default());
+        let protocol = fake_protocol(&mut env, "FIRLibrary");
+        assert_eq!(
+            guest_protocol_name(&env, protocol).as_deref(),
+            Some("FIRLibrary")
+        );
+        assert_eq!(guest_protocol_name(&env, 0), None);
+    }
+
+    #[test]
+    fn conforms_to_protocol_follows_the_class_metadata() {
+        let mut env = Environment::new(Default::default());
+        let protocol = fake_protocol(&mut env, "FIRLibrary");
+        let other = fake_protocol(&mut env, "NSCopying");
+
+        // A guest class that lists FIRLibrary in its `class_ro_t` protocols.
+        let instance = state(&mut env).objc.alloc_object("FIRExperimentController");
+        {
+            let record = state(&mut env)
+                .objc
+                .classes
+                .get_mut("FIRExperimentController")
+                .expect("class registered by alloc_object");
+            record.protocols = vec!["FIRLibrary".to_string()];
+            record.from_guest_image = true;
+        }
+
+        let mut regs = Regs::new();
+        regs.x[2] = protocol;
+        hm_nsobject_conforms_to_protocol(&mut env, &mut regs, instance, "conformsToProtocol:");
+        assert_eq!(regs.x[0], 1, "FIRExperimentController conforms to FIRLibrary");
+
+        regs.x[2] = other;
+        hm_nsobject_conforms_to_protocol(&mut env, &mut regs, instance, "conformsToProtocol:");
+        assert_eq!(regs.x[0], 0, "FIRLibrary does not imply NSCopying");
+
+        // HLE-synthesised classes expose no metadata: stay permissive so
+        // framework precondition checks do not raise spurious exceptions.
+        let nsstring = state(&mut env).objc.alloc_object("NSString");
+        regs.x[2] = other;
+        hm_nsobject_conforms_to_protocol(&mut env, &mut regs, nsstring, "conformsToProtocol:");
+        assert_eq!(regs.x[0], 1);
+    }
+
+    #[test]
+    fn class_conforms_to_protocol_reports_for_class_objects() {
+        let mut env = Environment::new(Default::default());
+        let protocol = fake_protocol(&mut env, "FIRLibrary");
+        let cls_ptr = state(&mut env)
+            .objc
+            .ensure_class("FIRExperimentController2", Some("NSObject"));
+        {
+            let record = state(&mut env)
+                .objc
+                .classes
+                .get_mut("FIRExperimentController2")
+                .expect("class registered");
+            record.protocols = vec!["FIRLibrary".to_string()];
+            record.from_guest_image = true;
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = cls_ptr;
+        regs.x[1] = protocol;
+        s_class_conformsToProtocol(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+    }
 }

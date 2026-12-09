@@ -15,6 +15,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Rust-gear launcher icon (adaptive icon + legacy densities).
 - JNI bridge (`NativeBridge`) exposing scan/inspect/settings/logs to the UI.
 
+### Fixed
+
+- `_availability_version_check` and the compiler-rt entry points that call it
+  (`__isPlatformVersionAtLeast`, `__isOSVersionAtLeast`,
+  `__isPlatformOrVariantPlatformVersionAtLeast`) are implemented in
+  `crates/i2d64-hle/src/availability.rs`. Swift's `#available` and Clang's
+  `@available` / `__builtin_available` answer from the emulated OS version
+  instead of stopping the run (reported with My Talking Tom, which crashed in
+  AppLovinSDK before drawing a frame).
+- `UIDevice.systemVersion`, `NSProcessInfo.operatingSystemVersion`,
+  `-isOperatingSystemAtLeastVersion:` and `operatingSystemVersionString` all
+  read `Settings::ios_version`, so an app cannot be told two different OS
+  versions depending on how it asks.
+- `_asl_set_filter` (and the rest of the Darwin ASL client API) is now a real
+  implementation in `crates/i2d64-hle` instead of a missing symbol. Google
+  Utilities calls it right after `asl_open`, so Firebase-initialising apps
+  (reported with Subway Surfers 2014) used to stop in
+  `GULLoggerInitializeASL`. Clients now carry a per-handle filter mask,
+  `asl_log`/`asl_vlog` drop messages the mask filters out, and `asl_new`
+  hands out distinct message handles.
+- `-[NSObject conformsToProtocol:]` / `+[NSObject conformsToProtocol:]` and
+  `class_conformsToProtocol` answer from real guest metadata: the loader now
+  reads `class_ro_t.baseProtocols` for every `__objc_classlist` class, so
+  `[FIRExperimentController conformsToProtocol:@protocol(FIRLibrary)]` is
+  `YES` and Firebase no longer raises `NSInvalidArgumentException` during
+  component registration. Protocol inheritance is followed too
+  (`protocol_t.protocols`, six levels deep), so a class conforming to
+  `P2 <SMAAdLoaderPlugin>` answers `YES` for the parent protocol and AppLovin's
+  ad-loader scan stops skipping it.
+- `protocol_getName` reads `protocol_t.mangledName` (offset 8) instead of the
+  class name, and `protocol_conformsToProtocol` exists.
+- `+[NSException raise:format:]`, `+raise:format:arguments:`,
+  `exceptionWithName:reason:userInfo:`, `-raise`, `-name`, `-reason` and
+  `-userInfo` are implemented: since the HLE has no Objective-C unwinder, a
+  raise is reported through the log with its formatted reason instead of
+  silently returning 0.
+
 ### Changed
 
 - CI now publishes the debug APK as a direct download on the rolling
