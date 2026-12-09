@@ -241,10 +241,7 @@ fn cpp_wait(env: &mut Environment, regs: &mut Regs) {
 
 fn cpp_timedwait(env: &mut Environment, regs: &mut Regs) {
     let mutex = unsafe { guest_read_u64(regs.x[1]) };
-    let ns = regs
-        .arg_i64(2)
-        .saturating_sub(crate::libc::virtual_time_offset_ns() as i64)
-        .max(0);
+    let ns = regs.arg_i64(2).max(0);
     let deadline = libc::timespec {
         tv_sec: (ns / 1_000_000_000) as libc::time_t,
         tv_nsec: (ns % 1_000_000_000) as libc::c_long,

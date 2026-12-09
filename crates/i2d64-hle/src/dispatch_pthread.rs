@@ -417,7 +417,6 @@ pub fn s_pthread_getspecific(env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_pthread_ok(_env: &mut Environment, regs: &mut Regs) {
-    crate::libc::advance_virtual_time_ns(1_000_000);
     regs.set_ret_int(0);
 }
 
@@ -1316,8 +1315,7 @@ pub fn s_libcpp_chrono_now(_env: &mut Environment, regs: &mut Regs) {
     let ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(1_730_000_000_000_000_000)
-        .wrapping_add(crate::libc::virtual_time_offset_ns());
+        .unwrap_or(1_730_000_000_000_000_000);
     regs.set_ret_int(ns);
 }
 
@@ -2491,7 +2489,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         // std::__1::chrono / thread / __next_prime / random_device
         (
             "_ZNSt3__16chrono12steady_clock3nowEv",
-            s_libcpp_chrono_now,
+            crate::libc::s_mach_absolute_time,
         ),
         (
             "_ZNSt3__16chrono12system_clock3nowEv",

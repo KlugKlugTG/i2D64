@@ -3389,7 +3389,6 @@ pub fn run_interactive_loop(env: &mut Environment) {
             continue;
         }
         let frame_start = Instant::now();
-        crate::libc::advance_virtual_time_ns(16_666_667);
 
         // 1. Process touch events from Android screen.
         let touches: Vec<TouchInput> = display_buffer()
