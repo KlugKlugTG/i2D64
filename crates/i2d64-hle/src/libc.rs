@@ -179,6 +179,8 @@ pub struct LibcState {
     pub ignored_aborts: u32,
     passwd: Option<(Box<DarwinPasswd>, CString)>,
     locales: HashMap<GuestUSize, usize>,
+    /// Live `CCCryptor` states (handle -> streaming cipher).
+    pub cc_cryptors: HashMap<GuestUSize, Box<crate::crypto::CryptorState>>,
 }
 
 impl LibcState {
@@ -226,6 +228,7 @@ impl LibcState {
             ignored_aborts: 0,
             passwd: None,
             locales: HashMap::new(),
+            cc_cryptors: HashMap::new(),
         }
     }
 
@@ -2134,6 +2137,29 @@ fn s_time(_env: &mut Environment, regs: &mut Regs) {
         unsafe { crate::guest_write_u64(out, secs as u64) };
     }
     regs.set_ret_i64(secs);
+}
+
+/// `int ftime(struct timeb *tp)` (legacy BSD `sys/timeb.h`). The 16-byte
+/// `struct timeb` is `{time_t time @0; unsigned short millitm @8;
+/// short timezone @10; short dstflag @12}`. `timezone` follows the same
+/// minutes-west convention as `gettimeofday`; `dstflag` is always 0
+/// (modern systems no longer track DST rules).
+fn s_ftime(env: &mut Environment, regs: &mut Regs) {
+    let out = regs.arg_int(0);
+    let (secs, nsec) = now_unix();
+    if out != 0 {
+        let minutes_west = -(state(env).libc.tz_offset_secs / 60) as i32;
+        // SAFETY: struct timeb cells per contract.
+        unsafe {
+            crate::guest_write_u64(out, secs as u64);
+            crate::guest_write_u32(
+                out + 8,
+                ((nsec / 1_000_000) as u32 & 0xffff) | ((minutes_west as u32 & 0xffff) << 16),
+            );
+            crate::guest_write_u32(out + 12, 0); // dstflag + padding
+        }
+    }
+    regs.set_ret_i64(0);
 }
 
 fn s_clock(_env: &mut Environment, regs: &mut Regs) {
@@ -10463,24 +10489,6 @@ fn s_CC_SHA256(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(md_ptr);
 }
 
-fn s_CCCrypt(_env: &mut Environment, regs: &mut Regs) {
-    let data_in = regs.arg_int(6);
-    let data_in_len = (regs.arg_int(7) as usize).min(16 * 1024 * 1024);
-    let data_out = regs.arg_int(8);
-    let data_out_avail = regs.arg_int(9) as usize;
-    let data_out_moved = regs.arg_int(10);
-    let copy_len = data_in_len.min(data_out_avail);
-    if data_in >= 0x1000 && data_out >= 0x1000 && copy_len > 0 {
-        unsafe {
-            std::ptr::copy(data_in as *const u8, data_out as *mut u8, copy_len);
-        }
-    }
-    if data_out_moved >= 0x1000 {
-        unsafe { crate::guest_write_u64(data_out_moved, copy_len as u64) };
-    }
-    regs.set_ret_i32(0); // kCCSuccess
-}
-
 // ---- SQLite3 (`libsqlite3.dylib`) ----------------------------------------------
 
 fn s_sqlite3_open(_env: &mut Environment, regs: &mut Regs) {
@@ -11093,6 +11101,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("sysctlnametomib", s_sysctlnametomib));
     table.push(("system", s_system));
     table.push(("telldir", s_telldir));
+    table.push(("ftime", s_ftime));
     table.push(("time", s_time));
     table.push(("timegm", s_timegm));
     table.push(("times", s_times));
@@ -11357,11 +11366,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("CCHmacInit", s_asl_noop));
     table.push(("CCHmacUpdate", s_asl_noop));
     table.push(("CCHmacFinal", s_asl_noop));
-    table.push(("CCCrypt", s_CCCrypt));
-    table.push(("CCCryptorCreate", s_asl_noop));
-    table.push(("CCCryptorUpdate", s_asl_noop));
-    table.push(("CCCryptorFinal", s_asl_noop));
-    table.push(("CCCryptorRelease", s_asl_noop));
+    // CCCrypt / CCCryptor* are registered by `crate::crypto`.
     table.push(("CCKeyDerivationPBKDF", s_asl_noop));
     table.push(("CCRandomGenerateBytes", s_arc4random_buf));
     // SQLite3
@@ -11827,5 +11832,24 @@ mod abort_policy_tests {
             s_abort(&mut env, &mut regs);
         }));
         assert!(stopped.is_err(), "the budget must eventually stop the run");
+    }
+}
+
+#[cfg(test)]
+mod timeb_tests {
+    use super::*;
+
+    #[test]
+    fn ftime_fills_timeb_fields() {
+        let mut env = Environment::new(i2d64_core::settings::Settings::default());
+        let mut buf = [0u8; 16];
+        let mut regs = Regs::new();
+        regs.x[0] = buf.as_mut_ptr() as u64;
+        s_ftime(&mut env, &mut regs);
+        let time = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+        assert!(time > 1_600_000_000); // plausible wall-clock seconds
+        let millitm = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+        assert!(millitm < 1000);
+        assert_eq!(regs.x[0], 0); // ftime returns 0
     }
 }

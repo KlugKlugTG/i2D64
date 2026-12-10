@@ -66,6 +66,41 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `__strncpy_chk`), which Geometry Dash World reaches through `__strcat_chk`.
   Each one compares the finished length against the caller's `destlen` and stops
   with a capacity report instead of scribbling past the buffer.
+- libc++ numeric facets for the classic locale: `num_put<char,
+  ostreambuf_iterator<char>>` formats integers, bools, pointers, `double` and
+  `long double` honouring the `ios_base` fmtflags (dec/hex/oct, showbase/showpos,
+  width with fill and adjust field, fixed/scientific/default float format),
+  `num_get<char, istreambuf_iterator<char>>` parses them back (terminator
+  characters stay in the stream), and `numpunct<char>` supplies the classic
+  `.`/`,`/`""`/`"true"`/`"false"` answers. `locale::use_facet` builds these on
+  first use — reported with Minecraft 1.17, which stopped on
+  `use_facet requested an unsupported facet` during startup.
+- `ftime(3)` fills `struct timeb` (`time`, `millitm`, minutes-west `timezone`,
+  zero `dstflag`), reported with Geometry Jump stopping on the missing `_ftime`
+  symbol.
+- The `std::__1::locale` bundle around `name()`: `locale::classic()` returns the
+  shared classic-locale object, `locale::global()` installs nothing and returns
+  the previous global locale through `x8` sret, the `locale(const char*)` and
+  `locale(const locale&, const char*, int)` constructors are accepted, and
+  `operator==`/`operator!=` compare every emulated locale as the classic locale.
+- Real GCD and POSIX counting semaphores: `dispatch_semaphore_create`/`_wait`/
+  `_signal` and `dispatch_group_enter`/`_leave`/`_wait`/`_notify` block and wake
+  through a proper counter + condvar (with the guest-wide lock released while
+  waiting), and the POSIX `sem_init`/`sem_destroy`/`sem_wait`/`sem_trywait`/
+  `sem_timedwait`/`sem_post`/`sem_getvalue` family is implemented over the same
+  primitive (`sem_t` is a pointer on Darwin).
+- Android-side `pthread_rwlock_*` (real bionic read-write locks) and
+  `pthread_cond_timedwait_relative_np` (relative-deadline condvar waits).
+- **Audio output**: PCM rendered by the guest's `AudioUnit`/AUGraph render
+  callbacks (44.1 kHz stereo s16) is now streamed to an Android `AudioTrack`
+  (USAGE_GAME) through a new `nativePullAudio` channel, so games can finally be
+  heard. The ring is capped at ~0.5 s to keep latency bounded.
+- **Soft keyboard**: `becomeFirstResponder`/`resignFirstResponder` on
+  `UIView`/`UITextField`/`UITextView`/`UIControl` show and hide the Android
+  IME over a hidden input field. Typed characters are delivered to the guest
+  first responder through `UIKeyInput` (`insertText:`/`deleteBackward`), and
+  emulated `UITextField`/`UITextView` also provide `text`/`setText:`/
+  `hasText` with a backing text buffer.
 
 - `Settings::ignore_guest_abort` (Settings → Execution Policy → "Ignore Guest
   abort()"): a guest `abort()` or `raise(SIGABRT)` is logged and returned from
@@ -77,6 +112,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `__cxa_throw` reports the real thrown type again: the Itanium `type_info`
+  layout is `{vptr @ +0, name pointer @ +8}`, but the name was read from
+  offset 0, so C++ exceptions were announced as garbage such as
+  `guest threw a C++ exception: øô`.
+- `locale::use_facet` for an unknown `locale::facet` subclass (collate,
+  time_get, wide-character facets, ...) returns an empty facet and logs which
+  `id` symbol was requested instead of stopping the run, and the `num_put` /
+  `num_get` / `numpunct<char>` ids are registered at distinct addresses —
+  they shared one dummy object with `cout`/`cin`/`nothrow`, which made
+  `use_facet` unable to tell them apart.
+- System counter reads (`mrs xN, cntpct_el0` / `cntvct_el0` / `cntfrq_el0`) are
+  now patched at load time like the TLS reads, and the SIGILL recovery emulates
+  them as a backstop: many devices trap EL0 counter access, so guest code
+  reading the ARM64 timers died with `SIGILL (Illegal Instruction)` — reported
+  with Minecraft 1.17 (crash in `HttpClient` at `_HCHttpCallGetRequestUrl`,
+  opcode `0xd53be020` = `mrs x0, cntpct_el0`). The counters report
+  `CLOCK_MONOTONIC` nanoseconds at a 1 GHz emulated frequency, consistent with
+  the `mach_absolute_time` HLE and with code that pairs the counter with
+  `cntfrq_el0`.
 - `abort()` now explains itself: the guest's last stderr lines are folded into
   the crash report, and `__cxa_throw` stops the run with the thrown
   `typeinfo`/object addresses instead of returning as if the throw had
@@ -118,6 +172,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `-userInfo` are implemented: since the HLE has no Objective-C unwinder, a
   raise is reported through the log with its formatted reason instead of
   silently returning 0.
+- `std::__1::locale::name()` (missing `__ZNKSt3__16locale4nameEv`, reported with
+  Minecraft 1.17) now returns the classic-locale name `"C"` through the `x8`
+  sret `std::string`. The auto-stub faked a 0 return and never wrote the sret
+  slot, so the caller read a garbage string and failed its archive check with
+  `Unrecognized compressed archive: {0}`.
+- `dispatch_semaphore_wait`/`_signal` and `dispatch_group_wait` were no-ops that
+  returned success immediately: games waiting for a render/audio thread on a GCD
+  semaphore spun at full speed around an empty queue (stuck at 0 fps with 0 draw
+  calls while still "running"). POSIX `sem_*` was missing entirely and got the
+  same busy-loop from the auto-stub. They now block properly.
+- `dispatch_time` resolves `DISPATCH_TIME_NOW` against the monotonic clock
+  instead of adding to zero, so relative timer deadlines are real absolute
+  deadlines and semaphore/group waits expire at the right time.
+- The `numpunct<char>` member symbols were registered with wrong Itanium length
+  prefixes (`11decimal_point`, `12thousands_sep`, `7grouping`, `8falsename`);
+  they now use the correct manglings.
 
 ### Changed
 

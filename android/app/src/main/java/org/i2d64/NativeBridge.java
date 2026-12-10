@@ -196,6 +196,32 @@ public final class NativeBridge {
         }
     }
 
+    /** Copy rendered guest PCM (stereo s16, 44.1 kHz) into {@code dst}. */
+    public static int pullAudio(short[] dst) {
+        if (!LOADED || dst == null) return 0;
+        try {
+            return nativePullAudio(dst, dst.length);
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** Characters typed on the soft keyboard (delivered to the guest). */
+    public static void keyboardInput(String text) {
+        if (!LOADED || text == null || text.isEmpty()) return;
+        try {
+            nativeKeyboardInput(text);
+        } catch (Throwable ignored) {}
+    }
+
+    /** Request {@code count} backspaces on the guest first responder. */
+    public static void keyboardBackspace(int count) {
+        if (!LOADED || count <= 0) return;
+        try {
+            nativeKeyboardBackspace(count);
+        } catch (Throwable ignored) {}
+    }
+
     public static void glSurfaceCreated() {
         if (!LOADED) return;
         try {
@@ -258,6 +284,12 @@ public final class NativeBridge {
     public static native String nativePollCrashReport();
 
     public static native String nativePollAudioCommand();
+
+    private static native int nativePullAudio(short[] dst, int maxSamples);
+
+    private static native void nativeKeyboardInput(String text);
+
+    private static native void nativeKeyboardBackspace(int count);
 
     public static native void nativeGlSurfaceCreated();
 

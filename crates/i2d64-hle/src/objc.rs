@@ -2245,7 +2245,7 @@ fn hm_nsobject_conforms_to_protocol(
 /// Text of an `NSString` argument (literals, HLE-allocated strings) or,
 /// failing that, of a plain C string. Exception names and formats are
 /// object pointers, so treating them as `char *` would print garbage.
-fn nsstring_or_cstring(env: &mut Environment, ptr: GuestUSize) -> Option<String> {
+pub fn nsstring_or_cstring(env: &mut Environment, ptr: GuestUSize) -> Option<String> {
     if ptr < 0x10000 {
         return None;
     }

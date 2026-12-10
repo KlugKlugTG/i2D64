@@ -206,10 +206,22 @@ fn push_ring(ring: &mut VecDeque<String>, capacity: usize, value: String) {
 
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
 
+/// Fast-path flags: `debug_enabled`/`record_call` are called on very hot
+/// paths (every objc_msgSend debug probe, every HLE call). When nothing is
+/// enabled these atomics answer in a load instead of a mutex acquisition.
+static DEBUG_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRACE_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Install the global logger. Calling again replaces the configuration
 /// (and re-opens the log file), which is what the Android shell wants
 /// when settings change between runs.
 pub fn init(config: Config) {
+    let trace_any = config.trace_hle_calls || config.trace_transitions;
+    let debug_any = config
+        .level
+        .map(|min| Level::Debug <= min)
+        .unwrap_or(false)
+        || !config.debug_modules.is_empty();
     let mut guard = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_mut() {
         if config.log_file != existing.config.log_file {
@@ -221,6 +233,8 @@ pub fn init(config: Config) {
     } else {
         *guard = Some(Logger::new(config));
     }
+    DEBUG_ANY.store(debug_any, std::sync::atomic::Ordering::Relaxed);
+    TRACE_ANY.store(trace_any, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn with_logger<R>(f: impl FnOnce(&mut Logger) -> R) -> Option<R> {
@@ -245,11 +259,27 @@ pub fn emit(level: Level, module_path: &str, message: String) {
 /// Implementation detail of `log_dbg!`.
 #[doc(hidden)]
 pub fn debug_enabled(module_path: &str) -> bool {
+    if !DEBUG_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
     with_logger(|logger| logger.module_debug_enabled(module_path)).unwrap_or(false)
+}
+
+/// Monotonic guest->host call counter — liveness signal for the boot
+/// watchdog (a busy-but-slow Unity boot is alive; a frozen one is not).
+static CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total HLE/syscall entries observed this process.
+pub fn call_count() -> u64 {
+    CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Record one traced guest->host call (symbol name + guest caller).
 pub fn record_call(description: String) {
+    CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let _ = with_logger(|logger| {
         if logger.config.trace_hle_calls || logger.config.trace_transitions {
             if !logger.last_call.is_empty() && logger.last_call == description {

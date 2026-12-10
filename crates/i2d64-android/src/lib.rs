@@ -1604,7 +1604,8 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionProgress(
     let stage = SESSION_STAGE.load(Ordering::Relaxed);
     let completed = SESSION_FRAME_PROGRESS.load(Ordering::Relaxed);
     let presented = SESSION_GUEST_PRESENTED.load(Ordering::Acquire) as u8;
-    to_jstring(&mut env, &format!("{stage} {completed} {presented}"))
+    let activity = i2d64_log::call_count();
+    to_jstring(&mut env, &format!("{stage} {completed} {presented} {activity}"))
 }
 
 #[no_mangle]
@@ -1764,12 +1765,63 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativePollAudioCommand(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
+    // Drain keyboard commands first (latency-critical, low volume), then
+    // audio commands. This single command channel carries both — the Java
+    // side dispatches "KBSHOW"/"KBHIDE"/"STOP"/"VOLUME" from one poll.
+    // Blocking lock: a contended `try_lock` here used to drop commands.
     let cmd = display_buffer()
-        .try_lock()
-        .ok()
-        .and_then(|mut fb| fb.audio_commands.pop_front())
+        .lock()
+        .map(|mut fb| {
+            fb.keyboard_commands
+                .pop_front()
+                .or_else(|| fb.audio_commands.pop_front())
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     to_jstring(&mut env, &cmd)
+}
+
+/// Copy rendered guest PCM (interleaved stereo s16, 44.1 kHz) into the Java
+/// `short[]` buffer. Silent samples are zero-filled so the AudioTrack sees a
+/// continuous stream. Returns the number of samples written.
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativePullAudio(
+    mut env: JNIEnv,
+    _class: JClass,
+    dst: jni::sys::jshortArray,
+    max_samples: jint,
+) -> jint {
+    use jni::objects::JShortArray;
+    if dst.is_null() || max_samples <= 0 {
+        return 0;
+    }
+    let n = (max_samples as usize).min(16_384);
+    let mut samples = vec![0i16; n];
+    i2d64_hle::metal_vk::pull_audio_pcm(&mut samples);
+    let arr = unsafe { JShortArray::from_raw(dst) };
+    if env.set_short_array_region(&arr, 0, &samples).is_err() {
+        return 0;
+    }
+    n as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeKeyboardInput(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) {
+    let text = from_jstring(&mut env, &text);
+    i2d64_hle::metal_vk::keyboard_input(&text);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_i2d64_NativeBridge_nativeKeyboardBackspace(
+    _env: JNIEnv,
+    _class: JClass,
+    count: jint,
+) {
+    i2d64_hle::metal_vk::keyboard_backspace(count.max(0) as u32);
 }
 
 pub fn default_library_dir(base: PathBuf) -> PathBuf {

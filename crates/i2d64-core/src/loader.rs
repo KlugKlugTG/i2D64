@@ -237,6 +237,18 @@ impl LoaderResolver<'_> {
         if let Some(stub) = self.env.host_stub_for_symbol(symbol) {
             return Ok(stub);
         }
+        // Symbol-family resolver: the HLE layer can map whole families of
+        // mangled names (every `std::string` operator+ overload, for
+        // example) onto one real implementation before anything becomes a
+        // dead return-0 stub.
+        if let Some(hook) = self.env.on_missing_symbol_fn {
+            if let Some(handler) = hook(symbol) {
+                let index = self.env.dyld.register(symbol, handler);
+                if let Some(stub) = self.env.host_stub_for_index(index) {
+                    return Ok(stub);
+                }
+            }
+        }
         // Dynamic HLE data symbols (_OBJC_CLASS_$_*, _OBJC_METACLASS_$_*,
         // _OBJC_IVAR_$_*, C++ vtables/typeinfo, and constant NSString keys).
         if let Some(hook) = self.env.on_resolve_hle_variable {
@@ -1030,6 +1042,7 @@ fn patch_image(
 
     let mut high_pool: Option<(GuestUSize, TrampolinePool)> = None;
     let mut tls_count = 0usize;
+    let mut counter_count = 0usize;
     let mut syscall_count = 0usize;
 
     for (addr, kind) in all_sites {
@@ -1088,12 +1101,13 @@ fn patch_image(
         }
         match kind {
             PatchKind::TlsRead { .. } => tls_count += 1,
+            PatchKind::CounterRead { .. } => counter_count += 1,
             PatchKind::Syscall => syscall_count += 1,
         }
     }
     log_info!(
-        "patched {} sites ({tls_count} TLS, {syscall_count} syscall) in {}",
-        tls_count + syscall_count,
+        "patched {} sites ({tls_count} TLS, {counter_count} counter, {syscall_count} syscall) in {}",
+        tls_count + counter_count + syscall_count,
         env.images[image_index].name
     );
     pool.flush();

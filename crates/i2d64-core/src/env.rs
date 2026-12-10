@@ -323,6 +323,11 @@ pub struct Environment {
     /// Called by the loader when a data/class symbol might be dynamically
     /// synthesized by the HLE layer (e.g. `_OBJC_CLASS_$_*`, `_NS*`).
     pub on_resolve_hle_variable: Option<fn(&mut Environment, &str) -> Option<GuestUSize>>,
+    /// Called by the loader when a *function* symbol is about to become a
+    /// return-0 missing-symbol stub. Lets the HLE layer whole families of
+    /// mangled names (all `std::string` operator+ overloads, for example)
+    /// route to one real implementation instead of dying stub by stub.
+    pub on_missing_symbol_fn: Option<fn(&str) -> Option<HostFn>>,
     /// Pending guest stop captured inside `dispatch_from_asm` when
     /// escaping an active `i2d64_call_guest_asm` frame without unwinding
     /// across assembly/Mach-O frames.
@@ -376,6 +381,7 @@ impl Environment {
             syscall_fn: None,
             on_image_loaded: None,
             on_resolve_hle_variable: None,
+            on_missing_symbol_fn: None,
             pending_stop: Mutex::new(HashMap::new()),
             threads: ThreadManager::new(),
             sandbox_root: std::env::temp_dir(),
@@ -556,6 +562,11 @@ impl Environment {
                 let tls = self.threads.current_tls_base();
                 if (rt as usize) < 31 {
                     regs.x[rt as usize] = tls;
+                }
+            }
+            PatchKind::CounterRead { rt, reg } => {
+                if (rt as usize) < 31 {
+                    regs.x[rt as usize] = crate::patcher::emulated_counter_value(reg);
                 }
             }
         }
