@@ -236,8 +236,15 @@ public final class EmulatorActivity extends Activity {
         hiddenInput.setTextColor(0);
         hiddenInput.setCursorVisible(false);
         hiddenInput.setSingleLine(true);
+        hiddenInput.setAlpha(0f); // invisible but fully laid out (2x2px views get ignored by some IMEs)
+        hiddenInput.setFocusable(true);
+        hiddenInput.setFocusableInTouchMode(true);
+        hiddenInput.setClickable(true);
+        hiddenInput.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        hiddenInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         hiddenInput.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(2, 2);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(100, 100);
         lp.gravity = Gravity.TOP | Gravity.START;
         root.addView(hiddenInput, lp);
         hiddenInput.addTextChangedListener(new TextWatcher() {
@@ -273,7 +280,15 @@ public final class EmulatorActivity extends Activity {
         runOnUiThread(() -> {
             if (hiddenInput == null) return;
             hiddenInput.requestFocus();
-            if (imm != null) imm.showSoftInput(hiddenInput, InputMethodManager.SHOW_IMPLICIT);
+            boolean shown = false;
+            if (imm != null) {
+                shown = imm.showSoftInput(hiddenInput, InputMethodManager.SHOW_IMPLICIT);
+                if (!shown) {
+                    // Some IMEs ignore SHOW_IMPLICIT; SHOW_FORCED always raises the keyboard.
+                    imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, InputMethodManager.HIDE_IMPLICIT_ONLY);
+                    shown = true;
+                }
+            }
         });
     }
 
@@ -326,6 +341,8 @@ public final class EmulatorActivity extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         Ui.applyImmersiveFullscreen(getWindow());
+        // The keyboard must never resize/pan the GL surface.
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
         SettingsScreen.loadPersisted(this);
         configureHighRefreshRateAndVsync();
 

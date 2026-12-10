@@ -1760,10 +1760,18 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativePollAudioCommand(
     mut env: JNIEnv,
     _class: JClass,
 ) -> jstring {
+    // Drain keyboard commands first (latency-critical, low volume), then
+    // audio commands. This single command channel carries both — the Java
+    // side dispatches "KBSHOW"/"KBHIDE"/"STOP"/"VOLUME" from one poll.
+    // Blocking lock: a contended `try_lock` here used to drop commands.
     let cmd = display_buffer()
-        .try_lock()
-        .ok()
-        .and_then(|mut fb| fb.audio_commands.pop_front())
+        .lock()
+        .map(|mut fb| {
+            fb.keyboard_commands
+                .pop_front()
+                .or_else(|| fb.audio_commands.pop_front())
+                .unwrap_or_default()
+        })
         .unwrap_or_default();
     to_jstring(&mut env, &cmd)
 }

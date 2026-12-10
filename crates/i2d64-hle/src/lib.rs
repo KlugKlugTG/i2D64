@@ -35,7 +35,9 @@ use i2d64_core::memory::DARWIN_EINVAL;
 
 pub mod availability;
 mod darwin_math;
+pub mod crypto;
 pub mod dispatch_pthread;
+pub mod extra_apis;
 pub mod foundation;
 pub mod libc;
 mod legacy_nib;
@@ -305,6 +307,8 @@ pub fn register_all(env: &mut Environment) {
     let _ = state(env);
     let mut tables: Vec<(&'static str, i2d64_core::abi::HostFn)> = Vec::new();
     libc::register(&mut tables);
+    crypto::register(&mut tables);
+    extra_apis::register(&mut tables);
     availability::register(&mut tables);
     darwin_math::register(&mut tables);
     objc::register(&mut tables);

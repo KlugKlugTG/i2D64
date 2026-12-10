@@ -466,6 +466,33 @@ pub struct GlVertexAttrib {
     pub buffer: u32,
 }
 
+/// One AudioQueue output queue created by `AudioQueueNewOutput`.
+#[derive(Clone)]
+pub struct AudioQueueState {
+    pub callback: GuestUSize,
+    pub user_data: GuestUSize,
+    /// Buffers currently enqueued by the guest, in order.
+    pub enqueued: VecDeque<GuestUSize>,
+    pub started: bool,
+}
+
+/// PCM uploaded to an OpenAL buffer with `alBufferData`.
+#[derive(Clone)]
+pub struct AlBufferData {
+    pub rate: u32,
+    pub channels: u16,
+    pub samples: Vec<i16>,
+}
+
+/// OpenAL source: attached / queued buffers plus play state.
+#[derive(Clone, Default)]
+pub struct AlSourceState {
+    pub buffer: u32,
+    pub queue: Vec<u32>,
+    pub playing: bool,
+    pub looping: bool,
+}
+
 pub struct GraphicsState {
     pub vk_info: VulkanBridgeInfo,
     pub mtl_device: GuestUSize,
@@ -511,6 +538,15 @@ pub struct GraphicsState {
     pub active_touches: HashMap<u32, GuestUSize>,
     pub audio_render_callbacks: Vec<(GuestUSize, GuestUSize)>,
     pub audio_io_buf: GuestUSize,
+    /// AudioQueue output queues (pull-model: we call the guest callback to
+    /// fill a buffer, then ship the PCM to the Android AudioTrack ring).
+    pub audio_queues: HashMap<GuestUSize, AudioQueueState>,
+    /// OpenAL buffer objects: raw PCM uploaded with `alBufferData`.
+    pub al_buffers: HashMap<u32, AlBufferData>,
+    /// OpenAL source objects.
+    pub al_sources: HashMap<u32, AlSourceState>,
+    /// Monotonic sample counter fed into `AudioTimeStamp`s.
+    pub audio_sample_time: u64,
     /// Object that currently owns the soft keyboard (`becomeFirstResponder`).
     pub first_responder: GuestUSize,
     /// Text stored by emulated `UITextField`/`UITextView` instances.
@@ -578,6 +614,10 @@ impl GraphicsState {
             active_touches: HashMap::new(),
             audio_render_callbacks: Vec::new(),
             audio_io_buf: 0,
+            audio_queues: HashMap::new(),
+            al_buffers: HashMap::new(),
+            al_sources: HashMap::new(),
+            audio_sample_time: 0,
             first_responder: 0,
             uitext_fields: HashMap::new(),
         }
@@ -3530,6 +3570,17 @@ pub fn run_interactive_loop(env: &mut Environment) {
 }
 
 fn tick_audio_callbacks(env: &mut Environment) {
+    // Pace production to consumption: once the ring holds ~100 ms of
+    // interleaved s16 samples, skip this frame's pulls entirely and let the
+    // AudioTrack drain it first. (Unpaced production filled the ring every
+    // frame and the cap silently dropped the newest samples — the thin,
+    // broken sound the user heard.)
+    if let Ok(fb) = display_buffer().try_lock() {
+        if fb.audio_pcm.len() > 12_000 {
+            return;
+        }
+    }
+    tick_audio_queues(env);
     let callbacks = crate::state(env).graphics.audio_render_callbacks.clone();
     if callbacks.is_empty() {
         return;
@@ -3563,6 +3614,15 @@ fn tick_audio_callbacks(env: &mut Environment) {
                 guest_write_u32(io_buf + 88, 2);
                 guest_write_u32(io_buf + 92, 2048);
                 guest_write_u64(io_buf + 96, io_buf + 128);
+                // AudioTimeStamp: mSampleTime, mHostTime, mFlags = kAudioTimeStampSampleTime|HostTime
+                let sample_time = crate::state(env).graphics.audio_sample_time;
+                let host_ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                guest_write_u64(io_buf, (sample_time as f64).to_bits());
+                guest_write_u64(io_buf + 8, host_ns);
+                guest_write_u32(io_buf + 56, 3);
             }
             let mut regs = Regs::new();
             regs.x[0] = ref_con;
@@ -3575,6 +3635,8 @@ fn tick_audio_callbacks(env: &mut Environment) {
             let _ = i2d64_core::abi::call_guest_function(env, proc_ptr, &mut regs, &[], stack_top);
         }
     }
+    crate::state(env).graphics.audio_sample_time =
+        crate::state(env).graphics.audio_sample_time.wrapping_add(512);
     // Ship the rendered PCM (512 stereo frames, s16le) to the Android
     // AudioTrack. Only the final callback's buffer is used; the ring is
     // capped at ~0.5 s so stale audio never builds up latency.
@@ -3591,11 +3653,75 @@ fn tick_audio_callbacks(env: &mut Environment) {
     }
 }
 
+/// Pull-model AudioQueue: hand the guest callback one enqueued buffer to
+/// fill, then ship its PCM into the playback ring.
+fn tick_audio_queues(env: &mut Environment) {
+    let mut jobs: Vec<(u64, u64, u64, u64)> = Vec::new();
+    {
+        let graphics = &mut crate::state(env).graphics;
+        for (&aq, queue) in graphics.audio_queues.iter_mut() {
+            if !queue.started {
+                continue;
+            }
+            if let Some(buffer) = queue.enqueued.pop_front() {
+                jobs.push((queue.callback, queue.user_data, aq, buffer));
+            }
+        }
+    }
+    for (callback, user_data, aq, buffer) in jobs {
+        if callback >= 0x10000 {
+            let mut regs = Regs::new();
+            regs.x[0] = user_data;
+            regs.x[1] = aq;
+            regs.x[2] = buffer;
+            let stack_top = env.threads.current_stack_top();
+            let _ =
+                i2d64_core::abi::call_guest_function(env, callback, &mut regs, &[], stack_top);
+        }
+        // AudioQueueBuffer: mAudioDataBytesCapacity@0, mAudioData@8, mAudioDataByteSize@16
+        let (data, filled) = unsafe {
+            (
+                guest_read_u64(buffer + 8),
+                guest_read_u32(buffer + 16) as usize,
+            )
+        };
+        if data >= 0x10000 && filled >= 2 {
+            let samples = filled.min(1 << 18) / 2;
+            if let Ok(mut fb) = display_buffer().try_lock() {
+                const RING_CAP: usize = 44_100;
+                for i in 0..samples {
+                    if fb.audio_pcm.len() + 2 > RING_CAP {
+                        break;
+                    }
+                    let s = unsafe { *(data as *const u16).add(i) } as i16;
+                    fb.audio_pcm.push_back(s);
+                }
+            }
+        }
+        unsafe { guest_write_u32(buffer + 16, 0) }; // consumed
+    }
+}
+
+/// Fire-and-forget PCM push for OpenAL buffer playback.
+fn push_pcm_samples(samples: &[i16]) {
+    if let Ok(mut fb) = display_buffer().try_lock() {
+        const RING_CAP: usize = 44_100;
+        for &s in samples {
+            if fb.audio_pcm.len() + 2 > RING_CAP {
+                break;
+            }
+            fb.audio_pcm.push_back(s);
+        }
+    }
+}
+
 /// Drain up to `out.len()` interleaved s16 samples of rendered guest audio
 /// into `out`; returns how many samples were written (the rest stays
 /// untouched for the caller to zero-fill).
 pub fn pull_audio_pcm(out: &mut [i16]) -> usize {
-    let Ok(mut fb) = display_buffer().try_lock() else {
+    // Blocking lock: a contended try_lock used to hand Java silence for the
+    // whole batch (audible dropout).
+    let Ok(mut fb) = display_buffer().lock() else {
         return 0;
     };
     let n = out.len().min(fb.audio_pcm.len());
@@ -3608,7 +3734,8 @@ pub fn pull_audio_pcm(out: &mut [i16]) -> usize {
 /// Characters typed on the Android soft keyboard. `'\u{08}'` requests one
 /// backspace on the guest first responder.
 pub fn keyboard_input(text: &str) {
-    if let Ok(mut fb) = display_buffer().try_lock() {
+    // Blocking lock: dropped chars are dropped input.
+    if let Ok(mut fb) = display_buffer().lock() {
         for ch in text.chars() {
             if fb.keyboard_text.len() < 512 {
                 fb.keyboard_text.push_back(ch);
@@ -3618,7 +3745,7 @@ pub fn keyboard_input(text: &str) {
 }
 
 pub fn keyboard_backspace(count: u32) {
-    if let Ok(mut fb) = display_buffer().try_lock() {
+    if let Ok(mut fb) = display_buffer().lock() {
         for _ in 0..count.min(64) {
             if fb.keyboard_text.len() < 512 {
                 fb.keyboard_text.push_back('\u{08}');
@@ -3631,7 +3758,7 @@ pub fn keyboard_backspace(count: u32) {
 /// (`UIKeyInput`: `insertText:` / `deleteBackward`).
 fn dispatch_keyboard_input(env: &mut Environment) {
     let events: Vec<char> = {
-        let Ok(mut fb) = display_buffer().try_lock() else {
+        let Ok(mut fb) = display_buffer().lock() else {
             return;
         };
         fb.keyboard_text.drain(..).collect()
@@ -4519,10 +4646,329 @@ pub fn s_AudioSessionGetPropertySize(_env: &mut Environment, regs: &mut Regs) {
 }
 
 pub fn s_alGetSourcei(_env: &mut Environment, regs: &mut Regs) {
-    let out_val = regs.arg_int(2);
+    let (source, param, out_val) = (regs.x[0] as u32, regs.x[1] as u32, regs.arg_int(2));
     if out_val >= 0x1000 {
-        // AL_STOPPED = 0x1014
-        unsafe { guest_write_u32(out_val, 0x1014) };
+        let graphics = &crate::state(_env).graphics;
+        let src = graphics.al_sources.get(&source);
+        let value = match param {
+            0x1010 => {
+                // AL_SOURCE_STATE
+                if src.map(|s| s.playing).unwrap_or(false) {
+                    0x1012
+                } else {
+                    0x1014
+                }
+            }
+            0x1015 => src.map(|s| s.queue.len() as u32).unwrap_or(0), // AL_BUFFERS_QUEUED
+            0x1016 => 0,                                             // AL_BUFFERS_PROCESSED
+            0x1007 => src.map(|s| s.looping as u32).unwrap_or(0),     // AL_LOOPING
+            _ => 0,
+        };
+        unsafe { guest_write_u32(out_val, value) };
+    }
+    regs.set_ret_int(0);
+}
+
+// ---- AudioQueue (pull model) -------------------------------------------
+
+fn audio_queue_create(env: &mut Environment, out_ptr: u64, callback: u64, user_data: u64) {
+    let handle = guest_malloc(8).to_bits();
+    if handle == 0 {
+        return;
+    }
+    unsafe { guest_write_u64(handle, 0x51_4155_4555_4500) }; // magic-ish tag
+    crate::state(env).graphics.audio_queues.insert(
+        handle,
+        AudioQueueState {
+            callback,
+            user_data,
+            enqueued: VecDeque::new(),
+            started: false,
+        },
+    );
+    if out_ptr >= 0x1000 {
+        unsafe { guest_write_u64(out_ptr, handle) };
+    }
+}
+
+/// `AudioQueueNewOutput(inFormat, inCallbackProc, inUserData, inRunLoop,
+/// inMode, inFlags, outAQ)`
+pub fn s_AudioQueueNewOutput(env: &mut Environment, regs: &mut Regs) {
+    audio_queue_create(env, regs.arg_int(6), regs.x[1], regs.x[2]);
+    regs.set_ret_int(0);
+}
+
+/// `AudioQueueNewOutputWithDispatchQueue(outAQ, inFormat, inCallbackProc,
+/// inUserData, inCallbackQueue, inFlags)`
+pub fn s_AudioQueueNewOutputDispatch(env: &mut Environment, regs: &mut Regs) {
+    audio_queue_create(env, regs.x[0], regs.x[2], regs.x[3]);
+    regs.set_ret_int(0);
+}
+
+/// `AudioQueueNewInput(inFormat, inCallbackProc, inUserData, inRunLoop,
+/// inMode, inFlags, outAQ)` — capture is unsupported; hand out a valid
+/// handle so callers proceed.
+pub fn s_AudioQueueNewInput(env: &mut Environment, regs: &mut Regs) {
+    audio_queue_create(env, regs.arg_int(6), 0, 0);
+    regs.set_ret_int(0);
+}
+
+/// `AudioQueueNewInputWithDispatchQueue(outAQ, ...)` variant.
+pub fn s_AudioQueueNewInputDispatch(env: &mut Environment, regs: &mut Regs) {
+    audio_queue_create(env, regs.x[0], 0, 0);
+    regs.set_ret_int(0);
+}
+
+/// `AudioQueueAllocateBuffer(inAQ, inBufferByteSize, outBuffer)`
+pub fn s_AudioQueueAllocateBuffer(env: &mut Environment, regs: &mut Regs) {
+    let size = regs.x[1].clamp(16, 1 << 20);
+    let buffer = guest_malloc(56).to_bits();
+    if buffer == 0 {
+        regs.set_ret_i32(-1);
+        return;
+    }
+    unsafe {
+        crate::guest_zero(buffer, 56);
+        let data = guest_malloc(size).to_bits();
+        guest_write_u32(buffer, size as u32); // mAudioDataBytesCapacity
+        guest_write_u64(buffer + 8, data); // mAudioData
+    }
+    if regs.x[2] >= 0x1000 {
+        unsafe { guest_write_u64(regs.x[2], buffer) };
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioQueueFreeBuffer(_env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// `AudioQueueEnqueueBuffer(inAQ, inBuffer, inNumPacketDescs, inPacketDescs)`
+pub fn s_AudioQueueEnqueueBuffer(env: &mut Environment, regs: &mut Regs) {
+    let (aq, buffer) = (regs.x[0], regs.x[1]);
+    if let Some(queue) = crate::state(env).graphics.audio_queues.get_mut(&aq) {
+        if !queue.enqueued.contains(&buffer) {
+            queue.enqueued.push_back(buffer);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioQueueStart(env: &mut Environment, regs: &mut Regs) {
+    if let Some(queue) = crate::state(env).graphics.audio_queues.get_mut(&regs.x[0]) {
+        queue.started = true;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioQueuePause(env: &mut Environment, regs: &mut Regs) {
+    if let Some(queue) = crate::state(env).graphics.audio_queues.get_mut(&regs.x[0]) {
+        queue.started = false;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioQueueStop(env: &mut Environment, regs: &mut Regs) {
+    if let Some(queue) = crate::state(env).graphics.audio_queues.get_mut(&regs.x[0]) {
+        queue.started = false;
+        queue.enqueued.clear();
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioQueueReset(env: &mut Environment, regs: &mut Regs) {
+    if let Some(queue) = crate::state(env).graphics.audio_queues.get_mut(&regs.x[0]) {
+        queue.enqueued.clear();
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_AudioQueueDispose(env: &mut Environment, regs: &mut Regs) {
+    crate::state(env).graphics.audio_queues.remove(&regs.x[0]);
+    regs.set_ret_int(0);
+}
+
+/// `AudioQueueGetCurrentTime(inAQ, inTimeline, outTimeline, outTimelineDiscontinuity)`
+pub fn s_AudioQueueGetCurrentTime(env: &mut Environment, regs: &mut Regs) {
+    let out_ts = regs.x[2];
+    if out_ts >= 0x1000 {
+        let sample_time = crate::state(env).graphics.audio_sample_time;
+        let host_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        unsafe {
+            crate::guest_zero(out_ts, 64);
+            guest_write_u64(out_ts, (sample_time as f64).to_bits());
+            guest_write_u64(out_ts + 8, host_ns);
+            guest_write_u32(out_ts + 56, 3);
+        }
+    }
+    if regs.x[3] >= 0x1000 {
+        unsafe { guest_write_u32(regs.x[3], 0) };
+    }
+    regs.set_ret_int(0);
+}
+
+// ---- OpenAL ------------------------------------------------------------
+
+/// `alBufferData(buffer, freq, format, data, size)` — store PCM converted
+/// to interleaved s16.
+pub fn s_alBufferData(_env: &mut Environment, regs: &mut Regs) {
+    let (buffer, freq, format, data, size) = (
+        regs.x[0] as u32,
+        regs.x[1] as u32,
+        regs.x[2] as u32,
+        regs.x[3],
+        regs.x[4] as usize,
+    );
+    if data < 0x10000 {
+        regs.set_ret_int(0);
+        return;
+    }
+    let (channels, bits) = match format {
+        0x1100 => (1u16, 8u16),  // AL_FORMAT_MONO8
+        0x1101 => (1, 16),       // AL_FORMAT_MONO16
+        0x1102 => (2, 8),        // AL_FORMAT_STEREO8
+        0x1103 => (2, 16),       // AL_FORMAT_STEREO16
+        _ => (2, 16),
+    };
+    let count = size.min(1 << 20) / (bits / 8) as usize;
+    let mut samples = Vec::with_capacity(count);
+    unsafe {
+        if bits == 16 {
+            for i in 0..count {
+                samples.push(*((data as *const u16).add(i)) as i16);
+            }
+        } else {
+            for i in 0..count {
+                samples.push((*((data as *const u8).add(i)) as i8 as i16) << 8);
+            }
+        }
+    }
+    crate::state(_env).graphics.al_buffers.insert(
+        buffer,
+        AlBufferData {
+            rate: freq,
+            channels,
+            samples,
+        },
+    );
+    regs.set_ret_int(0);
+}
+
+/// `alSourcei(source, param, value)` — AL_BUFFER attach + AL_LOOPING.
+pub fn s_alSourcei(env: &mut Environment, regs: &mut Regs) {
+    let (source_id, param, value) = (regs.x[0] as u32, regs.x[1] as u32, regs.x[2] as i64);
+    let mut source = crate::state(env)
+        .graphics
+        .al_sources
+        .get(&source_id)
+        .cloned()
+        .unwrap_or_default();
+    match param {
+        0x1009 => source.buffer = value as u32,  // AL_BUFFER
+        0x1007 => source.looping = value != 0,   // AL_LOOPING
+        0x1010 if value == 0x1014 => source.playing = false, // AL_STOPPED
+        0x1010 if value == 0x1013 => source.playing = true,  // AL_PLAYING
+        _ => {}
+    }
+    crate::state(env)
+        .graphics
+        .al_sources
+        .insert(source_id, source);
+    regs.set_ret_int(0);
+}
+
+pub fn s_alSourcef(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+/// `alSourceQueueBuffers(source, n, buffers)`
+pub fn s_alSourceQueueBuffers(env: &mut Environment, regs: &mut Regs) {
+    let (source, count, ptr) = (regs.x[0] as u32, regs.x[1].min(256) as usize, regs.x[2]);
+    let mut ids = Vec::with_capacity(count);
+    if ptr >= 0x1000 {
+        for i in 0..count {
+            ids.push(unsafe { *((ptr as *const u32).add(i)) });
+        }
+    }
+    let entry = crate::state(env).graphics.al_sources.entry(source).or_default();
+    entry.queue.extend(ids);
+    regs.set_ret_int(0);
+}
+
+/// `alSourceUnqueueBuffers(source, n, buffers)`
+pub fn s_alSourceUnqueueBuffers(env: &mut Environment, regs: &mut Regs) {
+    let (source, count, ptr) = (regs.x[0] as u32, regs.x[1].min(256) as usize, regs.x[2]);
+    let ids: Vec<u32> = {
+        let entry = crate::state(env).graphics.al_sources.entry(source).or_default();
+        entry.queue.drain(..count.min(entry.queue.len())).collect()
+    };
+    if ptr >= 0x1000 {
+        for (i, id) in ids.iter().enumerate() {
+            unsafe { *((ptr as *mut u32).add(i)) = *id };
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+/// `alSourcePlay(source)` — dump the attached/queued PCM into the ring.
+pub fn s_alSourcePlay(env: &mut Environment, regs: &mut Regs) {
+    let source_id = regs.x[0] as u32;
+    let (buffer, queue, looping) = {
+        let entry = crate::state(env).graphics.al_sources.entry(source_id).or_default();
+        entry.playing = true;
+        (entry.buffer, entry.queue.clone(), entry.looping)
+    };
+    let mut ids = queue;
+    if buffer != 0 {
+        ids.insert(0, buffer);
+    }
+    for id in ids {
+        if let Some(pcm) = crate::state(env).graphics.al_buffers.get(&id) {
+            push_pcm_samples(&pcm.samples);
+            if looping {
+                push_pcm_samples(&pcm.samples);
+            }
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_alSourceStop(env: &mut Environment, regs: &mut Regs) {
+    if let Some(entry) = crate::state(env).graphics.al_sources.get_mut(&(regs.x[0] as u32)) {
+        entry.playing = false;
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_alSourcePause(env: &mut Environment, regs: &mut Regs) {
+    s_alSourceStop(env, regs);
+}
+
+pub fn s_alSourceRewind(env: &mut Environment, regs: &mut Regs) {
+    regs.set_ret_int(0);
+}
+
+pub fn s_alDeleteBuffers(env: &mut Environment, regs: &mut Regs) {
+    let (count, ptr) = (regs.x[0].min(256) as usize, regs.x[1]);
+    if ptr >= 0x1000 {
+        for i in 0..count {
+            let id = unsafe { *((ptr as *const u32).add(i)) };
+            crate::state(env).graphics.al_buffers.remove(&id);
+        }
+    }
+    regs.set_ret_int(0);
+}
+
+pub fn s_alDeleteSources(env: &mut Environment, regs: &mut Regs) {
+    let (count, ptr) = (regs.x[0].min(256) as usize, regs.x[1]);
+    if ptr >= 0x1000 {
+        for i in 0..count {
+            let id = unsafe { *((ptr as *const u32).add(i)) };
+            crate::state(env).graphics.al_sources.remove(&id);
+        }
     }
     regs.set_ret_int(0);
 }
@@ -5305,22 +5751,22 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("ExtAudioFileSeek", s_glNoop),
         ("ExtAudioFileTell", s_glNoop),
         ("ExtAudioFileDispose", s_glNoop),
-        ("AudioQueueNewOutput", s_glNoop),
-        ("AudioQueueNewOutputWithDispatchQueue", s_glNoop),
-        ("AudioQueueNewInput", s_glNoop),
-        ("AudioQueueNewInputWithDispatchQueue", s_glNoop),
-        ("AudioQueueAllocateBuffer", s_glNoop),
-        ("AudioQueueAllocateBufferWithPacketDescriptions", s_glNoop),
-        ("AudioQueueFreeBuffer", s_glNoop),
-        ("AudioQueueEnqueueBuffer", s_glNoop),
-        ("AudioQueueEnqueueBufferWithParameters", s_glNoop),
-        ("AudioQueueStart", s_glNoop),
-        ("AudioQueuePrime", s_glNoop),
-        ("AudioQueuePause", s_glNoop),
-        ("AudioQueueStop", s_glNoop),
-        ("AudioQueueFlush", s_glNoop),
-        ("AudioQueueReset", s_glNoop),
-        ("AudioQueueDispose", s_glNoop),
+        ("AudioQueueNewOutput", s_AudioQueueNewOutput),
+        ("AudioQueueNewOutputWithDispatchQueue", s_AudioQueueNewOutputDispatch),
+        ("AudioQueueNewInput", s_AudioQueueNewInput),
+        ("AudioQueueNewInputWithDispatchQueue", s_AudioQueueNewInputDispatch),
+        ("AudioQueueAllocateBuffer", s_AudioQueueAllocateBuffer),
+        ("AudioQueueAllocateBufferWithPacketDescriptions", s_AudioQueueAllocateBuffer),
+        ("AudioQueueFreeBuffer", s_AudioQueueFreeBuffer),
+        ("AudioQueueEnqueueBuffer", s_AudioQueueEnqueueBuffer),
+        ("AudioQueueEnqueueBufferWithParameters", s_AudioQueueEnqueueBuffer),
+        ("AudioQueueStart", s_AudioQueueStart),
+        ("AudioQueuePrime", s_AudioQueueStart),
+        ("AudioQueuePause", s_AudioQueuePause),
+        ("AudioQueueStop", s_AudioQueueStop),
+        ("AudioQueueFlush", s_AudioQueueReset),
+        ("AudioQueueReset", s_AudioQueueReset),
+        ("AudioQueueDispose", s_AudioQueueDispose),
         ("AudioQueueGetParameter", s_glNoop),
         ("AudioQueueSetParameter", s_glNoop),
         ("AudioQueueGetProperty", s_glNoop),
@@ -5330,7 +5776,7 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("AudioQueueRemovePropertyListener", s_glNoop),
         ("AudioQueueCreateTimeline", s_glNoop),
         ("AudioQueueDisposeTimeline", s_glNoop),
-        ("AudioQueueGetCurrentTime", s_glNoop),
+        ("AudioQueueGetCurrentTime", s_AudioQueueGetCurrentTime),
         ("AudioQueueDeviceGetCurrentTime", s_glNoop),
         ("AudioQueueDeviceTranslateTime", s_glNoop),
         ("AudioQueueDeviceGetNearestStartTime", s_glNoop),
@@ -5403,22 +5849,22 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         ("alcCloseDevice", s_glNoop),
         ("alcGetError", s_glNoop),
         ("alGenBuffers", s_glGenObjects),
-        ("alDeleteBuffers", s_glNoop),
-        ("alBufferData", s_glNoop),
+        ("alDeleteBuffers", s_alDeleteBuffers),
+        ("alBufferData", s_alBufferData),
         ("alGenSources", s_glGenObjects),
-        ("alDeleteSources", s_glNoop),
-        ("alSourcei", s_glNoop),
-        ("alSourcef", s_glNoop),
-        ("alSource3f", s_glNoop),
-        ("alSourcefv", s_glNoop),
+        ("alDeleteSources", s_alDeleteSources),
+        ("alSourcei", s_alSourcei),
+        ("alSourcef", s_alSourcef),
+        ("alSource3f", s_alSourcef),
+        ("alSourcefv", s_alSourcef),
         ("alGetSourcei", s_alGetSourcei),
         ("alGetSourcef", s_glNoop),
-        ("alSourcePlay", s_glNoop),
-        ("alSourceStop", s_glNoop),
-        ("alSourcePause", s_glNoop),
-        ("alSourceRewind", s_glNoop),
-        ("alSourceQueueBuffers", s_glNoop),
-        ("alSourceUnqueueBuffers", s_glNoop),
+        ("alSourcePlay", s_alSourcePlay),
+        ("alSourceStop", s_alSourceStop),
+        ("alSourcePause", s_alSourcePause),
+        ("alSourceRewind", s_alSourceRewind),
+        ("alSourceQueueBuffers", s_alSourceQueueBuffers),
+        ("alSourceUnqueueBuffers", s_alSourceUnqueueBuffers),
         ("alListenerf", s_glNoop),
         ("alListener3f", s_glNoop),
         ("alListenerfv", s_glNoop),
@@ -5512,7 +5958,7 @@ fn hm_uiview_can_become_first(_env: &mut Environment, regs: &mut Regs, _recv: Gu
 
 fn hm_uiview_become_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     crate::state(env).graphics.first_responder = recv;
-    if let Ok(mut fb) = display_buffer().try_lock() {
+    if let Ok(mut fb) = display_buffer().lock() {
         fb.keyboard_commands.push_back("KBSHOW".to_string());
     }
     regs.set_ret_int(1); // BOOL YES
@@ -5521,7 +5967,7 @@ fn hm_uiview_become_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSi
 fn hm_uiview_resign_first(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel: &str) {
     if crate::state(env).graphics.first_responder == recv {
         crate::state(env).graphics.first_responder = 0;
-        if let Ok(mut fb) = display_buffer().try_lock() {
+        if let Ok(mut fb) = display_buffer().lock() {
             fb.keyboard_commands.push_back("KBHIDE".to_string());
         }
     }

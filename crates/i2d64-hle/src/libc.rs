@@ -177,6 +177,8 @@ pub struct LibcState {
     pub next_asl_message: GuestUSize,
     passwd: Option<(Box<DarwinPasswd>, CString)>,
     locales: HashMap<GuestUSize, usize>,
+    /// Live `CCCryptor` states (handle -> streaming cipher).
+    pub cc_cryptors: HashMap<GuestUSize, Box<crate::crypto::CryptorState>>,
 }
 
 impl LibcState {
@@ -223,6 +225,7 @@ impl LibcState {
             next_asl_message: ASL_MESSAGE_BASE,
             passwd: None,
             locales: HashMap::new(),
+            cc_cryptors: HashMap::new(),
         }
     }
 
@@ -10436,24 +10439,6 @@ fn s_CC_SHA256(_env: &mut Environment, regs: &mut Regs) {
     regs.set_ret_int(md_ptr);
 }
 
-fn s_CCCrypt(_env: &mut Environment, regs: &mut Regs) {
-    let data_in = regs.arg_int(6);
-    let data_in_len = (regs.arg_int(7) as usize).min(16 * 1024 * 1024);
-    let data_out = regs.arg_int(8);
-    let data_out_avail = regs.arg_int(9) as usize;
-    let data_out_moved = regs.arg_int(10);
-    let copy_len = data_in_len.min(data_out_avail);
-    if data_in >= 0x1000 && data_out >= 0x1000 && copy_len > 0 {
-        unsafe {
-            std::ptr::copy(data_in as *const u8, data_out as *mut u8, copy_len);
-        }
-    }
-    if data_out_moved >= 0x1000 {
-        unsafe { crate::guest_write_u64(data_out_moved, copy_len as u64) };
-    }
-    regs.set_ret_i32(0); // kCCSuccess
-}
-
 // ---- SQLite3 (`libsqlite3.dylib`) ----------------------------------------------
 
 fn s_sqlite3_open(_env: &mut Environment, regs: &mut Regs) {
@@ -11331,11 +11316,7 @@ pub fn register(table: &mut Vec<(&'static str, HostFn)>) {
     table.push(("CCHmacInit", s_asl_noop));
     table.push(("CCHmacUpdate", s_asl_noop));
     table.push(("CCHmacFinal", s_asl_noop));
-    table.push(("CCCrypt", s_CCCrypt));
-    table.push(("CCCryptorCreate", s_asl_noop));
-    table.push(("CCCryptorUpdate", s_asl_noop));
-    table.push(("CCCryptorFinal", s_asl_noop));
-    table.push(("CCCryptorRelease", s_asl_noop));
+    // CCCrypt / CCCryptor* are registered by `crate::crypto`.
     table.push(("CCKeyDerivationPBKDF", s_asl_noop));
     table.push(("CCRandomGenerateBytes", s_arc4random_buf));
     // SQLite3

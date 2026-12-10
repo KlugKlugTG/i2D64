@@ -59,6 +59,9 @@ pub struct DispatchPthreadState {
     /// and POSIX `sem_t`, keyed by the guest object address.
     sems: HashMap<u64, Arc<Latch>>,
     groups: HashMap<u64, Arc<GroupState>>,
+    /// `(ios_base, streambuf)` pairs recorded from `ios_base::init`, so the
+    /// `basic_ostream` operators can resolve an ostream's streambuf.
+    stream_ios: Vec<(u64, u64)>,
     thread_priorities: HashMap<u64, i32>,
     cancellation_state: i32,
 }
@@ -86,6 +89,7 @@ impl DispatchPthreadState {
             locale_classic: 0,
             sems: HashMap::new(),
             groups: HashMap::new(),
+            stream_ios: Vec::new(),
             thread_priorities: HashMap::from([(MAIN_PTHREAD, DEFAULT_PRIORITY)]),
             cancellation_state: 0,
         }
@@ -3194,7 +3198,346 @@ const IOS_END_AND_FAIL: u32 = 2 | IOS_FAIL;
 const STREAM_CURRENT: u64 = 24;
 const STREAM_END: u64 = 32;
 
-fn s_ios_init(_env: &mut Environment, regs: &mut Regs) {
+// ---- basic_ostream operators -------------------------------------------
+//
+// `basic_ostream` has no storage of its own: the virtual base `basic_ios`
+// (holding the streambuf pointer at IOS_BUFFER) can sit at a varying offset
+// inside the stream object. `ios_base::init` records every (ios, streambuf)
+// pair it initialises; an operator resolves its streambuf by locating the
+// recorded ios_base within [this, this+0x280). Formatted output honours
+// dec/hex/oct, showbase/showpos/uppercase, precision and width, and writes
+// through the streambuf put area (falling back to the overflow virtual).
+
+const IOS_BOOLALPHA: u32 = 1;
+const IOS_DEC: u32 = 2;
+const IOS_FIXED: u32 = 4;
+const IOS_HEX: u32 = 8;
+const IOS_LEFT: u32 = 0x20;
+const IOS_OCT: u32 = 0x40;
+const IOS_SCIENTIFIC: u32 = 0x100;
+const IOS_SHOWBASE: u32 = 0x200;
+const IOS_SHOWPOS: u32 = 0x800;
+const IOS_UPPERCASE: u32 = 0x4000;
+
+fn ostream_resolve(env: &mut Environment, ostream: u64) -> (u64, u64) {
+    let recorded: Vec<(u64, u64)> = crate::state(env).dispatch.stream_ios.clone();
+    for &(ios, buffer) in recorded.iter().rev() {
+        if ios >= ostream && ios < ostream.wrapping_add(0x280) {
+            return (ios, buffer);
+        }
+    }
+    // Fallback: scan the object for a plausible streambuf pointer.
+    for off in (8..0x280).step_by(8) {
+        let word = unsafe { guest_read_u64(ostream + off) };
+        if (0x10000..0x8000_0000_0000).contains(&word) {
+            let pptr = unsafe { guest_read_u64(word + 48) };
+            let epptr = unsafe { guest_read_u64(word + 56) };
+            if pptr <= epptr && (pptr > 0 || epptr == 0) {
+                return (ostream.wrapping_add(off), word);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn ostream_write(env: &mut Environment, regs: &Regs, ostream: u64, text: &[u8]) {
+    let (ios, buffer) = ostream_resolve(env, ostream);
+    let (flags, width) = if ios != 0 {
+        (
+            unsafe { guest_read_u32(ios + IOS_FMTFLAGS) },
+            unsafe { guest_read_u64(ios + IOS_WIDTH) },
+        )
+    } else {
+        (0, 0)
+    };
+    let pad = width.saturating_sub(text.len() as u64);
+    let left = flags & IOS_LEFT != 0;
+    let mut emit = |env: &mut Environment, bytes: &[u8]| {
+        for &b in bytes {
+            if buffer == 0 {
+                break;
+            }
+            let pptr = unsafe { guest_read_u64(buffer + 48) };
+            let epptr = unsafe { guest_read_u64(buffer + 56) };
+            if pptr != 0 && pptr < epptr {
+                unsafe {
+                    *(pptr as *mut u8) = b;
+                    guest_write_u64(buffer + 48, pptr + 1);
+                }
+            } else {
+                call_streambuf(env, regs, buffer, 13, b.into());
+            }
+        }
+    };
+    let spaces = [b' '; 8];
+    let mut chunks = if left { 0 } else { pad };
+    while chunks > 0 {
+        let n = chunks.min(8) as usize;
+        emit(env, &spaces[..n]);
+        chunks -= n as u64;
+    }
+    emit(env, text);
+    chunks = if left { pad } else { 0 };
+    while chunks > 0 {
+        let n = chunks.min(8) as usize;
+        emit(env, &spaces[..n]);
+        chunks -= n as u64;
+    }
+    if ios != 0 {
+        unsafe { guest_write_u64(ios + IOS_WIDTH, 0) }; // width resets after use
+    }
+}
+
+fn ostream_ios(env: &mut Environment, ostream: u64) -> u64 {
+    ostream_resolve(env, ostream).0
+}
+
+fn ostream_fmt_int(env: &mut Environment, regs: &Regs, ostream: u64, value: i128, signed: bool) {
+    let (ios, _) = ostream_resolve(env, ostream);
+    let flags = if ios != 0 {
+        unsafe { guest_read_u32(ios + IOS_FMTFLAGS) }
+    } else {
+        IOS_DEC
+    };
+    let text = fmt_int(value, signed, flags);
+    ostream_write(env, regs, ostream, text.as_bytes());
+}
+
+fn fmt_int(value: i128, signed: bool, flags: u32) -> String {
+    let negative = signed && value < 0;
+    let magnitude = if negative {
+        value.unsigned_abs()
+    } else {
+        value as u128
+    };
+    let (radix, prefix) = if flags & IOS_HEX != 0 {
+        (16, if flags & IOS_SHOWBASE != 0 {
+            if flags & IOS_UPPERCASE != 0 {
+                "0X"
+            } else {
+                "0x"
+            }
+        } else {
+            ""
+        })
+    } else if flags & IOS_OCT != 0 {
+        (8, if flags & IOS_SHOWBASE != 0 { "0" } else { "" })
+    } else {
+        (10, "")
+    };
+    let mut digits = match radix {
+        16 => format!("{magnitude:x}"),
+        8 => format!("{magnitude:o}"),
+        _ => format!("{magnitude}"),
+    };
+    if flags & IOS_UPPERCASE != 0 {
+        digits = digits.to_uppercase();
+    }
+    let sign = if negative {
+        "-"
+    } else if flags & IOS_SHOWPOS != 0 && signed {
+        "+"
+    } else {
+        ""
+    };
+    format!("{sign}{prefix}{digits}")
+}
+
+fn fmt_float(value: f64, precision: u64, flags: u32) -> String {
+    let p = precision.min(64) as usize;
+    if flags & IOS_FIXED != 0 {
+        return format!("{value:.p$}");
+    }
+    if flags & IOS_SCIENTIFIC != 0 {
+        let mut s = format!("{value:.p$e}");
+        if flags & IOS_UPPERCASE != 0 {
+            s = s.to_uppercase();
+        }
+        return s;
+    }
+    // defaultfloat: %g semantics
+    if value == 0.0 || !value.is_finite() {
+        return format!("{value:p$}");
+    }
+    let exp = value.abs().log10().floor() as i32;
+    if exp < -4 || exp >= p as i32 {
+        let mut s = format!("{value:.p$e}");
+        if flags & IOS_UPPERCASE != 0 {
+            s = s.to_uppercase();
+        }
+        s
+    } else {
+        // %g fixed range: trim trailing zeros, keep one significant digit.
+        let mut s = format!("{value:.p$}");
+        if s.contains('.') {
+            while s.ends_with('0') {
+                s.pop();
+            }
+            if s.ends_with('.') {
+                s.pop();
+            }
+        }
+        s
+    }
+}
+
+fn ostream_fmt_float(env: &mut Environment, regs: &Regs, ostream: u64, value: f64) {
+    let (ios, _) = ostream_resolve(env, ostream);
+    let (flags, precision) = if ios != 0 {
+        (
+            unsafe { guest_read_u32(ios + IOS_FMTFLAGS) },
+            unsafe { guest_read_u64(ios + IOS_PRECISION) },
+        )
+    } else {
+        (IOS_DEC, 6)
+    };
+    let text = fmt_float(value, precision, flags);
+    ostream_write(env, regs, ostream, text.as_bytes());
+}
+
+macro_rules! ostream_int_ops {
+    ($($name:ident => $as:ty, signed=$signed:expr;)*) => {
+        $(
+            fn $name(env: &mut Environment, regs: &mut Regs) {
+                let ostream = regs.x[0];
+                ostream_fmt_int(env, regs, ostream, regs.x[1] as $as as i128, $signed);
+                regs.set_ret_int(ostream);
+            }
+        )*
+    };
+}
+
+ostream_int_ops! {
+    s_libcpp_ostream_ls_a => i8, signed=true;
+    s_libcpp_ostream_ls_h => u8, signed=false;
+    s_libcpp_ostream_ls_s => i16, signed=true;
+    s_libcpp_ostream_ls_t => u16, signed=false;
+    s_libcpp_ostream_ls_i => i32, signed=true;
+    s_libcpp_ostream_ls_j => u32, signed=false;
+    s_libcpp_ostream_ls_l => i64, signed=true;
+    s_libcpp_ostream_ls_m => u64, signed=false;
+    s_libcpp_ostream_ls_x => i64, signed=true;
+    s_libcpp_ostream_ls_y => u64, signed=false;
+}
+
+fn s_libcpp_ostream_ls_bool(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let (ios, _) = ostream_resolve(env, ostream);
+    let flags = if ios != 0 {
+        unsafe { guest_read_u32(ios + IOS_FMTFLAGS) }
+    } else {
+        0
+    };
+    let text: &[u8] = if flags & IOS_BOOLALPHA != 0 {
+        if regs.x[1] != 0 {
+            b"true"
+        } else {
+            b"false"
+        }
+    } else if regs.x[1] != 0 {
+        b"1"
+    } else {
+        b"0"
+    };
+    ostream_write(env, regs, ostream, text);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_char(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let byte = [regs.x[1] as u8];
+    ostream_write(env, regs, ostream, &byte);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_cstr(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let text = crate::guest_cstring(env, regs.x[1]).unwrap_or_default();
+    ostream_write(env, regs, ostream, text.as_bytes());
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_string(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let bytes = unsafe { libcpp_string_read_bytes(regs.x[1]) };
+    ostream_write(env, regs, ostream, &bytes);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_ptr(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let text = format!("0x{:x}", regs.x[1]);
+    ostream_write(env, regs, ostream, text.as_bytes());
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_float(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let value = f32::from_bits(regs.v[0][0] as u32) as f64;
+    ostream_fmt_float(env, regs, ostream, value);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_double(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let value = f64::from_bits(regs.v[0][0]);
+    ostream_fmt_float(env, regs, ostream, value);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_manip(env: &mut Environment, regs: &mut Regs) {
+    // ostream& operator<<(ostream& (*)(ostream&))
+    let (ostream, manip) = (regs.x[0], regs.x[1]);
+    if manip != 0 {
+        let mut callback = Regs::new();
+        callback.x[0] = ostream;
+        let stack_top = env.threads.current_stack_top();
+        if let Err(err) = abi::call_guest_function(env, manip, &mut callback, &[], stack_top) {
+            env.stop_with_report(&format!("ostream manipulator failed: {err}"), regs);
+        }
+    }
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_ls_ios_manip(env: &mut Environment, regs: &mut Regs) {
+    // ostream& operator<<(ostream& (*)(ios_base&))
+    let (ostream, manip) = (regs.x[0], regs.x[1]);
+    if manip != 0 {
+        let ios = ostream_ios(env, ostream);
+        let mut callback = Regs::new();
+        callback.x[0] = if ios != 0 { ios } else { ostream };
+        let stack_top = env.threads.current_stack_top();
+        if let Err(err) = abi::call_guest_function(env, manip, &mut callback, &[], stack_top) {
+            env.stop_with_report(&format!("ios_base manipulator failed: {err}"), regs);
+        }
+    }
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_put(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let byte = [regs.x[1] as u8];
+    ostream_write(env, regs, ostream, &byte);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_write(env: &mut Environment, regs: &mut Regs) {
+    let (ostream, src, len) = (regs.x[0], regs.x[1], regs.arg_i64(2).clamp(0, 1 << 20) as usize);
+    let bytes = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
+    ostream_write(env, regs, ostream, bytes);
+    regs.set_ret_int(ostream);
+}
+
+fn s_libcpp_ostream_flush(env: &mut Environment, regs: &mut Regs) {
+    let ostream = regs.x[0];
+    let (_ios, buffer) = ostream_resolve(env, ostream);
+    if buffer != 0 {
+        call_streambuf(env, regs, buffer, 6, 0); // sync()
+    }
+    regs.set_ret_int(ostream);
+}
+
+fn s_ios_init(env: &mut Environment, regs: &mut Regs) {
     let (ios, buffer) = (regs.x[0], regs.x[1]);
     unsafe {
         guest_write_u32(ios + IOS_FMTFLAGS, IOS_SKIPWS | 2); // dec
@@ -3205,6 +3548,14 @@ fn s_ios_init(_env: &mut Environment, regs: &mut Regs) {
         guest_write_u64(ios + IOS_BUFFER, buffer);
         guest_write_u64(ios + IOS_LOCALE, 0); // default C locale
     }
+    // Record the (ios_base, streambuf) pair so `basic_ostream` operators can
+    // find the streambuf inside a stream object regardless of where the
+    // virtual-base `basic_ios` subobject landed.
+    let dispatch = &mut crate::state(env).dispatch;
+    if dispatch.stream_ios.len() >= 1024 {
+        dispatch.stream_ios.remove(0);
+    }
+    dispatch.stream_ios.push((ios, buffer));
 }
 
 fn clear_ios_state(env: &mut Environment, regs: &Regs, ios: u64, state: u32) {
@@ -3986,6 +4337,144 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
             "_ZNSt3__125notify_all_at_thread_exitERNS_18condition_variableENS_11unique_lockINS_5mutexEEE",
             s_pthread_ok,
         ),
+        // ---- basic_ostream operator<< family (real formatted output) ----
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb",
+            s_libcpp_ostream_ls_bool,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEc",
+            s_libcpp_ostream_ls_char,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEa",
+            s_libcpp_ostream_ls_a,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEh",
+            s_libcpp_ostream_ls_h,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs",
+            s_libcpp_ostream_ls_s,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEt",
+            s_libcpp_ostream_ls_t,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi",
+            s_libcpp_ostream_ls_i,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEj",
+            s_libcpp_ostream_ls_j,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl",
+            s_libcpp_ostream_ls_l,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm",
+            s_libcpp_ostream_ls_m,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEy",
+            s_libcpp_ostream_ls_y,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf",
+            s_libcpp_ostream_ls_float,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd",
+            s_libcpp_ostream_ls_double,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEe",
+            s_libcpp_ostream_ls_double,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEEls_PKc",
+            s_libcpp_ostream_ls_cstr,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEEls_PKv",
+            s_libcpp_ostream_ls_ptr,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPFRS3_S3_E",
+            s_libcpp_ostream_ls_manip,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPFRS4_S4_E",
+            s_libcpp_ostream_ls_manip,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPFRNS_8ios_baseES4_E",
+            s_libcpp_ostream_ls_ios_manip,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPFRNS_8ios_baseES5_E",
+            s_libcpp_ostream_ls_ios_manip,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEPFRNS_8ios_baseES3_E",
+            s_libcpp_ostream_ls_ios_manip,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc",
+            s_libcpp_ostream_put,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl",
+            s_libcpp_ostream_write,
+        ),
+        (
+            "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv",
+            s_libcpp_ostream_flush,
+        ),
+        // free operator<< forms (string, const char*, char, pointers)
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEENS_9allocatorIcEEEERNS_13basic_ostreamIT_T0_EERKNS_12basic_stringIS6_S7_T1_EE",
+            s_libcpp_ostream_ls_string,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEENS_9allocatorIcEEEERNS_13basic_ostreamIT_T0_EERKNS_12basic_stringIS5_S6_T1_EE",
+            s_libcpp_ostream_ls_string,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES5_PKS3_",
+            s_libcpp_ostream_ls_cstr,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES5_PKc",
+            s_libcpp_ostream_ls_cstr,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES6_PKc",
+            s_libcpp_ostream_ls_cstr,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES5_c",
+            s_libcpp_ostream_ls_char,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES6_c",
+            s_libcpp_ostream_ls_char,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES5_h",
+            s_libcpp_ostream_ls_char,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES5_PKv",
+            s_libcpp_ostream_ls_ptr,
+        ),
+        (
+            "_ZNSt3__1lsIcNS_11char_traitsIcEEEERNS_13basic_ostreamIT_T0_EES6_PKv",
+            s_libcpp_ostream_ls_ptr,
+        ),
         ("_ZNSt3__18ios_base4initEPv", s_ios_init),
         ("_ZNSt3__18ios_base5clearEj", s_ios_clear),
         ("_ZNSt3__18ios_baseD2Ev", s_pthread_ok),
@@ -4648,5 +5137,151 @@ mod semaphore_tests {
         regs.x[0] = sem;
         s_sem_destroy(&mut env, &mut regs);
         assert_eq!(regs.x[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod ostream_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        env
+    }
+
+    /// Build an ostream-shaped block whose virtual-base `basic_ios` sits at
+    /// +0x40 (contains the ios_base) backed by a mock streambuf whose put
+    /// area is `capacity` bytes. Returns (ostream, ios, buffer, out_ptr).
+    fn make_stream(capacity: usize) -> (u64, u64, u64, u64) {
+        let ostream = guest_malloc(0x100).to_bits();
+        let ios = ostream + 0x40;
+        let buffer = guest_malloc(64).to_bits();
+        let out = guest_malloc(capacity as u64).to_bits();
+        unsafe {
+            crate::guest_zero(ostream, 0x100);
+            crate::guest_zero(buffer, 64);
+            guest_write_u64(buffer + 48, out); // pptr
+            guest_write_u64(buffer + 56, out + capacity as u64); // epptr
+            guest_write_u64(buffer + 8, out); // pbase
+            guest_write_u64(buffer + 40, out + capacity as u64); // epptr-side base
+        }
+        (ostream, ios, buffer, out)
+    }
+
+    fn out_text(out: u64, capacity: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for i in 0..capacity {
+            bytes.push(unsafe { *((out + i as u64) as *const u8) });
+        }
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(capacity);
+        bytes.truncate(len);
+        bytes
+    }
+
+    #[test]
+    fn ostream_ushort_and_chaining() {
+        let mut env = env();
+        let (ostream, ios, _buffer, out) = make_stream(64);
+        let mut regs = Regs::new();
+        regs.x[0] = ios;
+        regs.x[1] = 0; // no external streambuf; registered below
+        s_ios_init(&mut env, &mut regs);
+        // Register the buffer now (ios_base::init with buffer)
+        let mut regs = Regs::new();
+        regs.x[0] = ios;
+        regs.x[1] = _buffer;
+        s_ios_init(&mut env, &mut regs);
+
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = 42;
+        s_libcpp_ostream_ls_t(&mut env, &mut regs);
+        assert_eq!(regs.x[0], ostream); // chaining
+        assert_eq!(out_text(out, 64), b"42");
+    }
+
+    #[test]
+    fn ostream_hex_showbase_and_width() {
+        let mut env = env();
+        let (ostream, ios, buffer, out) = make_stream(64);
+        let mut regs = Regs::new();
+        regs.x[0] = ios;
+        regs.x[1] = buffer;
+        s_ios_init(&mut env, &mut regs);
+        unsafe {
+            guest_write_u32(ios + IOS_FMTFLAGS, IOS_HEX | IOS_SHOWBASE);
+            guest_write_u64(ios + IOS_WIDTH, 8);
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = 42;
+        s_libcpp_ostream_ls_j(&mut env, &mut regs);
+        assert_eq!(out_text(out, 64), b"    0x2a"); // width 8: 4 spaces + "0x2a"
+        // width is consumed after one insertion
+        assert_eq!(unsafe { guest_read_u64(ios + IOS_WIDTH) }, 0);
+    }
+
+    #[test]
+    fn ostream_cstr_float_and_bool() {
+        let mut env = env();
+        let (ostream, ios, buffer, out) = make_stream(128);
+        let mut regs = Regs::new();
+        regs.x[0] = ios;
+        regs.x[1] = buffer;
+        s_ios_init(&mut env, &mut regs);
+
+        let text = guest_malloc(16).to_bits();
+        for (i, b) in b"v=1.5\0".iter().enumerate() {
+            unsafe { *((text + i as u64) as *mut u8) = *b };
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = text;
+        s_libcpp_ostream_ls_cstr(&mut env, &mut regs);
+
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.v[0][0] = f64::to_bits(1.5);
+        s_libcpp_ostream_ls_double(&mut env, &mut regs);
+
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = 1;
+        s_libcpp_ostream_ls_bool(&mut env, &mut regs);
+
+        assert_eq!(out_text(out, 128), b"v=1.51.51");
+    }
+
+    #[test]
+    fn ostream_put_write_and_boolalpha() {
+        let mut env = env();
+        let (ostream, ios, buffer, out) = make_stream(64);
+        let mut regs = Regs::new();
+        regs.x[0] = ios;
+        regs.x[1] = buffer;
+        s_ios_init(&mut env, &mut regs);
+        unsafe { guest_write_u32(ios + IOS_FMTFLAGS, IOS_BOOLALPHA) };
+
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = b'[' as u64;
+        s_libcpp_ostream_put(&mut env, &mut regs);
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = 0;
+        s_libcpp_ostream_ls_bool(&mut env, &mut regs);
+        let data = guest_malloc(4).to_bits();
+        for (i, b) in b"]!".iter().enumerate() {
+            unsafe { *((data + i as u64) as *mut u8) = *b };
+        }
+        let mut regs = Regs::new();
+        regs.x[0] = ostream;
+        regs.x[1] = data;
+        regs.x[2] = 2;
+        s_libcpp_ostream_write(&mut env, &mut regs);
+        assert_eq!(out_text(out, 64), b"[false]!");
     }
 }

@@ -78,13 +78,13 @@ jobs:
           echo "I2D64_VERSION_NAME=0.1.0-dev.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           cd android
           gradle wrapper --gradle-version 8.10.2 --distribution-type bin
-          bash ../.github/scripts/cargo-annotated.sh ./gradlew assembleDebug --parallel --build-cache --stacktrace
+          bash ../.github/scripts/cargo-annotated.sh ./gradlew assembleRelease --parallel --build-cache --stacktrace
           apksigner_bin="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
-          "$apksigner_bin" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
+          "$apksigner_bin" verify --print-certs app/build/outputs/apk/release/app-release.apk
 
       - name: Prepare APK
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk i2d64-debug.apk
+          cp android/app/build/outputs/apk/release/app-release.apk i2d64-debug.apk
           ls -lh i2d64-debug.apk
 
       - name: Publish dev release (APK download)
