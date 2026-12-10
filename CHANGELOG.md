@@ -67,6 +67,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Each one compares the finished length against the caller's `destlen` and stops
   with a capacity report instead of scribbling past the buffer.
 
+- `Settings::ignore_guest_abort` (Settings → Execution Policy → "Ignore Guest
+  abort()"): a guest `abort()` or `raise(SIGABRT)` is logged and returned from
+  instead of ending the session, so a third-party SDK's startup check no longer
+  closes a game that is otherwise playable. Bounded by
+  `ABORT_RETURN_LIMIT` (8 per run) because `abort()` is `noreturn` — the caller
+  resumes in a state it considers impossible, and the run is stopped with a
+  report once the budget is spent (reported with Bad Piggies).
+
 ### Fixed
 
 - `abort()` now explains itself: the guest's last stderr lines are folded into

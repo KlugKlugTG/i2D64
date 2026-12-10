@@ -114,10 +114,10 @@ public final class NativeBridge {
         }
     }
 
-    public static String applySettings(String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess) {
+    public static String applySettings(String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess, boolean ignoreAbort) {
         if (!LOADED) return "";
         try {
-            return nativeApplySettings(deviceId, autoStub, traceHle, logLevel, renderScale, networkAccess);
+            return nativeApplySettings(deviceId, autoStub, traceHle, logLevel, renderScale, networkAccess, ignoreAbort);
         } catch (Throwable t) {
             return "";
         }
@@ -236,7 +236,8 @@ public final class NativeBridge {
     public static native String nativeCurrentSettings();
 
     public static native String nativeApplySettings(
-            String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess);
+            String deviceId, boolean autoStub, boolean traceHle, String logLevel, double renderScale, boolean networkAccess,
+            boolean ignoreAbort);
 
     public static native void nativeSetDisplayRefreshRate(boolean vsync, int refreshRateHz);
 

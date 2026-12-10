@@ -633,6 +633,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeCoreInfo(
     ));
     out.push_str(&format!("vulkan_gpu={}\n", sanitize(&vk.gpu_name)));
     out.push_str(&format!("auto_stub={}\n", settings.auto_stub as u8));
+    out.push_str(&format!("ignore_abort={}\n", settings.ignore_guest_abort as u8));
     out.push_str(&format!("log_level={}\n", sanitize(&settings.log_level)));
     to_jstring(&mut env, &out)
 }
@@ -1708,6 +1709,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     log_level: JString,
     render_scale: jni::sys::jdouble,
     network_access: jboolean,
+    ignore_abort: jboolean,
 ) -> jstring {
     let device_id = from_jstring(&mut env, &device_id);
     let log_level = from_jstring(&mut env, &log_level);
@@ -1719,6 +1721,7 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
         guard.auto_stub = auto_stub != 0;
         guard.trace_hle_calls = trace_hle != 0;
         guard.network_enabled = network_access != 0;
+        guard.ignore_guest_abort = ignore_abort != 0;
         guard.render_scale = match render_scale {
             0.5 | 2.0 | 3.0 => render_scale,
             _ => 1.0,
@@ -1737,12 +1740,13 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeApplySettings(
     apply_logger(&effective, None);
     let model = effective.device_model();
     i2d64_log::log_info!(
-        "settings applied: device={} auto_stub={} trace_hle={} log_level={} network_enabled={}",
+        "settings applied: device={} auto_stub={} trace_hle={} log_level={} network_enabled={} ignore_abort={}",
         model.marketing_name,
         effective.auto_stub,
         effective.trace_hle_calls,
         effective.log_level,
-        effective.network_enabled
+        effective.network_enabled,
+        effective.ignore_guest_abort
     );
     to_jstring(
         &mut env,

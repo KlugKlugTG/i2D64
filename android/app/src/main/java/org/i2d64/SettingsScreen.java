@@ -55,7 +55,7 @@ public final class SettingsScreen {
         int refreshHz = prefs.getInt("refresh_rate_hz", 120);
         String logLevel = verboseLog ? "debug" : prefs.getString("log_level", "info");
         NativeBridge.applySettings(deviceId, autoStub, traceHle, logLevel, SCALES[scaleChoice(prefs)],
-                prefs.getBoolean("network_access", false));
+                prefs.getBoolean("network_access", false), prefs.getBoolean("ignore_abort", false));
         NativeBridge.setDisplayRefreshRate(vsync, refreshHz);
     }
 
@@ -211,6 +211,12 @@ public final class SettingsScreen {
                 "Auto-Stub Unimplemented Symbols",
                 "When off (default), calling an unimplemented iOS symbol halts immediately and displays the exact missing symbol. Enable to return 0 and continue.",
                 autoStubSwitch));
+        final Switch ignoreAbortSwitch = new Switch(a);
+        ignoreAbortSwitch.setChecked(prefs.getBoolean("ignore_abort", false));
+        execCard.addView(switchRow(a,
+                "Ignore guest abort()",
+                "Some SDKs abort during startup on checks this emulator cannot satisfy yet. With this on, up to 8 aborts per run are logged and the game keeps going instead of closing.",
+                ignoreAbortSwitch));
         final Switch networkSwitch = new Switch(a);
         networkSwitch.setChecked(prefs.getBoolean("network_access", false));
         execCard.addView(switchRow(a, "Network access",
@@ -239,13 +245,14 @@ public final class SettingsScreen {
                         .putBoolean("verbose_log", verbose)
                         .putBoolean("vsync", vsync)
                         .putBoolean("network_access", networkSwitch.isChecked())
+                        .putBoolean("ignore_abort", ignoreAbortSwitch.isChecked())
                         .putBoolean("show_hud", showHudSwitch.isChecked())
                         .putString("log_level", level)
                         .putInt("scalehack", selected)
                         .apply();
 
                 NativeBridge.applySettings(devId, autoStub, traceHle, level, SCALES[selected],
-                        networkSwitch.isChecked());
+                        networkSwitch.isChecked(), ignoreAbortSwitch.isChecked());
                 NativeBridge.setDisplayRefreshRate(vsync, prefs.getInt("refresh_rate_hz", 120));
             }
         };
@@ -278,6 +285,7 @@ public final class SettingsScreen {
         showHudSwitch.setOnCheckedChangeListener(toggleListener);
         networkSwitch.setOnCheckedChangeListener(toggleListener);
         autoStubSwitch.setOnCheckedChangeListener(toggleListener);
+        ignoreAbortSwitch.setOnCheckedChangeListener(toggleListener);
         scaleOptions.setOnCheckedChangeListener((group, id) -> persistAndApply.run());
 
         // Save button
