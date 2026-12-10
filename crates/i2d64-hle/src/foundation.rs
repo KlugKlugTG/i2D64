@@ -1585,12 +1585,114 @@ fn hm_nsurl_path(env: &mut Environment, regs: &mut Regs, recv: GuestUSize, _sel:
 // CoreFoundation & Foundation C functions
 // ---------------------------------------------------------------------------
 
+/// Best-effort printf-style substitution for NSLog/NSLogv formats: pulls
+/// varargs from x1.. then the stack so Unity's real boot diagnostics
+/// ("Initialize engine version: …") come through instead of raw `%s`.
+fn format_nslog(env: &mut Environment, regs: &Regs, fmt: &str) -> String {
+    let mut out = String::with_capacity(fmt.len() + 32);
+    let mut chars = fmt.chars().peekable();
+    let mut slot = 1usize; // arg 0 = format itself
+    let mut next_arg = |slot: &mut usize| -> u64 {
+        let v = regs.arg_int(*slot);
+        *slot += 1;
+        v
+    };
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        // flags / width / precision / length
+        let mut spec = String::from("%");
+        while let Some(&c2) = chars.peek() {
+            if c2.is_ascii_digit() || ".-+ #0*".contains(c2) {
+                spec.push(c2);
+                chars.next();
+                if c2 == '*' {
+                    let _ = next_arg(&mut slot); // width from an arg
+                }
+            } else {
+                break;
+            }
+        }
+        let len = {
+            let mut l = String::new();
+            while let Some(&c2) = chars.peek() {
+                if c2 == 'l' || c2 == 'h' || c2 == 'z' || c2 == 't' || c2 == 'q' {
+                    l.push(c2);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            l
+        };
+        let conv = chars.next().unwrap_or('%');
+        match conv {
+            '%' => out.push('%'),
+            's' => {
+                let p = next_arg(&mut slot);
+                out.push_str(&crate::guest_cstring(env, p).unwrap_or_default());
+            }
+            '@' => {
+                let p = next_arg(&mut slot);
+                let s = crate::state(env).objc.read_nsstring(p);
+                out.push_str(&s.unwrap_or_else(|| format!("<{p:#x}>")));
+            }
+            'd' | 'i' => {
+                let v = next_arg(&mut slot);
+                let v = match len.as_str() {
+                    "l" | "ll" | "z" | "t" | "q" => v as i64,
+                    "h" => v as i16 as i64,
+                    _ => v as i32 as i64,
+                };
+                out.push_str(&v.to_string());
+            }
+            'u' => {
+                let v = next_arg(&mut slot);
+                let v = match len.as_str() {
+                    "l" | "ll" | "z" | "t" | "q" => v,
+                    "h" => v as u16 as u64,
+                    _ => v as u32 as u64,
+                };
+                out.push_str(&v.to_string());
+            }
+            'x' | 'X' => {
+                let v = next_arg(&mut slot);
+                if conv == 'x' {
+                    out.push_str(&format!("{v:x}"));
+                } else {
+                    out.push_str(&format!("{v:X}"));
+                }
+            }
+            'p' => out.push_str(&format!("{:#x}", next_arg(&mut slot))),
+            'c' => out.push(next_arg(&mut slot) as u8 as char),
+            'f' | 'g' | 'e' | 'G' | 'E' => {
+                // Float varargs arrive in v-regs; fall back to the raw slot.
+                let v = f64::from_bits(next_arg(&mut slot));
+                out.push_str(&format!("{v}"));
+                let _ = (spec, conv);
+            }
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
 pub fn s_NSLog(env: &mut Environment, regs: &mut Regs) {
     let fmt_ptr = regs.arg_int(0);
     let msg = crate::state(env)
         .objc
         .read_nsstring(fmt_ptr)
         .unwrap_or_else(|| "<NSLog>".to_string());
+    let msg = if msg.contains('%') {
+        format_nslog(env, regs, &msg)
+    } else {
+        msg
+    };
     log_info!("[NSLog] {}", msg);
     regs.set_ret_int(0);
 }

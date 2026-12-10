@@ -265,8 +265,18 @@ pub fn debug_enabled(module_path: &str) -> bool {
     with_logger(|logger| logger.module_debug_enabled(module_path)).unwrap_or(false)
 }
 
+/// Monotonic guest->host call counter — liveness signal for the boot
+/// watchdog (a busy-but-slow Unity boot is alive; a frozen one is not).
+static CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total HLE/syscall entries observed this process.
+pub fn call_count() -> u64 {
+    CALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Record one traced guest->host call (symbol name + guest caller).
 pub fn record_call(description: String) {
+    CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !TRACE_ANY.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }

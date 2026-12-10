@@ -13,6 +13,7 @@ final class SessionWatchdog {
 
     private String stage;
     private String frames;
+    private String activity;
     private long stageStartedAt;
     private long frameChangedAt;
 
@@ -26,15 +27,27 @@ final class SessionWatchdog {
             return null;
         }
         String[] fields = progress.split(" ");
-        if (fields.length != 3) return null;
+        if (fields.length != 4) return null;
         if (!fields[0].equals(stage)) {
             stage = fields[0];
             stageStartedAt = now;
             frameChangedAt = now;
             frames = fields[1];
-        } else if (!fields[1].equals(frames)) {
-            frames = fields[1];
-            frameChangedAt = now;
+            activity = fields[3];
+        } else {
+            if (!fields[1].equals(frames)) {
+                frames = fields[1];
+                frameChangedAt = now;
+            }
+            // Ongoing guest->host activity means the boot is busy, not
+            // deadlocked (Unity engines take minutes of API traffic before
+            // the first frame). Only a *frozen* guest times out.
+            if (!fields[3].equals(activity)) {
+                activity = fields[3];
+                if ("0".equals(fields[2])) {
+                    stageStartedAt = now;
+                }
+            }
         }
 
         if ("1".equals(stage) && now - stageStartedAt >= EXTRACT_TIMEOUT_MS) {
@@ -45,7 +58,7 @@ final class SessionWatchdog {
         }
         if (!"3".equals(stage)) return null;
         if ("0".equals(fields[2]) && now - stageStartedAt >= BOOT_TIMEOUT_MS) {
-            return "Boot timed out after 60 seconds without a guest frame or visible UIKit content.";
+            return "Boot timed out after 60 seconds without guest activity or a visible frame.";
         }
         if ("1".equals(fields[2]) && now - frameChangedAt >= FRAME_TIMEOUT_MS) {
             return "The game stopped completing frames for 15 seconds.";

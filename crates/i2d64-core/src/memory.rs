@@ -466,9 +466,22 @@ impl MemoryManager {
 
     pub fn is_mapped(&self, addr: GuestUSize, len: GuestUSize) -> bool {
         let untagged = addr & 0x0000_ffff_ffff_ffff;
-        self.regions
+        if self
+            .regions
             .iter()
             .any(|r| r.contains(addr, len) || r.contains(untagged, len))
+        {
+            return true;
+        }
+        // HLE allocations (`guest_malloc`) live in host memory that is not
+        // part of the guest region map — same fallback `is_writable` uses.
+        // (Without this, every handler that validated a malloc'd buffer
+        // with `is_mapped` rejected it: e.g. `CCCrypt` returned
+        // kCCParamError for perfectly valid input and Angry Birds threw.)
+        if !crate::mem::is_valid_guest_ptr(addr) {
+            return false;
+        }
+        len == 0 || crate::mem::is_valid_guest_ptr(addr + len - 1)
     }
 
     /// True when `[addr, addr + len)` is mapped *and* writable.
