@@ -3198,6 +3198,588 @@ const IOS_END_AND_FAIL: u32 = 2 | IOS_FAIL;
 const STREAM_CURRENT: u64 = 24;
 const STREAM_END: u64 = 32;
 
+
+
+/// `basic_string::replace(pos, len, ...)` — splice bytes back in.
+fn string_replace_impl(env: &mut Environment, regs: &mut Regs, replacement: Vec<u8>) {
+    let this = regs.x[0];
+    let (pos, len) = (regs.x[1] as usize, regs.x[2] as usize);
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    if pos <= bytes.len() {
+        let end = (pos + len).min(bytes.len());
+        bytes.splice(pos..end, replacement);
+        unsafe { libcpp_string_write_bytes(this, &bytes, 0) };
+    }
+    let _ = env;
+    regs.set_ret_int(this);
+}
+
+fn s_string_replace_mmstr(env: &mut Environment, regs: &mut Regs) {
+    let rep = unsafe { libcpp_string_read_bytes(regs.x[3]) };
+    string_replace_impl(env, regs, rep);
+}
+
+fn s_string_replace_mmstrmm(env: &mut Environment, regs: &mut Regs) {
+    let all = unsafe { libcpp_string_read_bytes(regs.x[3]) };
+    let (subpos, sublen) = (regs.x[4] as usize, regs.x[5] as usize);
+    let end = (subpos + sublen).min(all.len());
+    let rep = if subpos <= all.len() {
+        all[subpos..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    string_replace_impl(env, regs, rep);
+}
+
+fn s_string_replace_mmpkc(env: &mut Environment, regs: &mut Regs) {
+    let rep = crate::guest_cstring(env, regs.x[3]).unwrap_or_default().into_bytes();
+    string_replace_impl(env, regs, rep);
+}
+
+fn s_string_replace_mmpkcm(env: &mut Environment, regs: &mut Regs) {
+    let n = regs.x[4] as usize;
+    let rep = crate::guest_cstring(env, regs.x[3])
+        .unwrap_or_default()
+        .into_bytes();
+    string_replace_impl(env, regs, rep[..n.min(rep.len())].to_vec());
+}
+
+fn s_string_replace_mmmc(env: &mut Environment, regs: &mut Regs) {
+    let (n, ch) = (regs.x[3] as usize, regs.x[4] as u8);
+    string_replace_impl(env, regs, vec![ch; n]);
+}
+
+fn s_string_swap(env: &mut Environment, regs: &mut Regs) {
+    let (a, b) = (regs.x[0], regs.x[1]);
+    let va = unsafe { libcpp_string_read_bytes(a) };
+    let vb = unsafe { libcpp_string_read_bytes(b) };
+    unsafe {
+        libcpp_string_write_bytes(a, &vb, 0);
+        libcpp_string_write_bytes(b, &va, 0);
+    }
+    let _ = env;
+}
+
+fn s_string_assign_mc(env: &mut Environment, regs: &mut Regs) {
+    let (this, n, ch) = (regs.x[0], regs.x[1] as usize, regs.x[2] as u8);
+    unsafe { libcpp_string_write_bytes(this, &vec![ch; n], 0) };
+    let _ = env;
+    regs.set_ret_int(this);
+}
+
+fn s_string_resize_n(env: &mut Environment, regs: &mut Regs) {
+    let this = regs.x[0];
+    let n = regs.x[1] as usize;
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    bytes.resize(n, 0);
+    unsafe { libcpp_string_write_bytes(this, &bytes, 0) };
+    let _ = env;
+    regs.set_ret_int(this);
+}
+
+
+// ---- std::string family: replace/swap, operator+/-=/comparisons,
+//      to_string / stoi — including a mangled-name *family resolver*
+//      (`family_resolve`) that maps whole classes of future manglings onto
+//      these implementations instead of dead return-0 stubs.
+
+/// What a parameter in a libc++ string-family mangling denotes.
+#[derive(Clone, Copy, PartialEq)]
+enum StrArgKind {
+    Str,
+    CStr,
+    Char,
+}
+
+fn read_str_arg(env: &mut Environment, kind: StrArgKind, value: u64) -> Vec<u8> {
+    match kind {
+        StrArgKind::Str => unsafe { libcpp_string_read_bytes(value) },
+        StrArgKind::CStr => crate::guest_cstring(env, value).unwrap_or_default().into_bytes(),
+        StrArgKind::Char => vec![value as u8],
+    }
+}
+
+fn s_string_plus_impl(env: &mut Environment, regs: &mut Regs, ka: StrArgKind, kb: StrArgKind) {
+    let sret = regs.x[8];
+    let mut bytes = read_str_arg(env, ka, regs.x[0]);
+    bytes.extend_from_slice(&read_str_arg(env, kb, regs.x[1]));
+    if sret >= 0x1000 {
+        unsafe { libcpp_string_write_bytes(sret, &bytes, 0) };
+    }
+    regs.set_ret_int(sret);
+}
+
+fn s_string_cmp_impl(env: &mut Environment, regs: &mut Regs, ka: StrArgKind, kb: StrArgKind, op: u8) {
+    let a = read_str_arg(env, ka, regs.x[0]);
+    let b = read_str_arg(env, kb, regs.x[1]);
+    let ord = a.as_slice().cmp(b.as_slice());
+    let v = match op {
+        0 => ord.is_eq(),          // eq
+        1 => ord.is_ne(),          // ne
+        2 => ord.is_lt(),          // lt
+        3 => ord.is_le(),          // le
+        4 => ord.is_gt(),          // gt
+        _ => ord.is_ge(),          // ge
+    };
+    regs.set_ret_int(v as u64);
+}
+
+fn s_string_plus_assign_impl(env: &mut Environment, regs: &mut Regs, kb: StrArgKind) {
+    let this = regs.x[0];
+    let mut bytes = unsafe { libcpp_string_read_bytes(this) };
+    bytes.extend_from_slice(&read_str_arg(env, kb, regs.x[1]));
+    unsafe { libcpp_string_write_bytes(this, &bytes, 0) };
+    regs.set_ret_int(this);
+}
+
+macro_rules! plus_wrappers {
+    ($($name:ident => $ka:expr, $kb:expr;)*) => {$(
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            s_string_plus_impl(env, regs, $ka, $kb);
+        }
+    )*};
+}
+
+plus_wrappers! {
+    s_str_plus_ss => StrArgKind::Str, StrArgKind::Str;
+    s_str_plus_sc => StrArgKind::Str, StrArgKind::CStr;
+    s_str_plus_cs => StrArgKind::CStr, StrArgKind::Str;
+    s_str_plus_sq => StrArgKind::Str, StrArgKind::Char;
+    s_str_plus_qs => StrArgKind::Char, StrArgKind::Str;
+}
+
+macro_rules! cmp_wrap {
+    ($($name:ident => $op:expr, $ka:expr, $kb:expr;)*) => {$(
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            s_string_cmp_impl(env, regs, $ka, $kb, $op);
+        }
+    )*};
+}
+
+cmp_wrap! {
+    s_str_eq_ss => 0, StrArgKind::Str, StrArgKind::Str;
+    s_str_eq_sc => 0, StrArgKind::Str, StrArgKind::CStr;
+    s_str_eq_cs => 0, StrArgKind::CStr, StrArgKind::Str;
+    s_str_eq_sq => 0, StrArgKind::Str, StrArgKind::Char;
+    s_str_eq_qs => 0, StrArgKind::Char, StrArgKind::Str;
+    s_str_ne_ss => 1, StrArgKind::Str, StrArgKind::Str;
+    s_str_ne_sc => 1, StrArgKind::Str, StrArgKind::CStr;
+    s_str_ne_cs => 1, StrArgKind::CStr, StrArgKind::Str;
+    s_str_ne_sq => 1, StrArgKind::Str, StrArgKind::Char;
+    s_str_ne_qs => 1, StrArgKind::Char, StrArgKind::Str;
+    s_str_lt_ss => 2, StrArgKind::Str, StrArgKind::Str;
+    s_str_lt_sc => 2, StrArgKind::Str, StrArgKind::CStr;
+    s_str_lt_cs => 2, StrArgKind::CStr, StrArgKind::Str;
+    s_str_lt_sq => 2, StrArgKind::Str, StrArgKind::Char;
+    s_str_lt_qs => 2, StrArgKind::Char, StrArgKind::Str;
+    s_str_le_ss => 3, StrArgKind::Str, StrArgKind::Str;
+    s_str_le_sc => 3, StrArgKind::Str, StrArgKind::CStr;
+    s_str_le_cs => 3, StrArgKind::CStr, StrArgKind::Str;
+    s_str_le_sq => 3, StrArgKind::Str, StrArgKind::Char;
+    s_str_le_qs => 3, StrArgKind::Char, StrArgKind::Str;
+    s_str_gt_ss => 4, StrArgKind::Str, StrArgKind::Str;
+    s_str_gt_sc => 4, StrArgKind::Str, StrArgKind::CStr;
+    s_str_gt_cs => 4, StrArgKind::CStr, StrArgKind::Str;
+    s_str_gt_sq => 4, StrArgKind::Str, StrArgKind::Char;
+    s_str_gt_qs => 4, StrArgKind::Char, StrArgKind::Str;
+    s_str_ge_ss => 5, StrArgKind::Str, StrArgKind::Str;
+    s_str_ge_sc => 5, StrArgKind::Str, StrArgKind::CStr;
+    s_str_ge_cs => 5, StrArgKind::CStr, StrArgKind::Str;
+    s_str_ge_sq => 5, StrArgKind::Str, StrArgKind::Char;
+    s_str_ge_qs => 5, StrArgKind::Char, StrArgKind::Str;
+}
+
+macro_rules! append_wrap {
+    ($($name:ident => $kb:expr;)*) => {$(
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            s_string_plus_assign_impl(env, regs, $kb);
+        }
+    )*};
+}
+
+append_wrap! {
+    s_str_plus_assign_s => StrArgKind::Str;
+    s_str_plus_assign_c => StrArgKind::CStr;
+    s_str_plus_assign_q => StrArgKind::Char;
+}
+
+fn pick_plus(kinds: &[StrArgKind]) -> Option<i2d64_core::abi::HostFn> {
+    use StrArgKind::*;
+    Some(match *kinds {
+        [Str, Str] => s_str_plus_ss as i2d64_core::abi::HostFn,
+        [Str, CStr] => s_str_plus_sc,
+        [CStr, Str] => s_str_plus_cs,
+        [Str, Char] => s_str_plus_sq,
+        [Char, Str] => s_str_plus_qs,
+        _ => return None,
+    })
+}
+
+fn pick_cmp(op: usize, kinds: &[StrArgKind]) -> Option<i2d64_core::abi::HostFn> {
+    use StrArgKind::*;
+    Some(match (op, kinds) {
+        (0, [Str, Str]) => s_str_eq_ss as i2d64_core::abi::HostFn,
+        (0, [Str, CStr]) => s_str_eq_sc,
+        (0, [CStr, Str]) => s_str_eq_cs,
+        (0, [Str, Char]) => s_str_eq_sq,
+        (0, [Char, Str]) => s_str_eq_qs,
+        (1, [Str, Str]) => s_str_ne_ss,
+        (1, [Str, CStr]) => s_str_ne_sc,
+        (1, [CStr, Str]) => s_str_ne_cs,
+        (1, [Str, Char]) => s_str_ne_sq,
+        (1, [Char, Str]) => s_str_ne_qs,
+        (2, [Str, Str]) => s_str_lt_ss,
+        (2, [Str, CStr]) => s_str_lt_sc,
+        (2, [CStr, Str]) => s_str_lt_cs,
+        (2, [Str, Char]) => s_str_lt_sq,
+        (2, [Char, Str]) => s_str_lt_qs,
+        (3, [Str, Str]) => s_str_le_ss,
+        (3, [Str, CStr]) => s_str_le_sc,
+        (3, [CStr, Str]) => s_str_le_cs,
+        (3, [Str, Char]) => s_str_le_sq,
+        (3, [Char, Str]) => s_str_le_qs,
+        (4, [Str, Str]) => s_str_gt_ss,
+        (4, [Str, CStr]) => s_str_gt_sc,
+        (4, [CStr, Str]) => s_str_gt_cs,
+        (4, [Str, Char]) => s_str_gt_sq,
+        (4, [Char, Str]) => s_str_gt_qs,
+        (5, [Str, Str]) => s_str_ge_ss,
+        (5, [Str, CStr]) => s_str_ge_sc,
+        (5, [CStr, Str]) => s_str_ge_cs,
+        (5, [Str, Char]) => s_str_ge_sq,
+        (5, [Char, Str]) => s_str_ge_qs,
+        _ => return None,
+    })
+}
+
+/// Parse the parameter tail of a libc++ string-family mangling. Tolerates
+/// stray template/nested-name `E` terminators left over from E-count
+/// uncertainty at the family-prefix boundary.
+fn parse_str_params(tail: &str) -> Option<Vec<StrArgKind>> {
+    let b = tail.as_bytes();
+    let mut i = 0usize;
+    let mut kinds = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'E' | b'b' | b'i' => {
+                i += 1; // stray close / return type
+            }
+            b'c' | b'a' | b'h' => {
+                kinds.push(StrArgKind::Char);
+                i += 1;
+            }
+            b'P' => {
+                if i + 2 < b.len() && &b[i..i + 3] == b"PKc" {
+                    kinds.push(StrArgKind::CStr);
+                    i += 3;
+                } else if i + 2 < b.len() && b[i + 1] == b'K' && b[i + 2] == b'S' {
+                    kinds.push(StrArgKind::CStr);
+                    i += 3;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i < b.len() && b[i] == b'_' {
+                        i += 1;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            b'R' | b'O' => {
+                if i + 1 < b.len() && (b[i + 1] == b'K' || b[i + 1] == b'S') {
+                    let mut j = i + 1;
+                    if b[j] == b'K' {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b'S' {
+                        j += 1;
+                        while j < b.len() && b[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j < b.len() && b[j] == b'_' {
+                            kinds.push(StrArgKind::Str);
+                            i = j + 1;
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            b'S' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'_' {
+                    kinds.push(StrArgKind::Str);
+                    i = j + 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if kinds.is_empty() {
+        None
+    } else {
+        Some(kinds)
+    }
+}
+
+const STR_PLUS_PREFIX: &str =
+    "ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EE";
+const STR_PLE_PREFIX: &str =
+    "ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEpLE";
+const STR_CMP_PREFIXES: [(&str, usize); 6] = [
+    ("ZNSt3__1eqIcNS_11char_traitsIcEENS_9allocatorIcEEE", 0),
+    ("ZNSt3__1neIcNS_11char_traitsIcEENS_9allocatorIcEEE", 1),
+    ("ZNSt3__1ltIcNS_11char_traitsIcEENS_9allocatorIcEEE", 2),
+    ("ZNSt3__1leIcNS_11char_traitsIcEENS_9allocatorIcEEE", 3),
+    ("ZNSt3__1gtIcNS_11char_traitsIcEENS_9allocatorIcEEE", 4),
+    ("ZNSt3__1geIcNS_11char_traitsIcEENS_9allocatorIcEEE", 5),
+];
+
+// ---- to_string / stoi family -------------------------------------------
+
+fn to_string_env(env: &mut Environment, regs: &mut Regs, text: String) {
+    let sret = regs.x[8];
+    if sret >= 0x1000 {
+        unsafe { libcpp_string_write_bytes(sret, text.as_bytes(), 0) };
+    }
+    let _ = env;
+    regs.set_ret_int(sret);
+}
+
+macro_rules! to_string_wrap {
+    ($($name:ident => $ty:ty;)*) => {$(
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            to_string_env(env, regs, (regs.x[0] as $ty).to_string());
+        }
+    )*};
+}
+
+to_string_wrap! {
+    s_to_string_i => i32;
+    s_to_string_l => i64;
+    s_to_string_x => i64;
+    s_to_string_j => u32;
+    s_to_string_m => u64;
+    s_to_string_y => u64;
+    s_to_string_s => i16;
+    s_to_string_t => u16;
+    s_to_string_a => i8;
+    s_to_string_h => u8;
+}
+
+fn s_to_string_f(env: &mut Environment, regs: &mut Regs) {
+    to_string_env(env, regs, (f32::from_bits(regs.v[0][0] as u32)).to_string());
+}
+
+fn s_to_string_d(env: &mut Environment, regs: &mut Regs) {
+    to_string_env(env, regs, f64::from_bits(regs.v[0][0]).to_string());
+}
+
+fn stoi_impl(env: &mut Environment, regs: &mut Regs, wide: u32, signed: bool, float: bool) {
+    let obj = regs.x[0];
+    let endptr = regs.x[1];
+    let base = regs.x[2] as u32;
+    let bytes = unsafe { libcpp_string_read_bytes(obj) };
+    let text = String::from_utf8_lossy(&bytes);
+    let t = text.trim_start();
+    let (consumed, value_f, value_i, value_u) = parse_number(t, base, float);
+    // *endptr points into the string's data buffer.
+    let data = unsafe {
+        let first = *(obj as *const u64);
+        if first & 1 == 1 {
+            *(obj as *const u64).add(2)
+        } else {
+            obj + 1
+        }
+    };
+    if endptr >= 0x1000 {
+        let skip = text.len() - t.len();
+        unsafe { crate::guest_write_u64(endptr, data + (skip + consumed) as u64) };
+    }
+    if float {
+        regs.set_ret_f64(value_f);
+    } else if signed {
+        regs.set_ret_int(match wide {
+            8 => value_i as i8 as i64 as u64,
+            4 => value_i as i32 as u64,
+            2 => value_i as i16 as u64,
+            _ => value_i as u64,
+        });
+    } else {
+        regs.set_ret_int(match wide {
+            8 => value_u as u8 as u64,
+            4 => value_u as u32 as u64,
+            2 => value_u as u16 as u64,
+            _ => value_u,
+        });
+    }
+    let _ = env;
+}
+
+/// Parse a leading number with C `strto*` semantics; returns (bytes used,
+/// f64 value, i64 value, u64 value).
+fn parse_number(input: &str, base: u32, float: bool) -> (usize, f64, i64, u64) {
+    let b = input.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && (b[i] as char).is_whitespace() {
+        i += 1;
+    }
+    let neg = if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        let n = b[i] == b'-';
+        i += 1;
+        n
+    } else {
+        false
+    };
+    if float {
+        let mut j = i;
+        while j < b.len()
+            && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'e' || b[j] == b'E'
+                || ((b[j] == b'+' || b[j] == b'-') && (b[j - 1] == b'e' || b[j - 1] == b'E')))
+        {
+            j += 1;
+        }
+        let v: f64 = input[i..j].parse().unwrap_or(0.0);
+        let v = if neg { -v } else { v };
+        return (j, v, v as i64, v as u64);
+    }
+    let radix = if base == 0 {
+        if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] == b'x' || b[i + 1] == b'X') {
+            i += 2;
+            16
+        } else if i < b.len() && b[i] == b'0' {
+            8
+        } else {
+            10
+        }
+    } else {
+        base as usize
+    };
+    let mut j = i;
+    let mut acc: u64 = 0;
+    while j < b.len() {
+        let d = match b[j] {
+            c @ b'0'..=b'9' => (c - b'0') as u64,
+            c @ b'a'..=b'z' => (c - b'a') as u64 + 10,
+            c @ b'A'..=b'Z' => (c - b'A') as u64 + 10,
+            _ => break,
+        };
+        if d >= radix as u64 {
+            break;
+        }
+        acc = acc.wrapping_mul(radix as u64).wrapping_add(d);
+        j += 1;
+    }
+    if j == i {
+        return (0, 0.0, 0, 0);
+    }
+    let signed = if neg {
+        acc.wrapping_neg() as i64
+    } else {
+        acc as i64
+    };
+    (j, signed as f64, signed, acc)
+}
+
+macro_rules! stoi_wrap {
+    ($($name:ident => $wide:expr, $signed:expr, $float:expr;)*) => {$(
+        fn $name(env: &mut Environment, regs: &mut Regs) {
+            stoi_impl(env, regs, $wide, $signed, $float);
+        }
+    )*};
+}
+
+stoi_wrap! {
+    s_stoi => 4, true, false;
+    s_stol => 8, true, false;
+    s_stoll => 8, true, false;
+    s_stoul => 4, false, false;
+    s_stoull => 8, false, false;
+    s_stos => 2, true, false;
+    s_stof => 8, true, true;
+    s_stod => 8, true, true;
+    s_stold => 8, true, true;
+}
+
+const STR_STOI_PREFIXES: [(&str, i2d64_core::abi::HostFn); 9] = [
+    ("ZNSt3__14stoiE", s_stoi as i2d64_core::abi::HostFn),
+    ("ZNSt3__14stolE", s_stol),
+    ("ZNSt3__15stollE", s_stoll),
+    ("ZNSt3__15stoulE", s_stoul),
+    ("ZNSt3__16stoullE", s_stoull),
+    ("ZNSt3__14stosE", s_stos),
+    ("ZNSt3__14stofE", s_stof),
+    ("ZNSt3__14stodE", s_stod),
+    ("ZNSt3__15stoldE", s_stold),
+];
+
+const STR_TO_STRING_PREFIX: &str = "ZNSt3__19to_stringE";
+
+/// Family resolver: called by the loader before a symbol becomes a dead
+/// return-0 stub. Maps whole classes of libc++ `std::string` manglings
+/// (every operator+/-=/comparison overload, to_string, the stoi family)
+/// onto real implementations — future games with slightly different
+/// substitution indices resolve without any new registrations.
+pub fn family_resolve(name: &str) -> Option<i2d64_core::abi::HostFn> {
+    // Tolerate the report's double-underscore spelling too.
+    let name = name.trim_start_matches('_');
+    if let Some(rest) = name.strip_prefix(STR_PLUS_PREFIX) {
+        let kinds = parse_str_params(rest)?;
+        return pick_plus(&kinds);
+    }
+    if let Some(rest) = name.strip_prefix(STR_PLE_PREFIX) {
+        let kinds = parse_str_params(rest)?;
+        return Some(match kinds.as_slice() {
+            [StrArgKind::Str] => s_str_plus_assign_s as i2d64_core::abi::HostFn,
+            [StrArgKind::CStr] => s_str_plus_assign_c,
+            [StrArgKind::Char] => s_str_plus_assign_q,
+            _ => return None,
+        });
+    }
+    for (prefix, op) in STR_CMP_PREFIXES {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            let kinds = parse_str_params(rest)?;
+            return pick_cmp(op, &kinds);
+        }
+    }
+    for (prefix, handler) in STR_STOI_PREFIXES {
+        if name.starts_with(prefix) {
+            return Some(handler);
+        }
+    }
+    if let Some(rest) = name.strip_prefix(STR_TO_STRING_PREFIX) {
+        return Some(match rest.trim_end_matches('E') {
+            "i" => s_to_string_i as i2d64_core::abi::HostFn,
+            "l" => s_to_string_l,
+            "x" => s_to_string_x,
+            "j" => s_to_string_j,
+            "m" => s_to_string_m,
+            "y" => s_to_string_y,
+            "s" => s_to_string_s,
+            "t" => s_to_string_t,
+            "a" => s_to_string_a,
+            "h" => s_to_string_h,
+            "f" => s_to_string_f,
+            "d" => s_to_string_d,
+            "e" => s_to_string_d,
+            _ => return None,
+        });
+    }
+    None
+}
+
+
 // ---- basic_ostream operators -------------------------------------------
 //
 // `basic_ostream` has no storage of its own: the virtual base `basic_ios`
@@ -4109,6 +4691,38 @@ pub fn register(tables: &mut Vec<(&'static str, HostFn)>) {
         (
             "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc",
             s_libcpp_string_resize,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEm",
+            s_string_resize_n,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6replaceEmmRKS5_",
+            s_string_replace_mmstr,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6replaceEmmPKc",
+            s_string_replace_mmpkc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6replaceEmmPKcm",
+            s_string_replace_mmpkcm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6replaceEmmRKS5_mm",
+            s_string_replace_mmstrmm,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6replaceEmmmc",
+            s_string_replace_mmmc,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE4swapERS5_",
+            s_string_swap,
+        ),
+        (
+            "_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEmc",
+            s_string_assign_mc,
         ),
         (
             "_ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc",
@@ -5283,5 +5897,200 @@ mod ostream_tests {
         regs.x[2] = 2;
         s_libcpp_ostream_write(&mut env, &mut regs);
         assert_eq!(out_text(out, 64), b"[false]!");
+    }
+}
+
+#[cfg(test)]
+mod string_family_tests {
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn env() -> Environment {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("trampoline pool");
+        crate::register_all(&mut env);
+        env
+    }
+
+    fn make_string(text: &[u8]) -> u64 {
+        let obj = guest_malloc(32).to_bits();
+        unsafe { libcpp_string_write_bytes(obj, text, 0) };
+        obj
+    }
+
+    fn read_string(obj: u64) -> Vec<u8> {
+        unsafe { libcpp_string_read_bytes(obj) }
+    }
+
+    #[test]
+    fn resolves_minecraft_crash_mangling() {
+        // The exact missing symbol from the Minecraft crash report —
+        // including the report's double-underscore spelling.
+        let m = "_ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_";
+        assert!(family_resolve(m).is_some());
+        assert!(family_resolve(&format!("_{m}")).is_some());
+        // The 1st arg is a const char* and the 2nd a const string& — which
+        // is what the crash registers showed (x0 = literal in __TEXT,
+        // x1 = static string in __DATA).
+        let _ = family_resolve(m).unwrap();
+    }
+
+    #[test]
+    fn operator_plus_all_shapes() {
+        let mut env = env();
+        let world = make_string(b"world");
+        let hello = guest_malloc(16).to_bits();
+        for (i, b) in b"hello \0".iter().enumerate() {
+            unsafe { *((hello as *mut u8).add(i)) = *b };
+        }
+        let sret = make_string(b"");
+
+        // const char* + const string&  (the Minecraft crash shape)
+        let mut regs = Regs::new();
+        regs.x[0] = hello;
+        regs.x[1] = world;
+        regs.x[8] = sret;
+        s_str_plus_cs(&mut env, &mut regs);
+        assert_eq!(regs.x[0], sret);
+        assert_eq!(read_string(sret), b"hello world");
+
+        // const string& + const char*
+        let mut regs = Regs::new();
+        regs.x[0] = world;
+        regs.x[1] = hello;
+        regs.x[8] = sret;
+        s_str_plus_sc(&mut env, &mut regs);
+        assert_eq!(read_string(sret), b"worldhello ");
+
+        // string + string
+        let bang = make_string(b"!");
+        let mut regs = Regs::new();
+        regs.x[0] = world;
+        regs.x[1] = bang;
+        regs.x[8] = sret;
+        s_str_plus_ss(&mut env, &mut regs);
+        assert_eq!(read_string(sret), b"world!");
+
+        // string + char
+        let mut regs = Regs::new();
+        regs.x[0] = world;
+        regs.x[1] = b'?' as u64;
+        regs.x[8] = sret;
+        s_str_plus_sq(&mut env, &mut regs);
+        assert_eq!(read_string(sret), b"world?");
+
+        // char + string
+        let mut regs = Regs::new();
+        regs.x[0] = b'>' as u64;
+        regs.x[1] = world;
+        regs.x[8] = sret;
+        s_str_plus_qs(&mut env, &mut regs);
+        assert_eq!(read_string(sret), b">world");
+    }
+
+    #[test]
+    fn comparisons_and_plus_assign() {
+        let mut env = env();
+        let a = make_string(b"apple");
+        let b = make_string(b"banana");
+        let mut regs = Regs::new();
+        regs.x[0] = a;
+        regs.x[1] = b;
+        s_str_lt_ss(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        regs.x[0] = a;
+        regs.x[1] = a;
+        s_str_eq_ss(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 1);
+        regs.x[0] = a;
+        regs.x[1] = b;
+        s_str_ge_ss(&mut env, &mut regs);
+        assert_eq!(regs.x[0], 0);
+
+        // operator+=(const string&)
+        let tail = make_string(b"sauce");
+        regs.x[0] = a;
+        regs.x[1] = tail;
+        s_str_plus_assign_s(&mut env, &mut regs);
+        assert_eq!(regs.x[0], a);
+        assert_eq!(read_string(a), b"applesauce");
+    }
+
+    #[test]
+    fn replace_swap_resize() {
+        let mut env = env();
+        let s = make_string(b"hello world");
+        let mut regs = Regs::new();
+        regs.x[0] = s;
+        regs.x[1] = 6;
+        regs.x[2] = 5;
+        regs.x[3] = make_string(b"rust");
+        s_string_replace_mmstr(&mut env, &mut regs);
+        assert_eq!(read_string(s), b"hello rust");
+
+        let t = make_string(b"other");
+        regs.x[0] = s;
+        regs.x[1] = t;
+        s_string_swap(&mut env, &mut regs);
+        assert_eq!(read_string(s), b"other");
+        assert_eq!(read_string(t), b"hello rust");
+
+        regs.x[0] = s;
+        regs.x[1] = 3;
+        s_string_resize_n(&mut env, &mut regs);
+        assert_eq!(read_string(s), b"oth");
+    }
+
+    #[test]
+    fn to_string_and_stoi() {
+        let mut env = env();
+        let sret = make_string(b"");
+        let mut regs = Regs::new();
+        regs.x[0] = 42;
+        regs.x[8] = sret;
+        s_to_string_i(&mut env, &mut regs);
+        assert_eq!(read_string(sret), b"42");
+
+        let mut regs = Regs::new();
+        regs.x[0] = u64::MAX - 7; // -8 as i64
+        regs.x[8] = sret;
+        s_to_string_l(&mut env, &mut regs);
+        assert_eq!(read_string(sret), b"-8");
+
+        let input = make_string(b"  123abc");
+        let endptr = guest_malloc(8).to_bits();
+        let mut regs = Regs::new();
+        regs.x[0] = input;
+        regs.x[1] = endptr;
+        regs.x[2] = 10;
+        s_stoi(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i32, 123);
+        let end = unsafe { crate::guest_read_u64(endptr) };
+        let data = input + 1; // short-string data
+        assert_eq!(end - data, 5); // "  123" consumed
+
+        // hex with base 0
+        let input = make_string(b"0x2a?");
+        let mut regs = Regs::new();
+        regs.x[0] = input;
+        regs.x[1] = 0;
+        regs.x[2] = 0;
+        s_stoi(&mut env, &mut regs);
+        assert_eq!(regs.x[0] as i32, 42);
+    }
+
+    #[test]
+    fn future_mangling_shapes_resolve() {
+        // Rvalue-overload spellings and unknown substitution indices must
+        // route through the same family. (operator+(string&&, string&&)
+        // still *returns* basic_string by value; the `O` marks the params.)
+        let plus_rvalue =
+            "_ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEOS6_OS6_";
+        assert!(family_resolve(plus_rvalue).is_some());
+        let eq_form = "_ZNSt3__1eqIcNS_11char_traitsIcEENS_9allocatorIcEEEbRKS3_S7_";
+        assert!(family_resolve(eq_form).is_some());
+        let tostr = "_ZNSt3__19to_stringEd";
+        assert!(family_resolve(tostr).is_some());
+        assert!(family_resolve("_ZNSt3__15stollERKNS_12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEEEPmi").is_some());
     }
 }

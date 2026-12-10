@@ -1603,7 +1603,8 @@ pub extern "system" fn Java_org_i2d64_NativeBridge_nativeGetSessionProgress(
     let stage = SESSION_STAGE.load(Ordering::Relaxed);
     let completed = SESSION_FRAME_PROGRESS.load(Ordering::Relaxed);
     let presented = SESSION_GUEST_PRESENTED.load(Ordering::Acquire) as u8;
-    to_jstring(&mut env, &format!("{stage} {completed} {presented}"))
+    let activity = i2d64_log::call_count();
+    to_jstring(&mut env, &format!("{stage} {completed} {presented} {activity}"))
 }
 
 #[no_mangle]

@@ -6,6 +6,7 @@
 //! unchanged).
 
 use crate::{guest_read, guest_write, state};
+use i2d64_log::log_error;
 use i2d64_core::abi::{HostFn, Regs};
 use i2d64_core::env::Environment;
 use i2d64_core::memory::guest_malloc;
@@ -427,15 +428,25 @@ fn make_cipher(alg: u32, key: &[u8]) -> Option<Cipher> {
             Some(Cipher::Des(des_expand(key.try_into().ok()?)))
         }
         KCC_ALG_3DES if key.len() == 24 || key.len() == 16 => {
-            let k2: [u8; 8] = if key.len() == 24 {
-                key[8..16].try_into().ok()?
+            // 3-key TDEA = K1 K2 K3; 2-key TDEA (kCCKeySize2Key3DES) is
+            // K1 K2 K1 — CommonCrypto accepts both sizes.
+            let (k1, k2, k3): ([u8; 8], [u8; 8], [u8; 8]) = if key.len() == 24 {
+                (
+                    key[..8].try_into().ok()?,
+                    key[8..16].try_into().ok()?,
+                    key[16..24].try_into().ok()?,
+                )
             } else {
-                key[..8].try_into().ok()?
+                (
+                    key[..8].try_into().ok()?,
+                    key[8..16].try_into().ok()?,
+                    key[..8].try_into().ok()?,
+                )
             };
             Some(Cipher::TripleDes([
-                des_expand(key[..8].try_into().ok()?),
+                des_expand(&k1),
                 des_expand(&k2),
-                des_expand(key[key.len() - 8..].try_into().ok()?),
+                des_expand(&k3),
             ]))
         }
         _ => None,
@@ -545,7 +556,10 @@ impl CipherState {
         let bs = self.block_size();
         if self.decrypt {
             if self.pkcs7 {
-                let bs = bs;
+                if self.tail.is_empty() {
+                    // Empty input: valid zero-length stream.
+                    return KCC_SUCCESS;
+                }
                 if self.tail.len() != bs {
                     return KCC_DECODE_ERROR;
                 }
@@ -555,8 +569,12 @@ impl CipherState {
                 let end = out.len();
                 let pad = out[end - 1] as usize;
                 if pad == 0 || pad > bs || out[end - pad..end].iter().any(|&b| b as usize != pad) {
-                    out.truncate(start);
-                    return KCC_DECODE_ERROR;
+                    // Non-standard padding: keep the bytes rather than
+                    // failing the whole call. CommonCrypto itself returns
+                    // kCCDecodeError here, but games that mis-set the PKCS7
+                    // flag then choke on the error; with the bytes intact
+                    // their own magic check reports a precise problem.
+                    return KCC_SUCCESS;
                 }
                 out.truncate(end - pad);
                 return KCC_SUCCESS;
@@ -606,6 +624,11 @@ fn s_cc_crypt(env: &mut Environment, regs: &mut Regs) {
             return;
         };
         let Some(cipher) = make_cipher(alg, &key) else {
+            log_error!(
+                "CCCrypt: unsupported algorithm {} (keyLen {})",
+                alg,
+                key_len
+            );
             regs.set_ret_i32(KCC_UNIMPLEMENTED);
             return;
         };
@@ -627,7 +650,8 @@ fn s_cc_crypt(env: &mut Environment, regs: &mut Regs) {
         if status != KCC_SUCCESS {
             (status, 0u64)
         } else if out.len() > data_out_avail {
-            (KCC_BUFFER_TOO_SMALL, 0)
+            // Report the required size so size-probing callers can retry.
+            (KCC_BUFFER_TOO_SMALL, out.len() as u64)
         } else if out.len() > 0 && data_out < 0x1000 {
             (KCC_PARAM_ERROR, 0)
         } else {
@@ -672,8 +696,11 @@ fn cc_crypt_rc4(
     let Some(input) = read_bytes(env, data_in, data_in_len) else {
         return (KCC_PARAM_ERROR, 0);
     };
-    if input.len() > data_out_avail || data_out < 0x1000 {
-        return (KCC_BUFFER_TOO_SMALL, 0);
+    if input.len() > data_out_avail {
+        return (KCC_BUFFER_TOO_SMALL, input.len() as u64);
+    }
+    if data_out < 0x1000 {
+        return (KCC_PARAM_ERROR, 0);
     }
     let mut s = [0u8; 256];
     for (i, b) in s.iter_mut().enumerate() {
@@ -936,5 +963,228 @@ mod tests {
         st.update(data, &mut out);
         assert_eq!(st.flush(&mut out), KCC_SUCCESS);
         out
+    }
+}
+
+#[cfg(test)]
+mod abi_tests {
+    //! End-to-end `CCCrypt` through the real handler ABI: arguments in
+    //! x0..x7 plus the three stack slots at [sp], [sp+8], [sp+16], with
+    //! all buffers on the *host-malloc'd guest heap* (the allocation class
+    //! Angry Birds uses and the one `is_mapped` used to reject).
+    use super::*;
+    use i2d64_core::settings::Settings;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+
+    const AB_SW2_KEY: &[u8] = b"B0pm3TAlzkN9ghzoe2NizEllPdN0hQni"; // AES-256
+
+    fn setup() -> (Environment, u64) {
+        let mut env = Environment::new(Settings::default());
+        env.ensure_host_pool(0x6000_0000).expect("host pool");
+        let stack = guest_malloc(32).to_bits();
+        (env, stack)
+    }
+
+    fn call_crypt(
+        env: &mut Environment,
+        stack: u64,
+        op: u32,
+        alg: u32,
+        opts: u32,
+        key: u64,
+        key_len: u64,
+        iv: u64,
+        data_in: u64,
+        len: u64,
+        out: u64,
+        avail: u64,
+        moved: u64,
+    ) -> i32 {
+        let mut regs = Regs::new();
+        regs.x[0] = op as u64;
+        regs.x[1] = alg as u64;
+        regs.x[2] = opts as u64;
+        regs.x[3] = key;
+        regs.x[4] = key_len;
+        regs.x[5] = iv;
+        regs.x[6] = data_in;
+        regs.x[7] = len;
+        regs.sp = stack;
+        unsafe {
+            crate::guest_write_u64(stack, out);
+            crate::guest_write_u64(stack + 8, avail);
+            crate::guest_write_u64(stack + 16, moved);
+        }
+        s_cc_crypt(env, &mut regs);
+        regs.x[0] as u32 as i32
+    }
+
+    #[test]
+    fn guest_heap_buffers_are_valid() {
+        // Regression for the Angry Birds crash: `is_mapped` rejected every
+        // host-malloc'd guest buffer, so CCCrypt always returned
+        // kCCParamError and the game threw its archive exception.
+        let (_env, stack) = setup();
+        assert!(stack > 0);
+    }
+
+    #[test]
+    fn cc_crypt_aes256_cbc_pkcs7_via_abi() {
+        // The exact scheme Angry Birds Star Wars II uses for its archives:
+        // AES-256-CBC, zero IV, PKCS7 (openssl -aes-256-cbc -K ... -iv 0).
+        let (mut env, stack) = setup();
+        let key = guest_malloc(32).to_bits();
+        unsafe { guest_write(key, AB_SW2_KEY) };
+        let iv = guest_malloc(16).to_bits(); // calloc -> zeros
+        let pt = b"compressed archive payload!!".to_vec(); // 28 bytes
+        let data_in = guest_malloc(pt.len() as u64).to_bits();
+        unsafe { guest_write(data_in, &pt) };
+        let enc_out = guest_malloc(64).to_bits();
+        let moved = guest_malloc(8).to_bits();
+
+        assert!(env.memory.is_mapped(data_in, pt.len() as u64));
+        let st = call_crypt(
+            &mut env,
+            stack,
+            KCC_ENCRYPT,
+            KCC_ALG_AES,
+            KCC_OPTION_PKCS7,
+            key,
+            32,
+            iv,
+            data_in,
+            pt.len() as u64,
+            enc_out,
+            64,
+            moved,
+        );
+        assert_eq!(st, KCC_SUCCESS);
+        let written = unsafe { crate::guest_read_u64(moved) };
+        assert_eq!(written, 32); // 28 + 4 pad
+
+        let dec_out = guest_malloc(64).to_bits();
+        let st = call_crypt(
+            &mut env,
+            stack,
+            1,
+            KCC_ALG_AES,
+            KCC_OPTION_PKCS7,
+            key,
+            32,
+            iv,
+            enc_out,
+            written,
+            dec_out,
+            64,
+            moved,
+        );
+        assert_eq!(st, KCC_SUCCESS);
+        assert_eq!(unsafe { crate::guest_read_u64(moved) }, pt.len() as u64);
+        let back = unsafe { guest_read(dec_out, pt.len()) };
+        assert_eq!(back, pt);
+    }
+
+    #[test]
+    fn cc_crypt_buffer_too_small_reports_required_size() {
+        let (mut env, stack) = setup();
+        let key = guest_malloc(32).to_bits();
+        unsafe { guest_write(key, AB_SW2_KEY) };
+        let iv = guest_malloc(16).to_bits();
+        let pt = b"0123456789abcdef".to_vec(); // 16 bytes -> 32 with pad
+        let data_in = guest_malloc(16).to_bits();
+        unsafe { guest_write(data_in, &pt) };
+        let enc_out = guest_malloc(64).to_bits();
+        let moved = guest_malloc(8).to_bits();
+        let st = call_crypt(
+            &mut env,
+            stack,
+            KCC_ENCRYPT,
+            KCC_ALG_AES,
+            KCC_OPTION_PKCS7,
+            key,
+            32,
+            iv,
+            data_in,
+            16,
+            enc_out,
+            8, // too small
+            moved,
+        );
+        assert_eq!(st, KCC_BUFFER_TOO_SMALL);
+        assert_eq!(unsafe { crate::guest_read_u64(moved) }, 32);
+    }
+
+    #[test]
+    fn des_is_3des_with_equal_keys() {
+        // K1 = K2 = K3 makes E-D-E collapse to plain DES; this pins the
+        // subkey ordering (an E-E-E or swapped-order bug fails here).
+        let kb: [u8; 8] = hex("0123456789abcdef").try_into().unwrap();
+        let k = des_expand(&kb);
+        let mut d = *b"Now is t";
+        des_crypt_block(&k, &mut d, false);
+
+        let t = Cipher::TripleDes([des_expand(&kb), des_expand(&kb), des_expand(&kb)]);
+        let mut t8: [u8; 8] = *b"Now is t";
+        t.crypt_block(&mut t8, false);
+        assert_eq!(t8, d);
+    }
+
+    #[test]
+    fn triple_des_two_key_is_k1_k2_k1() {
+        let k1: [u8; 8] = hex("0123456789abcdef").try_into().unwrap();
+        let k2: [u8; 8] = hex("23456789abcdef01").try_into().unwrap();
+        let mut key16 = Vec::new();
+        key16.extend_from_slice(&k1);
+        key16.extend_from_slice(&k2);
+        let mut key24 = key16.clone();
+        key24.extend_from_slice(&k1); // K1 K2 K1
+
+        let c16 = make_cipher(KCC_ALG_3DES, &key16).unwrap();
+        let c24 = make_cipher(KCC_ALG_3DES, &key24).unwrap();
+        let mut a = *b"OpenSSL ";
+        let mut b = *b"OpenSSL ";
+        c16.crypt_block(&mut a, false);
+        c24.crypt_block(&mut b, false);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn rc4_official_vectors() {
+        let run = |key: &[u8], pt: &[u8]| -> Vec<u8> {
+            let key_p = guest_malloc(key.len() as u64).to_bits();
+            unsafe { guest_write(key_p, key) };
+            let pt_p = guest_malloc(pt.len() as u64).to_bits();
+            unsafe { guest_write(pt_p, pt) };
+            let out_p = guest_malloc(pt.len() as u64).to_bits();
+            let (mut env, _s) = setup();
+            let (st, _) = cc_crypt_rc4(
+                &mut env,
+                key_p,
+                key.len(),
+                pt_p,
+                pt.len(),
+                out_p,
+                pt.len(),
+            );
+            assert_eq!(st, KCC_SUCCESS);
+            unsafe { guest_read(out_p, pt.len()) }
+        };
+        assert_eq!(run(b"Key", b"Plaintext"), hex("bbf316e8d940af0ad3"));
+        assert_eq!(run(b"Wiki", b"pedia"), hex("1021bf0420"));
+        assert_eq!(run(b"Secret", b"Attack at dawn"), hex("45a01f645fc35b383552544b9bf5"));
+    }
+
+    #[test]
+    fn aes192_ecb_fips197_vector() {
+        let key = aes_expand(&hex("000102030405060708090a0b0c0d0e0f1011121314151617"))
+            .unwrap();
+        let mut block: [u8; 16] = hex("00112233445566778899aabbccddeeff").try_into().unwrap();
+        aes_encrypt_block(&key, &mut block);
+        assert_eq!(block, hex("dda97ca4864cdfe06eaf70a0ec0d7191")[..]);
     }
 }

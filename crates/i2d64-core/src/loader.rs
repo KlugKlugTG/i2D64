@@ -237,6 +237,18 @@ impl LoaderResolver<'_> {
         if let Some(stub) = self.env.host_stub_for_symbol(symbol) {
             return Ok(stub);
         }
+        // Symbol-family resolver: the HLE layer can map whole families of
+        // mangled names (every `std::string` operator+ overload, for
+        // example) onto one real implementation before anything becomes a
+        // dead return-0 stub.
+        if let Some(hook) = self.env.on_missing_symbol_fn {
+            if let Some(handler) = hook(symbol) {
+                let index = self.env.dyld.register(symbol, handler);
+                if let Some(stub) = self.env.host_stub_for_index(index) {
+                    return Ok(stub);
+                }
+            }
+        }
         // Dynamic HLE data symbols (_OBJC_CLASS_$_*, _OBJC_METACLASS_$_*,
         // _OBJC_IVAR_$_*, C++ vtables/typeinfo, and constant NSString keys).
         if let Some(hook) = self.env.on_resolve_hle_variable {
